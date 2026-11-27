@@ -1717,6 +1717,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
                     "panes" => Group::Panes,
                     "input" => Group::Input,
                     "look" | "appearance" => Group::Look,
+                    "workspace" | "session" => Group::Workspace,
                     "plugins" | "plugin" => Group::Plugins,
                     "layer" | "ui" => Group::Layer,
                     _ => return Err(usage()),
@@ -1867,6 +1868,24 @@ mod tests {
             assert!(setting.key.starts_with("@masil-"));
             assert!(!setting.help(Language::Korean).is_empty());
         }
+    }
+
+    #[test]
+    fn workspace_rows_are_visible_outside_the_layer_actions() {
+        let mut app = screen();
+        app.group = Group::ALL
+            .iter()
+            .position(|group| *group == Group::Workspace)
+            .unwrap();
+        let keys = app
+            .rows()
+            .into_iter()
+            .map(|row| match row {
+                Row::Setting(setting) => setting.key,
+                other => panic!("unexpected workspace row: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["@masil-session-restore", "@masil-session-autosave"]);
     }
 
     #[test]

@@ -9,16 +9,18 @@ pub(crate) enum Group {
     Panes,
     Input,
     Look,
+    Workspace,
     Plugins,
     Layer,
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Bar,
         Self::Panes,
         Self::Input,
         Self::Look,
+        Self::Workspace,
         Self::Plugins,
         Self::Layer,
     ];
@@ -33,6 +35,8 @@ impl Group {
             (Self::Input, Language::Korean) => "마우스와 입력",
             (Self::Look, Language::English) => "Appearance",
             (Self::Look, Language::Korean) => "모양",
+            (Self::Workspace, Language::English) => "Workspace",
+            (Self::Workspace, Language::Korean) => "작업 공간",
             (Self::Plugins, Language::English) => "Plugins",
             (Self::Plugins, Language::Korean) => "플러그인",
             (Self::Layer, Language::English) => "masil UI",
@@ -324,6 +328,34 @@ pub(crate) const SETTINGS: &[Setting] = &[
         ko: "언어",
         help_en: "Language of masil buttons, menus and this screen.",
         help_ko: "masil 버튼, 메뉴, 이 화면의 언어입니다.",
+    },
+    Setting {
+        key: "@masil-session-restore",
+        default: "agents",
+        kind: Kind::Choices(&[
+            choice("off", "Off", "끄기"),
+            choice("layout", "Layout only", "레이아웃만"),
+            choice("agents", "Layout and agents", "레이아웃과 에이전트"),
+        ]),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Restore on next start",
+        ko: "다음 시작 때 복원",
+        help_en: "At the next masil start, restore nothing, only the saved layout, or the layout and supported agent conversations.",
+        help_ko: "다음에 masil을 시작할 때 아무것도 복원하지 않거나, 저장한 레이아웃만 복원하거나, 레이아웃과 지원하는 에이전트 대화를 함께 복원합니다.",
+    },
+    Setting {
+        key: "@masil-session-autosave",
+        default: "on",
+        kind: Kind::Choices(ON_OFF),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Save workspace automatically",
+        ko: "작업 공간 자동 저장",
+        help_en: "Saves workspace snapshots automatically. This is independent of restoring them at the next start.",
+        help_ko: "작업 공간 저장본을 자동으로 만듭니다. 다음 시작 때 복원할지는 별도 설정입니다.",
     },
 ];
 

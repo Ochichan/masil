@@ -35,8 +35,8 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
 | M-01 | 마지막 세션·에이전트 자동 복원 | W03 | pending | — |
-| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | pending | — |
-| M-03 | 복원 범위·제외 대상 설정 | W01 | pending | — |
+| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Settings/provenance foundation; startup and recovery work remains. |
+| M-03 | 복원 범위·제외 대상 설정 | W01 | in progress | Settings/provenance foundation; startup and recovery work remains. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | pending | — |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | pending | — |
@@ -84,3 +84,11 @@ This work implements the approved 44-feature workspace plan. The native terminal
 Baseline commit: `4a07fabdc17616874c79eaf6e2d5eb0734e74cc5`.
 
 Public regressions run with `make test-ci`. Rust changes also run the relevant inline tests. Mobile changes run `npm --prefix mobile run typecheck` and `npm --prefix mobile test`; wire/relay changes run `make test-relay`. Full local tests require the baseline/benchmark environment described by the Makefile.
+
+## Foundation checkpoint
+
+- Workspace settings expose independent next-start restoration (`off`, `layout`, `agents`) and automatic snapshot saving (`off`, `on`). `masil-agent session policy` reports effective values; explicitly empty or invalid settings fail rather than selecting defaults.
+- Snapshot format 2 identifies the machine, user and canonical server socket. Deduplication and automatic retention operate within that source. Legacy format 1 remains readable for explicit manual restore; manual snapshots are retained.
+- Automatic writes re-read the save policy, including in already-running savers. Coordinator duties remain active when saving is disabled.
+- Automatic startup restoration and first-run autosaver activation are not connected in this checkpoint. M-01 through M-05 are not complete.
+- Baseline public gate: 13 tests passed. Session/policy Rust tests: 25 passed. Settings Rust tests: 27 passed. Updated public gate: 18 tests passed. New public storage regressions cover source isolation, retention, legacy reads, explicit/empty opt-out, and policy changes after a save.

@@ -21,8 +21,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
-const VERSION: u32 = 1;
-/// Snapshots kept of each kind; older ones are removed after a save.
+pub(crate) mod policy;
+mod source;
+use source::Source;
+
+const VERSION: u32 = 2;
+/// Automatic snapshots kept per server. Manual snapshots are never pruned.
 const KEEP: usize = 20;
 /// Snapshots listed in the restore menu.
 const MENU_ITEMS: usize = 12;
@@ -49,6 +53,9 @@ const SEP: char = '\u{1f}';
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Snapshot {
     version: u32,
+    /// Legacy snapshots remain available for explicit manual restore only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Source>,
     created_at_ms: u64,
     kind: String,
     sessions: Vec<SavedSession>,
@@ -118,7 +125,7 @@ struct Options {
 
 fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
-     save [--auto]|list|preview [NAME]|restore [NAME]|menu [PAGE]|autosave [--boot]"
+     save [--auto]|list|policy|preview [NAME]|restore [NAME]|menu [PAGE]|autosave [--boot]"
         .into()
 }
 
@@ -158,6 +165,26 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["policy"] => {
+            let restore = policy_value(server, policy::RESTORE_KEY)?;
+            let autosave = policy_value(server, policy::AUTOSAVE_KEY)?;
+            let mode = match policy::restore_mode(restore.as_deref())? {
+                policy::RestoreMode::Off => "off",
+                policy::RestoreMode::Layout => "layout",
+                policy::RestoreMode::Agents => "agents",
+            };
+            Ok((
+                0,
+                Some(
+                    serde_json::json!({
+                        "restore": mode,
+                        "autosave": policy::autosave_enabled(autosave.as_deref())?,
+                        "source": Source::current(&options.socket)?,
+                    })
+                    .to_string(),
+                ),
+            ))
+        }
         ["save"] => {
             // --auto saves as an automatic snapshot, only if something changed.
             let kind = if options.auto {
@@ -231,7 +258,8 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
                     let snapshot = load(&dir.join(format!("{name}.json"))).ok()?;
                     let (sessions, panes) = counts(&snapshot);
                     Some(serde_json::json!({"name": name, "kind": snapshot.kind,
-                        "created_at_ms": snapshot.created_at_ms, "sessions": sessions, "panes": panes}))
+                        "created_at_ms": snapshot.created_at_ms, "sessions": sessions, "panes": panes,
+                        "source": snapshot.source, "version": snapshot.version}))
                 })
                 .collect::<Vec<_>>();
             Ok((0, Some(serde_json::Value::Array(list).to_string())))
@@ -448,6 +476,14 @@ fn masil(server: &Server, args: &[&str]) -> Result<String, String> {
         .collect();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     server.run(&refs)
+}
+
+/// Quiet show-options prints nothing for an absent option, but a newline for
+/// an explicitly empty one. Policy reads must preserve that distinction and
+/// propagate read failures rather than interpreting them as product defaults.
+fn policy_value(server: &Server, key: &str) -> Result<Option<String>, String> {
+    let value = masil(server, &["show-options", "-gqv", key])?;
+    Ok((!value.is_empty()).then(|| value.strip_suffix('\n').unwrap_or(&value).to_owned()))
 }
 
 /// Shows a message on the client that asked, or prints it.
@@ -799,8 +835,14 @@ fn load(path: &Path) -> Result<Snapshot, String> {
 
 fn validate(snapshot: &Snapshot) -> Result<(), String> {
     let bad_text = |text: &str| text.len() > MAX_TEXT || text.chars().any(char::is_control);
-    if snapshot.version != VERSION {
+    if snapshot.version != 1 && snapshot.version != VERSION {
         return Err(format!("unsupported snapshot version {}", snapshot.version));
+    }
+    if snapshot.version == VERSION && !snapshot.source.as_ref().is_some_and(Source::valid) {
+        return Err("snapshot is missing a valid server source".into());
+    }
+    if snapshot.version == 1 && snapshot.source.is_some() {
+        return Err("legacy snapshot cannot declare a server source".into());
     }
     if snapshot.sessions.len() > MAX_SESSIONS {
         return Err("too many sessions".into());
@@ -944,6 +986,15 @@ type Saved = (Option<(String, Snapshot)>, usize);
 /// Saves a snapshot. An automatic save is skipped when nothing changed since
 /// the latest snapshot.
 fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
+    // The periodic saver and explicit --auto share this gate. Keep the saver
+    // alive for coordinator duties and for a later opt-in, but never write
+    // automatically after an explicit opt-out (or an invalid/read-failed policy).
+    if kind == Kind::Auto
+        && !policy::autosave_enabled(policy_value(server, policy::AUTOSAVE_KEY)?.as_deref())?
+    {
+        return Err("automatic session saving is disabled".into());
+    }
+    let source = Source::current(socket)?;
     let (sessions, skipped) = capture(server, socket)?;
     if sessions.is_empty() {
         return Ok((None, skipped));
@@ -951,8 +1002,10 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     let dir = snapshot_dir()?;
     let names = list_snapshots(&dir)?;
     if kind == Kind::Auto
-        && let Some(latest) = names.first()
-        && let Ok(previous) = load(&dir.join(format!("{latest}.json")))
+        && let Some(previous) = names.iter().find_map(|name| {
+            let previous = load(&dir.join(format!("{name}.json"))).ok()?;
+            (previous.source.as_ref() == Some(&source)).then_some(previous)
+        })
         && previous.sessions == sessions
     {
         return Ok((None, skipped));
@@ -960,6 +1013,7 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     let created_at_ms = now_ms();
     let snapshot = Snapshot {
         version: VERSION,
+        source: Some(source.clone()),
         created_at_ms,
         kind: kind.as_str().into(),
         sessions,
@@ -978,7 +1032,7 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
             result => break result?,
         }
     }
-    prune(&dir, kind)?;
+    prune(&dir, kind, &source)?;
     Ok((Some((name, snapshot)), skipped))
 }
 
@@ -1005,12 +1059,19 @@ fn remove_stale_temporaries(dir: &Path) {
     }
 }
 
-fn prune(dir: &Path, kind: Kind) -> Result<(), String> {
+fn prune(dir: &Path, kind: Kind, source: &Source) -> Result<(), String> {
     remove_stale_temporaries(dir);
+    if kind == Kind::Manual {
+        return Ok(());
+    }
     let suffix = format!("-{}", kind.as_str());
     let names: Vec<_> = list_snapshots(dir)?
         .into_iter()
         .filter(|name| name.ends_with(&suffix))
+        .filter(|name| {
+            load(&dir.join(format!("{name}.json")))
+                .is_ok_and(|snapshot| snapshot.source.as_ref() == Some(source))
+        })
         .collect();
     for name in names.iter().skip(KEEP) {
         let _ = fs::remove_file(dir.join(format!("{name}.json")));
@@ -2537,6 +2598,9 @@ mod tests {
         };
         let mut snapshot = Snapshot {
             version: VERSION,
+            source: Some(Source {
+                server_key: "a".repeat(64),
+            }),
             created_at_ms: 0,
             kind: "manual".into(),
             sessions: vec![SavedSession {

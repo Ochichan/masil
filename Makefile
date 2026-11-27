@@ -37,6 +37,7 @@ test-ci: core agent
 		test_install \
 		test_managed_restore.ManagedRestore.test_restore_and_repeat_do_not_duplicate_an_agent \
 		test_restore.Restore.test_a_previewed_restore_saves_the_files_first_and_writes_only_them \
+		test_session_storage \
 		test_remote_links.RemoteLinks.test_disconnect_ends_the_stream_and_starts_nothing_there
 
 # Every tests/test_*.py runs, so a new suite is never left out. A failure

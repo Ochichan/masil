@@ -571,6 +571,30 @@ mod tests {
     }
 
     #[test]
+    fn session_policy_keeps_explicit_off_and_other_settings() {
+        let mut saved = Saved::parse(
+            "# mine\nset -g @masil-session-restore agents\nset -g @masil-theme light\nbind x kill-pane\n",
+        );
+        saved.set("@masil-session-restore", "off");
+        saved.set("@masil-session-autosave", "off");
+
+        assert_eq!(
+            saved.get_value("@masil-session-restore").as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            saved.get_value("@masil-session-autosave").as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            saved.render(),
+            format!(
+                "{HEADER}\n# mine\nset -g @masil-session-restore off\nset -g @masil-theme light\nbind x kill-pane\nset -g @masil-session-autosave off\n"
+            )
+        );
+    }
+
+    #[test]
     fn the_configuration_directory_follows_the_cores_rule() {
         let os = |text: &str| Some(OsString::from(text));
         let home = || Some(PathBuf::from("/home/me"));
