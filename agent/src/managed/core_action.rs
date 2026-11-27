@@ -4224,6 +4224,7 @@ impl CoordinatorActions {
             let mut outcome = json!({
                 "stage": "process_started",
                 "pane_id": launch.pane_id,
+                "generation": launch.pty_generation,
                 "run": request.run,
                 "name": request.name,
                 "provider": provider.id,

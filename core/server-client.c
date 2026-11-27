@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -56,6 +57,26 @@ static void	server_client_report_theme(struct client *, enum client_theme);
 
 /* masil: stable client serials are monotonic for the lifetime of the server. */
 static uint64_t	masil_client_next_serial;
+
+enum masil_workspace_result {
+	MASIL_WORKSPACE_IDLE,
+	MASIL_WORKSPACE_RUNNING,
+	MASIL_WORKSPACE_RESTORED,
+	MASIL_WORKSPACE_EMPTY,
+	MASIL_WORKSPACE_DISABLED,
+	MASIL_WORKSPACE_FAILED
+};
+
+struct masil_workspace_waiter {
+	struct cmdq_item			*item;
+	int				 waiting_cfg;
+	TAILQ_ENTRY(masil_workspace_waiter) entry;
+};
+TAILQ_HEAD(masil_workspace_waiters, masil_workspace_waiter);
+
+static enum masil_workspace_result masil_workspace_result;
+static struct masil_workspace_waiters masil_workspace_waiters =
+    TAILQ_HEAD_INITIALIZER(masil_workspace_waiters);
 
 /* masil: profile source values must not appear in identify debug logs. */
 static int
@@ -398,9 +419,16 @@ void
 server_client_lost(struct client *c)
 {
 	struct client_file	*cf, *cf1;
+	struct masil_workspace_waiter *mw, *mw1;
 
-	if (cfg_client == c)
-		cfg_client = NULL;
+	cfg_client_lost(c);
+	TAILQ_FOREACH_SAFE(mw, &masil_workspace_waiters, entry, mw1) {
+		if (cmdq_get_client(mw->item) != c)
+			continue;
+		TAILQ_REMOVE(&masil_workspace_waiters, mw, entry);
+		cmdq_continue(mw->item);
+		free(mw);
+	}
 	c->flags |= CLIENT_DEAD;
 
 	status_prompt_clear(c);
@@ -2813,6 +2841,241 @@ server_client_read_only(struct cmdq_item *item, __unused void *data)
 	return (CMD_RETURN_ERROR);
 }
 
+static void
+server_client_workspace_insert_default(struct cmdq_item *item)
+{
+	struct client		*c = cmdq_get_client(item);
+	struct cmd_list		*cmdlist;
+	struct cmdq_item	*new_item;
+
+	cmdlist = options_get_command(global_options, "default-client-command");
+	if ((c->flags & CLIENT_READONLY) &&
+	    !cmd_list_all_have(cmdlist, CMD_READONLY))
+		new_item = cmdq_get_callback(server_client_read_only, NULL);
+	else
+		new_item = cmdq_get_command(cmdlist, NULL);
+	cmdq_insert_after(item, new_item);
+}
+
+static int
+server_client_workspace_insert_attach(struct cmdq_item *item,
+    struct session *s)
+{
+	struct cmd_parse_result	*pr;
+	struct cmdq_item		*new_item;
+	char			*command;
+
+	xasprintf(&command, "attach-session -t '$%u'", s->id);
+	pr = cmd_parse_from_string(command, NULL);
+	free(command);
+	if (pr->status != CMD_PARSE_SUCCESS) {
+		free(pr->error);
+		return (-1);
+	}
+	new_item = cmdq_get_command(pr->cmdlist, NULL);
+	cmd_list_free(pr->cmdlist);
+	cmdq_insert_after(item, new_item);
+	return (0);
+}
+
+static struct session *
+server_client_workspace_last_session(void)
+{
+	struct session	*s, *last = NULL;
+
+	RB_FOREACH(s, sessions, &sessions) {
+		if (last == NULL || timercmp(&s->last_attached_time,
+		    &last->last_attached_time, >))
+			last = s;
+	}
+	return (last);
+}
+
+static void
+server_client_workspace_insert_warm(struct cmdq_item *item)
+{
+	struct session	*s;
+
+	s = server_client_workspace_last_session();
+	if (s == NULL || server_client_workspace_insert_attach(item, s) != 0)
+		server_client_workspace_insert_default(item);
+}
+
+static enum cmd_retval
+server_client_workspace_empty_command(struct cmdq_item *item,
+    __unused void *data)
+{
+	server_client_workspace_insert_warm(item);
+	return (CMD_RETURN_NORMAL);
+}
+
+static int
+server_client_workspace_eligible(struct client *c, const char **agentp)
+{
+	struct cmd_list		*cmdlist;
+	struct options_entry	*restore, *layer, *agent;
+	const char		*value;
+	char			*printed;
+	int			 eligible;
+
+	if (!(c->flags & CLIENT_MASIL_WORKSPACE) ||
+	    (c->flags & (CLIENT_CONTROL|CLIENT_READONLY)))
+		return (0);
+	cmdlist = options_get_command(global_options, "default-client-command");
+	printed = cmd_list_print(cmdlist, 0);
+	eligible = (strcmp(printed, "new-session") == 0);
+	free(printed);
+	if (!eligible)
+		return (0);
+
+	layer = options_get(global_s_options, "@masil-ui");
+	if (layer != NULL && strcmp(options_get_string(global_s_options,
+	    "@masil-ui"), "off") == 0)
+		return (0);
+	agent = options_get(global_s_options, "@masil-agent");
+	if (agent == NULL || *(value = options_get_string(global_s_options,
+	    "@masil-agent")) == '\0')
+		return (0);
+	restore = options_get(global_s_options, "@masil-session-restore");
+	if (restore != NULL) {
+		value = options_get_string(global_s_options,
+		    "@masil-session-restore");
+		if (strcmp(value, "agents") != 0 && strcmp(value, "layout") != 0)
+			return (0);
+	}
+	if (agentp != NULL)
+		*agentp = options_get_string(global_s_options, "@masil-agent");
+	return (1);
+}
+
+static struct masil_workspace_waiter *
+server_client_workspace_add_waiter(struct cmdq_item *item, int waiting_cfg)
+{
+	struct masil_workspace_waiter	*mw;
+
+	mw = xcalloc(1, sizeof *mw);
+	mw->item = item;
+	mw->waiting_cfg = waiting_cfg;
+	TAILQ_INSERT_TAIL(&masil_workspace_waiters, mw, entry);
+	return (mw);
+}
+
+static void
+server_client_workspace_remove_waiter(struct masil_workspace_waiter *mw)
+{
+	TAILQ_REMOVE(&masil_workspace_waiters, mw, entry);
+	free(mw);
+}
+
+static void
+server_client_workspace_resolve(struct session *restored)
+{
+	struct masil_workspace_waiter	*mw, *mw1;
+	struct cmdq_item			*item;
+
+	TAILQ_FOREACH_SAFE(mw, &masil_workspace_waiters, entry, mw1) {
+		item = mw->item;
+		if (masil_workspace_result == MASIL_WORKSPACE_RESTORED &&
+		    restored != NULL) {
+			if (server_client_workspace_insert_attach(item, restored) != 0)
+				server_client_workspace_insert_default(item);
+		} else if (masil_workspace_result == MASIL_WORKSPACE_EMPTY) {
+			cmdq_insert_after(item, cmdq_get_callback(
+			    server_client_workspace_empty_command, NULL));
+		} else
+			server_client_workspace_insert_default(item);
+		cmdq_continue(item);
+		server_client_workspace_remove_waiter(mw);
+	}
+}
+
+static void
+server_client_workspace_job_complete(struct job *job)
+{
+	struct evbuffer	*evb = job_get_event(job)->input;
+	struct json_node	*jn = NULL;
+	struct session	*s = NULL;
+	const char	*stage, *session_id;
+	char		*output = NULL, *cause = NULL;
+	size_t		 size;
+	int		 status;
+
+	masil_workspace_result = MASIL_WORKSPACE_FAILED;
+	status = job_get_status(job);
+	size = EVBUFFER_LENGTH(evb);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || size == 0 ||
+	    size > 4096 ||
+	    memchr(EVBUFFER_DATA(evb), '\0', size) != NULL)
+		goto out;
+	output = xstrndup(EVBUFFER_DATA(evb), size);
+	if ((jn = json_parse(output, &cause)) == NULL ||
+	    json_find_string(jn, "stage", &stage, &cause) != 0)
+		goto out;
+	if (strcmp(stage, "restored") == 0) {
+		if (json_find_string(jn, "session_id", &session_id, &cause) != 0 ||
+		    (s = session_find_by_id_str(session_id)) == NULL)
+			goto out;
+		masil_workspace_result = MASIL_WORKSPACE_RESTORED;
+	} else if (strcmp(stage, "empty") == 0)
+		masil_workspace_result = MASIL_WORKSPACE_EMPTY;
+	else if (strcmp(stage, "disabled") == 0)
+		masil_workspace_result = MASIL_WORKSPACE_DISABLED;
+out:
+	if (cause != NULL) {
+		log_debug("workspace startup report rejected: %s", cause);
+		free(cause);
+	}
+	if (jn != NULL)
+		json_destroy_node(jn);
+	free(output);
+	server_client_workspace_resolve(s);
+}
+
+static int
+server_client_workspace_start(const char *agent)
+{
+	char	*argv[5];
+
+	argv[0] = (char *)agent;
+	argv[1] = "session";
+	argv[2] = "startup";
+	argv[3] = "--socket";
+	argv[4] = (char *)socket_path;
+	if (job_run(NULL, nitems(argv), argv, NULL, NULL, NULL, NULL,
+	    server_client_workspace_job_complete, NULL, NULL, 0, -1, -1) == NULL) {
+		masil_workspace_result = MASIL_WORKSPACE_FAILED;
+		return (-1);
+	}
+	masil_workspace_result = MASIL_WORKSPACE_RUNNING;
+	return (0);
+}
+
+void
+server_client_workspace_cfg_done(void)
+{
+	struct masil_workspace_waiter	*mw, *mw1;
+	struct client			*c;
+	const char			*agent = NULL;
+	int				 start = 0;
+
+	TAILQ_FOREACH_SAFE(mw, &masil_workspace_waiters, entry, mw1) {
+		if (!mw->waiting_cfg)
+			continue;
+		mw->waiting_cfg = 0;
+		c = cmdq_get_client(mw->item);
+		if (!server_client_workspace_eligible(c, &agent)) {
+			server_client_workspace_insert_default(mw->item);
+			cmdq_continue(mw->item);
+			server_client_workspace_remove_waiter(mw);
+			continue;
+		}
+		if (masil_workspace_result == MASIL_WORKSPACE_IDLE)
+			start = 1;
+	}
+	if (start && server_client_workspace_start(agent) != 0)
+		server_client_workspace_resolve(NULL);
+}
+
 /* Callback for default command. */
 static enum cmd_retval
 server_client_default_command(struct cmdq_item *item, __unused void *data)
@@ -2820,46 +3083,32 @@ server_client_default_command(struct cmdq_item *item, __unused void *data)
 	struct client		*c = cmdq_get_client(item);
 	struct cmd_list		*cmdlist;
 	struct cmdq_item	*new_item;
-	struct options_entry	*restore, *layer, *agent;
-	struct session		*s, *last = NULL;
-	struct cmd_parse_result	*pr;
-	char			*printed, *command;
-	int			 native_default;
+	struct masil_workspace_waiter *mw;
+	const char		*agent;
 
+	if (c->flags & CLIENT_DEAD)
+		return (CMD_RETURN_NORMAL);
 	cmdlist = options_get_command(global_options, "default-client-command");
-	/* An explicit default-client-command still belongs to the user. */
-	printed = cmd_list_print(cmdlist, 0);
-	native_default = (strcmp(printed, "new-session") == 0);
-	free(printed);
-	restore = options_get(global_s_options, "@masil-session-restore");
-	layer = options_get(global_s_options, "@masil-ui");
-	agent = options_get(global_s_options, "@masil-agent");
-	if ((c->flags & CLIENT_MASIL_WORKSPACE) &&
-	    !(c->flags & (CLIENT_CONTROL|CLIENT_READONLY)) && native_default &&
-	    (layer == NULL || strcmp(options_get_string(global_s_options,
-	    "@masil-ui"), "off") != 0) && agent != NULL &&
-	    *options_get_string(global_s_options, "@masil-agent") != '\0' &&
-	    (restore == NULL || strcmp(options_get_string(global_s_options,
-	    "@masil-session-restore"), "agents") == 0 ||
-	    strcmp(options_get_string(global_s_options,
-	    "@masil-session-restore"), "layout") == 0)) {
-		RB_FOREACH(s, sessions, &sessions) {
-			if (last == NULL || timercmp(&s->last_attached_time,
-			    &last->last_attached_time, >))
-				last = s;
+	if ((c->flags & CLIENT_MASIL_WORKSPACE_COLD) && !cfg_finished) {
+		server_client_workspace_add_waiter(item, 1);
+		return (CMD_RETURN_WAIT);
+	}
+	if (server_client_workspace_eligible(c, &agent)) {
+		if (masil_workspace_result == MASIL_WORKSPACE_RUNNING) {
+			server_client_workspace_add_waiter(item, 0);
+			return (CMD_RETURN_WAIT);
 		}
-		if (last != NULL) {
-			xasprintf(&command, "attach-session -t '$%u'", last->id);
-			pr = cmd_parse_from_string(command, NULL);
-			free(command);
-			if (pr->status == CMD_PARSE_SUCCESS) {
-				new_item = cmdq_get_command(pr->cmdlist, NULL);
-				cmd_list_free(pr->cmdlist);
-				cmdq_insert_after(item, new_item);
-				return (CMD_RETURN_NORMAL);
-			}
-			free(pr->error);
+		if ((c->flags & CLIENT_MASIL_WORKSPACE_COLD) &&
+		    masil_workspace_result == MASIL_WORKSPACE_IDLE) {
+			mw = server_client_workspace_add_waiter(item, 0);
+			if (server_client_workspace_start(agent) == 0)
+				return (CMD_RETURN_WAIT);
+			server_client_workspace_remove_waiter(mw);
+			server_client_workspace_insert_default(item);
+			return (CMD_RETURN_NORMAL);
 		}
+		server_client_workspace_insert_warm(item);
+		return (CMD_RETURN_NORMAL);
 	}
 	if ((c->flags & CLIENT_READONLY) &&
 	    !cmd_list_all_have(cmdlist, CMD_READONLY))
@@ -2918,6 +3167,8 @@ server_client_dispatch_command(struct client *c, struct imsg *imsg)
 
 	argc = data.argc;
 	if (argc == 0) {
+		if ((c->flags & CLIENT_MASIL_WORKSPACE) && !cfg_finished)
+			c->flags |= CLIENT_MASIL_WORKSPACE_COLD;
 		new_item = cmdq_get_callback(server_client_default_command,
 		    NULL);
 	} else {

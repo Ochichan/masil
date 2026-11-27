@@ -2375,6 +2375,8 @@ struct client {
 #define CLIENT_MASIL_REDRAWING 0x20000000000ULL
 /* An implicit product invocation, never an explicit command or -f client. */
 #define CLIENT_MASIL_WORKSPACE 0x40000000000ULL
+/* An implicit product invocation received while initial config was loading. */
+#define CLIENT_MASIL_WORKSPACE_COLD 0x80000000000ULL
 #define CLIENT_ALLREDRAWFLAGS		\
 	(CLIENT_REDRAWWINDOW|		\
 	 CLIENT_REDRAWSTATUS|		\
@@ -2700,6 +2702,7 @@ extern struct client *cfg_client;
 extern char **cfg_files;
 extern u_int cfg_nfiles;
 extern int cfg_quiet;
+void	 cfg_client_lost(struct client *);
 
 /* masil-ui.c */
 extern int masil_ui_enabled;
@@ -3430,6 +3433,7 @@ int	 server_client_open(struct client *, char **);
 void	 server_client_unref(struct client *);
 void	 server_client_set_session(struct client *, struct session *);
 void	 server_client_lost(struct client *);
+void	 server_client_workspace_cfg_done(void);
 void	 server_client_suspend(struct client *);
 void	 server_client_detach(struct client *, enum msgtype);
 void	 server_client_exec(struct client *, const char *);

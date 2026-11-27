@@ -14,6 +14,8 @@ pub(super) struct NativeResume {
     pub boot: String,
     pub generation: String,
     pub run: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 impl NativeResume {
@@ -29,6 +31,7 @@ impl NativeResume {
             boot: agent.boot.clone(),
             generation: agent.generation.clone(),
             run: agent.run.clone(),
+            pending: false,
         };
         saved.validate().ok()?;
         Some(saved)
@@ -85,6 +88,7 @@ mod tests {
             boot: "boot-1".into(),
             generation: "1".into(),
             run: "run-1".into(),
+            pending: false,
         };
         saved.validate().unwrap();
         let argv = saved.resume_argv().unwrap();

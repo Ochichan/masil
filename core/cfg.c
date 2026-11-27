@@ -31,6 +31,7 @@ int			  cfg_finished;
 static char		**cfg_causes;
 static u_int		  cfg_ncauses;
 static struct cmdq_item	 *cfg_item;
+static int		  cfg_started;
 
 int                       cfg_quiet = 1;
 char                    **cfg_files;
@@ -52,9 +53,14 @@ cfg_done(__unused struct cmdq_item *item, __unused void *data)
 	cfg_finished = 1;
 
 	cfg_show_causes(NULL);
+	if (masil_ui_enabled)
+		options_set_string(global_s_options, "@masil-workspace-config-ready", 0,
+		    "on");
 
 	if (cfg_item != NULL)
 		cmdq_continue(cfg_item);
+	cfg_item = NULL;
+	server_client_workspace_cfg_done();
 
 	prompt_load_history();
 
@@ -67,6 +73,10 @@ start_cfg(void)
 	struct client	 *c;
 	u_int		  i;
 	int		  flags = 0;
+
+	if (cfg_started)
+		return;
+	cfg_started = 1;
 
 	/*
 	 * Configuration files are loaded without a client, so commands are run
@@ -91,6 +101,18 @@ start_cfg(void)
 		load_cfg(cfg_files[i], c, NULL, NULL, flags, NULL);
 
 	cmdq_append(NULL, cmdq_get_callback(cfg_done, NULL));
+}
+
+void
+cfg_client_lost(struct client *c)
+{
+	if (cfg_client != c)
+		return;
+	cfg_client = NULL;
+	if (cfg_item != NULL) {
+		cmdq_continue(cfg_item);
+		cfg_item = NULL;
+	}
 }
 
 int

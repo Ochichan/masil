@@ -24,6 +24,7 @@ mod native;
 pub(crate) mod policy;
 mod recovery;
 mod source;
+mod startup;
 use native::NativeResume;
 use source::Source;
 
@@ -43,8 +44,7 @@ const MAX_PANES: usize = 4096;
 const MAX_TEXT: usize = 4096;
 const MAX_LAYOUT: usize = 512 * 1024;
 const MAX_ARGS: usize = 256;
-const AUTOSAVE_MINUTES: u64 = 15;
-const AUTOSAVE_CHECK: Duration = Duration::from_secs(30);
+const AUTOSAVE_CHECK: Duration = Duration::from_secs(5);
 /// Programs a restore starts again when no @masil-restore-commands is set.
 const DEFAULT_COMMANDS: &[&str] = &[
     "vi", "vim", "nvim", "view", "emacs", "nano", "micro", "hx", "helix", "less", "more", "man",
@@ -129,7 +129,7 @@ struct Options {
 
 fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
-     save [--auto]|list|policy|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
+     save [--auto]|list|policy|startup|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
      preview [NAME]|restore [NAME]|menu [PAGE]|autosave [--boot]"
         .into()
 }
@@ -170,6 +170,7 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["startup"] => Ok((0, Some(startup::run(server, &options.socket)?.to_string()))),
         ["slots", name] => Ok((0, Some(recovery::slots(name, &options.socket)?.to_string()))),
         ["resume-slot", name, index, pane, generation] => {
             let index = index
@@ -598,7 +599,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
     )?;
 
     let allowed = allowed_commands(server);
-    let agents = resumable_agents(socket);
+    let agents = resumable_agents(socket)?;
     let mut saved = Vec::new();
     let mut skipped = 0;
     for line in sessions.lines() {
@@ -650,7 +651,8 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         // back: they would edit the shell's line.
         // As before the split, an argv with control characters is dropped
         // here rather than failing the whole snapshot at validation.
-        let native = agents.get(f[3]).cloned();
+        let captured = agents.get(f[3]);
+        let native = captured.map(|(native, _)| native.clone());
         let resume = native.as_ref().and_then(|saved| saved.resume_argv().ok());
         let command = if resume.is_none() {
             (group > 0 && group != pid)
@@ -664,7 +666,9 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         window.panes.push(SavedPane {
             index: f[2].parse().map_err(|_| "invalid pane index")?,
             active: f[4] == "1",
-            cwd: plain(f[5]).unwrap_or_default(),
+            cwd: captured
+                .and_then(|(_, cwd)| cwd.clone())
+                .unwrap_or_else(|| plain(f[5]).unwrap_or_default()),
             title: if f[8] == f[9] {
                 String::new()
             } else {
@@ -733,26 +737,25 @@ fn is_allowed(argv: &[String], allowed: &HashSet<String>) -> bool {
 }
 
 /// Coding agents that report a native session, indexed by current pane ID.
-fn resumable_agents(socket: &str) -> HashMap<String, NativeResume> {
+fn resumable_agents(
+    socket: &str,
+) -> Result<HashMap<String, (NativeResume, Option<String>)>, String> {
     let mut map = HashMap::new();
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    else {
-        return map;
-    };
-    let Ok(manager) = Manager::new(PathBuf::from(socket), None) else {
-        return map;
-    };
-    let Ok(agents) = runtime.block_on(manager.list()) else {
-        return map;
-    };
+        .map_err(|error| error.to_string())?;
+    let manager = Manager::new(PathBuf::from(socket), None)?;
+    let agents = runtime.block_on(manager.list())?;
     for agent in agents {
         if let Some(saved) = NativeResume::capture(&agent) {
-            map.insert(agent.pane_id.clone(), saved);
+            map.insert(agent.pane_id.clone(), (saved, None));
         }
     }
-    map
+    for (pane, (native, cwd)) in recovery::held_native(socket)? {
+        map.entry(pane).or_insert((native, Some(cwd)));
+    }
+    Ok(map)
 }
 
 // ---------------------------------------------------------------- storage
@@ -1008,6 +1011,9 @@ type Saved = (Option<(String, Snapshot)>, usize);
 /// Saves a snapshot. An automatic save is skipped when nothing changed since
 /// the latest snapshot.
 fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
+    if kind == Kind::Auto && policy_value(server, startup::RESTORING)?.as_deref() == Some("on") {
+        return Err("workspace restore is still preparing its layout".into());
+    }
     // The periodic saver and explicit --auto share this gate. Keep the saver
     // alive for coordinator duties and for a later opt-in, but never write
     // automatically after an explicit opt-out (or an invalid/read-failed policy).
@@ -1178,6 +1184,8 @@ struct RestorePanePlan {
     active: bool,
     #[serde(skip)]
     origin: String,
+    #[serde(skip)]
+    reservation: Option<(usize, String)>,
 }
 
 #[derive(Default)]
@@ -1196,6 +1204,7 @@ struct Report {
     /// Column windows restored as ordinary windows (`session:window`, then
     /// `: error` when column mode failed rather than the layout falling back).
     columns_skipped: Vec<String>,
+    reservations: Vec<(usize, String, String)>,
 }
 
 /// One wait for every restored shell to be ready to read a command.
@@ -1363,6 +1372,7 @@ fn plan_restore(server: &Server, snapshot: &Snapshot) -> Result<RestorePlan, Str
                     title: pane.title.clone(),
                     active: pane.active,
                     origin: pane.origin.clone(),
+                    reservation: None,
                 });
             }
             windows.push(RestoreWindowPlan {
@@ -1612,7 +1622,7 @@ fn restore_session(
     for (number, window) in session.windows.iter().enumerate() {
         let cwd = &window.panes[0].effective_cwd;
         if number == 0 {
-            masil(
+            create_restore_pane(
                 server,
                 &[
                     "new-session",
@@ -1628,6 +1638,7 @@ fn restore_session(
                     "-y",
                     &window.height.max(5).to_string(),
                 ],
+                window.panes[0].reservation.is_some(),
             )?;
             let first = masil(
                 server,
@@ -1652,7 +1663,7 @@ fn restore_session(
                 )?;
             }
         } else {
-            masil(
+            create_restore_pane(
                 server,
                 &[
                     "new-window",
@@ -1664,11 +1675,12 @@ fn restore_session(
                     "-c",
                     &literal(cwd),
                 ],
+                window.panes[0].reservation.is_some(),
             )?;
         }
         // Extra panes start floating; the saved layout places every pane.
         for pane in &window.panes[1..] {
-            masil(
+            create_restore_pane(
                 server,
                 &[
                     "new-pane",
@@ -1682,6 +1694,7 @@ fn restore_session(
                     "-c",
                     &literal(&pane.effective_cwd),
                 ],
+                pane.reservation.is_some(),
             )?;
         }
         // A column layout is wider than the screen. select-layout resizes the
@@ -1764,6 +1777,19 @@ fn restore_session(
         let mut active = None;
         for (pane, id) in window.panes.iter().zip(&ids) {
             report.panes += 1;
+            if let Some((index, slot)) = &pane.reservation {
+                masil(
+                    server,
+                    &["set-option", "-p", "-t", id, "@masil-restore-slot", slot],
+                )?;
+                let generation = masil(
+                    server,
+                    &["display-message", "-p", "-t", id, "#{masil_pty_generation}"],
+                )?;
+                report
+                    .reservations
+                    .push((*index, id.clone(), generation.trim().to_owned()));
+            }
             if !pane.title.is_empty() {
                 let _ = masil(
                     server,
@@ -1803,6 +1829,14 @@ fn restore_session(
         ],
     );
     Ok(())
+}
+
+fn create_restore_pane(server: &Server, args: &[&str], reserved: bool) -> Result<String, String> {
+    let mut command = args.to_vec();
+    if reserved {
+        command.insert(1, if args[0] == "new-session" { "-R" } else { "-E" });
+    }
+    masil(server, &command)
 }
 
 fn shell_word(word: &str) -> String {
@@ -2323,6 +2357,13 @@ fn boot_autosave_needed(used: Option<&str>, marker: Option<&str>, socket: &Path)
 }
 
 fn boot_autosave_enabled(server: &Server, socket: &Path) -> bool {
+    if policy_value(server, policy::AUTOSAVE_KEY)
+        .ok()
+        .and_then(|v| policy::autosave_enabled(v.as_deref()).ok())
+        == Some(true)
+    {
+        return true;
+    }
     let live_used = server.global("@masil-autosave-used", Scope::Session);
     let live_marker = server.global("@masil-coordinator-boot", Scope::Session);
     if boot_autosave_needed(live_used.as_deref(), live_marker.as_deref(), socket) {
@@ -2346,7 +2387,8 @@ fn boot_autosave_enabled(server: &Server, socket: &Path) -> bool {
 /// Marks a saver that masil-agent started after a save or a feature change.
 const SPAWNED_BY_AGENT: &str = "MASIL_AUTOSAVE_SPAWNED";
 
-/// Saves automatically every @masil-autosave minutes while this server lives.
+/// Saves changed workspaces every five seconds by default. An explicit legacy
+/// @masil-autosave value overrides the interval in minutes.
 /// One saver runs per socket; it stops when no server answers there or the
 /// masil UI layer is turned off, and waits while @masil-autosave is off or 0.
 fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
@@ -2358,6 +2400,17 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
         .map_err(|error| format!("resolving server socket: {error}"))?;
     let socket_text = socket.to_str().ok_or("server socket path is not UTF-8")?;
     let server = Server::locate(Some(raw_socket))?;
+    if boot {
+        loop {
+            if policy_value(&server, "@masil-workspace-config-ready")?.as_deref() == Some("on") {
+                break;
+            }
+            if UnixStream::connect(raw_socket).is_err() {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     if boot && !boot_autosave_enabled(&server, &socket) {
         return Ok(0);
     }
@@ -2387,7 +2440,7 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
             &[
                 "display-message",
                 "-p",
-                "#{@masil-agent}\u{1f}#{@masil-ui}\u{1f}#{@masil-autosave}\u{1f}#{masil_core_boot_id}\u{1f}#{@masil-inbox}\u{1f}#{@masil-answers}\u{1f}#{@masil-coordinator-wanted}",
+                "#{@masil-agent}\u{1f}#{@masil-ui}\u{1f}#{@masil-autosave}\u{1f}#{masil_core_boot_id}\u{1f}#{@masil-inbox}\u{1f}#{@masil-answers}\u{1f}#{@masil-coordinator-wanted}\u{1f}#{@masil-workspace-config-ready}",
             ],
         ) else {
             // A slow reply is no reason to stop; a socket nobody listens on is.
@@ -2397,9 +2450,25 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
             continue;
         };
         let fields: Vec<_> = state.trim_end_matches('\n').split('\u{1f}').collect();
-        let [agent, ui, value, current, inbox, answers, wanted] = fields.as_slice() else {
+        let [
+            agent,
+            ui,
+            value,
+            current,
+            inbox,
+            answers,
+            wanted,
+            config_ready,
+        ] = fields.as_slice()
+        else {
             continue;
         };
+        if *config_ready != "on" {
+            if agent.is_empty() {
+                return Ok(0);
+            }
+            continue;
+        }
         // A server restarted on this socket: start its coordinator if a
         // feature needs one.
         if boot.as_deref().is_some_and(|boot| boot != *current) {
@@ -2417,11 +2486,15 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
             return Ok(0);
         }
         // Off waits here, so turning it on again needs no new saver.
-        let minutes = match *value {
-            "" => AUTOSAVE_MINUTES,
-            value => value.parse::<u64>().unwrap_or(0),
+        let interval = match *value {
+            "" => Some(AUTOSAVE_CHECK),
+            value => value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(|n| Duration::from_secs(n.saturating_mul(60))),
         };
-        if minutes > 0 && last.elapsed() >= Duration::from_secs(minutes.saturating_mul(60)) {
+        if interval.is_some_and(|interval| last.elapsed() >= interval) {
             let _ = save(&server, socket_text, Kind::Auto);
             last = std::time::Instant::now();
         }
@@ -2673,7 +2746,7 @@ mod tests {
         assert_eq!(clean("a\tb"), "a_b");
     }
 
-    fn saved_window(columns: bool) -> SavedWindow {
+    pub(super) fn saved_window(columns: bool) -> SavedWindow {
         SavedWindow {
             index: 1,
             name: "w".into(),

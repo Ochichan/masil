@@ -74,6 +74,48 @@ enum ReceiptState {
 }
 
 impl Manager {
+    pub(crate) async fn workspace_recovery_entries(&self) -> Result<Vec<Value>, String> {
+        if super::operation_store_status(&self.native.socket)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.operation_store().await?.workspace_recovery_entries()
+    }
+
+    pub(crate) async fn record_workspace_layout(
+        &self,
+        digest: &str,
+        path: &Path,
+        boot: &str,
+        complete: bool,
+    ) -> Result<(), String> {
+        super::valid_boot(boot)?;
+        if digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.boot().await? != boot
+        {
+            return Err("invalid workspace layout identity".into());
+        }
+        let mut store = self.operation_store().await?;
+        let (plan, _) = store.restore_plan(
+            &format!("workspace:{digest}"),
+            &path.to_string_lossy(),
+            &[],
+            now_ms(),
+        )?;
+        // A session snapshot has at most 4096 panes, indexed 0..4095.
+        let target = RestoreTarget {
+            index: 4096,
+            stage: if complete { "ready" } else { "layout_pending" }.into(),
+            boot: Some(boot.into()),
+            attempt: 0,
+            start_key: None,
+            pane_id: None,
+            run: None,
+            detail: None,
+        };
+        store.restore_set(plan, "workspace-layout", &target, now_ms())
+    }
+
     /// Immutable session snapshots still needed by incomplete workspace
     /// restoration. Reading this list does not create a management store.
     pub(crate) async fn workspace_recovery_snapshots(&self) -> Result<Vec<String>, String> {

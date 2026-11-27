@@ -11,6 +11,7 @@ import unittest
 
 from test_compatibility import MASIL, Server, wait_for
 from test_managed_agents import AGENT, ManagedAgents as _ManagedAgents
+from test_workspace_startup import start_client, stop_client, client_sessions
 
 
 class ManagedRestore(_ManagedAgents):
@@ -67,6 +68,137 @@ class ManagedRestore(_ManagedAgents):
         generation = self.server.text('display-message', '-p', '-t', pane,
                                       '#{masil_pty_generation}').strip()
         return pane, generation
+
+    def restart_empty_server(self):
+        self.server.run('kill-server')
+        configuration = self.server.path / 'empty-server.conf'
+        configuration.write_text('set-option -s exit-empty off\n')
+        subprocess.run([str(MASIL), '-S', str(self.server.socket), '-f', str(configuration),
+                        'start-server'], env=self.env, check=True, capture_output=True)
+
+    def test_cold_workspace_startup_restores_native_first_pane_and_layout(self):
+        self.start('builder')
+        self.report_session('builder', 'cold-native-session')
+        self.server.run('kill-window', '-t', 'main:0')
+        self.server.run('split-window', '-h', '-t', 'main:', '/bin/sh')
+        self.session_cli('save', '--auto')
+        before = len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines())
+        self.restart_empty_server()
+        restored = self.session_cli('startup')
+        self.assertEqual(restored['stage'], 'restored', restored)
+        self.assertTrue(restored['layout_complete'], restored)
+        self.assertEqual(restored['resumed'], 1, restored)
+        self.assertEqual(restored['failed'], 0, restored)
+        self.assertEqual(len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()), before)
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running')
+        again = self.session_cli('startup', check=False)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertEqual(len(self.cli('list')['agents']), 1)
+
+    def test_implicit_cold_entry_restores_agent_or_layout_using_saved_policy(self):
+        self.start('builder')
+        self.report_session('builder', 'implicit-native-session')
+        self.session_cli('save', '--auto')
+        before = len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines())
+        self.server.env.update(self.env)
+        for mode in ['layout', 'agents']:
+            with self.subTest(mode=mode):
+                (self.server.path / '.tmux.conf').write_text(
+                    f'set -g @masil-session-restore {mode}\n'
+                    'set -g @masil-session-autosave off\n')
+                self.server.run('kill-server')
+                master, child = start_client(self.server)
+                try:
+                    wait_for(lambda: client_sessions(self.server) == 'main', timeout=12)
+                    report = json.loads(self.server.text(
+                        'show-options', '-gv', '@masil-workspace-restore-report'))
+                    self.assertTrue(report['layout_complete'], report)
+                    self.assertEqual(report['failed'], 0, report)
+                    self.assertEqual(report['resumed'], int(mode == 'agents'), report)
+                    self.assertEqual(len(self.server.text(
+                        'list-panes', '-a', '-F', '#{pane_id}').splitlines()), before)
+                    agents = self.cli('list')['agents']
+                    self.assertEqual(len(agents), int(mode == 'agents'))
+                    if agents:
+                        self.assertEqual(agents[0]['name'], 'builder')
+                    else:
+                        self.server.run('set-option', '-g', '@masil-session-autosave', 'on')
+                        saved = self.session_cli('save', '--auto')['snapshot']
+                        self.assertEqual(self.session_cli('slots', saved)['slots'][0]
+                                         ['native_session_ref'], 'implicit-native-session')
+                        self.server.run('set-option', '-g', '@masil-session-autosave', 'off')
+                finally:
+                    stop_client(master, child)
+
+    def test_missing_native_directory_survives_autosave_and_second_restart(self):
+        project = self.server.path / 'project'
+        project.mkdir()
+        self.cli('start', 'builder', 'codex', '--cwd', str(project))
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'idle', 4)
+        self.report_session('builder', 'missing-directory-session')
+        self.session_cli('save', '--auto')
+        self.restart_empty_server()
+        project.rmdir()
+        result = self.session_cli('startup')
+        self.assertEqual(result['failed'], 1, result)
+        latest = self.session_cli('save', '--auto')['snapshot']
+        slot = self.session_cli('slots', latest)['slots'][0]
+        self.assertEqual(slot['cwd'], str(project.resolve()))
+        project.mkdir()
+        self.restart_empty_server()
+        result = self.session_cli('startup')
+        self.assertEqual(result['resumed'], 1, result)
+        self.assertEqual(result['failed'], 0, result)
+        self.assertEqual(self.cli('get', 'builder')['cwd'], str(project.resolve()))
+
+    def test_startup_chooses_newer_manual_snapshot_over_old_autosave(self):
+        automatic = self.session_cli('save', '--auto')['snapshot']
+        self.server.run('new-window', '-d', '-n', 'newer-work', '/bin/sh')
+        manual = self.session_cli('save')['snapshot']
+        self.assertNotEqual(automatic, manual)
+        directory = Path(self.env['HOME']) / '.local/share/masil/sessions'
+        # Filenames and per-kind suffixes are not the capture-time ordering.
+        (directory / (automatic + '.json')).rename(directory / '20990101-000000-auto.json')
+        foreign = json.loads((directory / (manual + '.json')).read_text())
+        foreign['source']['server_key'] = '0' * 64
+        foreign['created_at_ms'] += 100000
+        (directory / '20990102-000000-auto.json').write_text(json.dumps(foreign))
+        (directory / '20990103-000000-auto.json').write_text('{invalid')
+        self.restart_empty_server()
+        restored = self.session_cli('startup')
+        self.assertEqual(restored['snapshot'], manual, restored)
+        self.assertIn('newer-work', self.server.text('list-windows', '-a', '-F', '#{window_name}'))
+
+    def test_cold_start_never_replays_saved_shell_commands(self):
+        name = self.session_cli('save', '--auto')['snapshot']
+        path = Path(self.env['HOME']) / '.local/share/masil/sessions' / (name + '.json')
+        snapshot = json.loads(path.read_text())
+        marker = self.server.path / 'unexpected-command'
+        snapshot['sessions'][0]['windows'][0]['panes'][0]['command'] = ['touch', str(marker)]
+        path.write_text(json.dumps(snapshot))
+        self.restart_empty_server()
+        self.server.run('set-option', '-g', '@masil-restore-commands', 'touch')
+        self.assertEqual(self.session_cli('startup')['stage'], 'restored')
+        self.assertFalse(marker.exists())
+
+    def test_failed_native_reference_is_carried_into_the_next_workspace_snapshot(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        executable = self.fixture / 'codex'
+        permissions = executable.stat().st_mode
+        try:
+            executable.chmod(0o600)
+            result = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            latest = self.session_cli('save', '--auto')['snapshot']
+        finally:
+            executable.chmod(permissions)
+        path = Path(self.env['HOME']) / '.local/share/masil/sessions' / (latest + '.json')
+        document = json.loads(path.read_text())
+        held = next(p for s in document['sessions'] for w in s['windows'] for p in w['panes']
+                    if p['origin'] == pane)['native']
+        self.assertEqual(held['session_ref'], 'workspace-native-session')
+        self.assertTrue(held['pending'])
 
     def test_workspace_resume_uses_reserved_pane_and_replays_without_duplication(self):
         saved, slot = self.workspace_slot('PROMPT-MUST-NOT-REPLAY')

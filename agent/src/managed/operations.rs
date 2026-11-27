@@ -1601,6 +1601,24 @@ impl Store {
             .map_err(sql)
     }
 
+    pub(crate) fn workspace_recovery_entries(&self) -> Result<Vec<Value>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT p.snapshot_path,t.target,t.stage,t.boot,t.pane_id,t.run,t.detail
+             FROM restore_plans p JOIN restore_targets t ON t.plan_id=p.id
+             WHERE p.snapshot_sha256 LIKE 'workspace:%' AND t.stage NOT IN ('ready','dismissed')
+             ORDER BY p.updated_ms DESC,t.target",
+            )
+            .map_err(sql)?;
+        statement.query_map([], |row| Ok(json!({
+            "path": row.get::<_,String>(0)?, "index": row.get::<_,i64>(1)?,
+            "stage": row.get::<_,String>(2)?, "boot": row.get::<_,Option<String>>(3)?,
+            "pane_id": row.get::<_,Option<String>>(4)?, "run": row.get::<_,Option<String>>(5)?,
+            "detail": row.get::<_,Option<String>>(6)?,
+        }))).map_err(sql)?.collect::<Result<_,_>>().map_err(sql)
+    }
+
     /// The targets of a plan that got anywhere, by snapshot index.
     pub fn restore_targets(
         &self,

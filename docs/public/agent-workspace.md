@@ -34,10 +34,10 @@ This work implements the approved 44-feature workspace plan. The native terminal
 
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
-| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live-server reattach implemented; cold restoration remains. |
-| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Settings/provenance foundation; startup and recovery work remains. |
-| M-03 | 복원 범위·제외 대상 설정 | W01 | in progress | Settings/provenance foundation; startup and recovery work remains. |
-| M-04 | 복원 결과와 실패 항목만 재시도 | W03 | in progress | Durable reserved-pane retry and pinned recovery records; UI and startup integration remain. |
+| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live reattach and cold native restoration connected; explicit close/shutdown handling and recovery UI remain. |
+| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default five-second changed-state saving connected; lifecycle persistence and capacity controls remain. |
+| M-03 | 복원 범위·제외 대상 설정 | W01 | in progress | Off/layout/agents settings applied at startup; target exclusions remain. |
+| M-04 | 복원 결과와 실패 항목만 재시도 | W03 | in progress | Durable reserved-pane retry, startup report and retained failed references; recovery UI remains. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | pending | — |
 | M-07 | 통합 Go To | W04 | pending | — |
@@ -119,3 +119,15 @@ An unresolved workspace journal pins its original snapshot across automatic rete
 Cold-server startup, automatic layout reservation, close/shutdown cause handling and default first-run autosave remain to be connected. This checkpoint does not complete M-01–M-05.
 
 Reserved-pane checkpoint verification: `make test-ci` passed 34 tests. Rust session tests passed 27, operation-store tests 47, core-action tests 83, and the launch-filtered tests 17. The filtered sets overlap and are not a distinct-test total. Independent review findings about renamed live conversations, pin/prune races, competing placement claims and malformed placement admission were corrected and covered by regressions.
+
+## Cold-start integration checkpoint
+
+An implicit cold interactive launch now waits for final user configuration, then restores the newest valid snapshot for that machine/user/socket. Pending interrupted layouts keep their pinned source. Concurrent initial clients share one helper; disconnecting the first client does not cancel restoration. Empty workspaces create one native session. Failed or malformed helper reports use native startup without selecting a partial layout.
+
+Native conversation slots start as inert panes. `layout` reserves them without starting agents; `agents` resumes them through the guarded durable launch. Every native reservation is journaled before releasing layout protection. Deferred or failed references and their original working directories survive subsequent autosaves. Ordinary shell commands and original one-shot provider prompts are not replayed. The most recently attached restored session is selected.
+
+Changed workspaces save every five seconds by default without a manual save. Both a new saver and a surviving saver wait for final configuration. Turning saving off stops writes; enabling it in settings starts a saver when necessary. An explicit legacy `@masil-autosave` interval remains supported in minutes.
+
+The bounded startup result is stored in `@masil-workspace-restore-report`. Explicit close/shutdown causes, interrupted-layout retry UI, exclusions, snapshot capacity limits and the remaining workspace features are still in progress. This commit does not mark M-01–M-05 complete.
+
+Verification: `make test-ci` passed 51 tests on the final release build; session Rust tests passed 28 and settings Rust tests passed 27. All 10 upstream-comparison compatibility tests passed after building the baseline. Three local layer/autosaver regressions also passed. Independent review found no remaining blocking issue in this scope after correcting reference pinning, original-directory retention, snapshot time ordering and configuration-read races.

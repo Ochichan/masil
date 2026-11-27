@@ -546,6 +546,16 @@ pub(crate) fn apply(
             Err(error) => Outcome::Failed(format!("not saved: {error}")),
         };
     }
+    if setting.key == "@masil-session-autosave" && value == "on" {
+        let socket = server.socket.to_string_lossy();
+        if !crate::session::autosave_running(&server.socket)
+            && let Err(error) = crate::session::start_autosave(&socket)
+        {
+            return Outcome::Failed(format!(
+                "saved, but could not start workspace autosave: {error}"
+            ));
+        }
+    }
     for text in &sources {
         if let Err(error) = server.source(text) {
             return Outcome::Failed(error);

@@ -4,14 +4,57 @@
 import json
 from pathlib import Path
 import subprocess
+import time
 import unittest
 
 from test_compatibility import MASIL, Server
+from test_compatibility import wait_for
+from test_workspace_startup import ProductServer
 
 AGENT = MASIL.with_name('masil-agent')
 
 
 class SessionStorage(unittest.TestCase):
+    def test_fresh_workspace_saves_without_manual_save_and_running_opt_out_stops_writes(self):
+        with ProductServer(MASIL) as server:
+            directory = self.directory(server.path)
+            wait_for(lambda: bool(list(directory.glob('*.json'))), timeout=9)
+            server.run('set-option', '-g', '@masil-session-autosave', 'off')
+            before = set(directory.glob('*.json'))
+            server.run('select-pane', '-T', 'must remain unsaved while disabled')
+            time.sleep(6)
+            self.assertEqual(set(directory.glob('*.json')), before)
+            server.run('set-option', '-g', '@masil-session-autosave', 'on')
+            wait_for(lambda: set(directory.glob('*.json')) != before, timeout=9)
+
+    def test_existing_saver_waits_for_configuration_after_fast_server_restart(self):
+        with ProductServer(MASIL) as server:
+            directory = self.directory(server.path)
+            wait_for(lambda: bool(list(directory.glob('*.json'))), timeout=9)
+            before = set(directory.glob('*.json'))
+            (server.path / '.tmux.conf').write_text(
+                'new-session -d -s config-work /bin/sh\n'
+                "run-shell 'sleep 7'\n"
+                'set -g @masil-session-autosave off\n')
+            server.run('kill-server')
+            server.run('start-server')
+            self.assertEqual(set(directory.glob('*.json')), before)
+            self.assertEqual(server.text('show-options', '-gv',
+                                         '@masil-session-autosave').strip(), 'off')
+
+    def test_saved_opt_out_is_read_after_final_configuration(self):
+        server = ProductServer(MASIL)
+        (server.path / '.tmux.conf').write_text('set -g @masil-session-autosave off\n')
+        with server:
+            time.sleep(6)
+            self.assertEqual(list(self.directory(server.path).glob('*.json')), [])
+            result = subprocess.run(
+                [str(AGENT), 'settings', '--socket', str(server.socket),
+                 '--set', '@masil-session-autosave', 'on'],
+                env=server.env, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            wait_for(lambda: bool(list(self.directory(server.path).glob('*.json'))), timeout=9)
+
     def test_policy_defaults_and_explicit_opt_out_are_independent(self):
         with Server(MASIL) as server:
             defaults = self.command(server, server.path, 'policy')

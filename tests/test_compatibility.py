@@ -112,6 +112,19 @@ class BasicContracts(unittest.TestCase):
                 child.wait(timeout=3)
             self.assertEqual(len(server.text('list-windows').splitlines()), 2)
 
+    def test_reserved_session_starts_without_a_process_and_rejects_commands(self):
+        with Server(MASIL) as server:
+            self.assertEqual(server.text('show-options', '-gqv',
+                                         '@masil-workspace-config-ready'), '')
+            pane = server.text('new-session', '-dR', '-s', 'reserved', '-P',
+                               '-F', '#{pane_id}').strip()
+            self.assertEqual(server.text('display-message', '-p', '-t', pane,
+                                         '#{pane_pid}').strip(), '')
+            refused = server.run('new-session', '-dR', '-s', 'refused',
+                                 '/bin/sh', check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertNotIn('refused', server.text('list-sessions', '-F', '#{session_name}'))
+
     def test_control_mode_round_trip(self):
         with Server(MASIL) as server:
             child = subprocess.Popen(
@@ -146,7 +159,8 @@ class Compatibility(unittest.TestCase):
             extension = ('[-bdefGhIklPvWZ]', '[-bdefhIklPvWZ]')
             for query in queries:
                 with self.subTest(query=query):
-                    self.assertEqual(base.text(*query), masil.text(*query).replace(*extension))
+                    self.assertEqual(base.text(*query), masil.text(*query).replace(*extension)
+                                     .replace('[-AdDEPRX]', '[-AdDEPX]'))
             self.assertEqual(len(masil.text('list-commands').splitlines()), 92)
             self.assertEqual(masil.text('show-options', '-gv', 'prefix').strip(), 'C-b')
 
