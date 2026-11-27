@@ -120,9 +120,9 @@ def client_sessions(server):
     ).stdout.strip()
 
 
-def start_client(server, *args):
+def start_client(server, *args, width=120, height=40):
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', height, width, 0, 0))
     child = subprocess.Popen(
         [server.binary, '-S', str(server.socket), *args],
         stdin=slave, stdout=slave, stderr=slave, env=server.env,

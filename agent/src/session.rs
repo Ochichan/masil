@@ -20,20 +20,21 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
+mod history;
+mod history_menu;
 mod lifecycle;
 mod native;
 pub(crate) mod policy;
 mod recovery;
 mod report;
 mod report_menu;
+mod retention;
 mod source;
 mod startup;
 use native::NativeResume;
 use source::Source;
 
 const VERSION: u32 = 2;
-/// Automatic snapshots kept per server. Manual snapshots are never pruned.
-const KEEP: usize = 20;
 /// Snapshots listed in the restore menu.
 const MENU_ITEMS: usize = 12;
 const MENU_BORDER_ROWS: usize = 2;
@@ -147,7 +148,7 @@ struct Options {
 fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
      save [--auto]|list|policy|startup|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
-     preview [NAME]|restore [NAME]|menu [PAGE]|report|report-menu [PAGE]|\
+     history|preview [NAME]|restore [NAME]|restore-reviewed NAME DIGEST|menu [PAGE]|report|report-menu [PAGE]|\
      retry-recovery DIGEST INDEX BOOT|autosave [--boot]"
         .into()
 }
@@ -195,6 +196,30 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["history"] => {
+            let entries = history::list(&options.socket)?;
+            let usage = history::usage(&entries);
+            Ok((
+                0,
+                Some(serde_json::json!({"snapshots":entries,"storage":usage}).to_string()),
+            ))
+        }
+        ["preview-menu", name, digest] | ["preview-menu", name, digest, _] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("preview-menu requires --client")?;
+            let page = match words.get(3) {
+                None => 0,
+                Some(value) => value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or("invalid preview page")?,
+            };
+            history_menu::menu(server, &options.socket, client, korean, name, digest, page)?;
+            Ok((0, None))
+        }
         ["report"] => Ok((0, Some(report::read(server, &options.socket)?.to_string()))),
         ["report-menu"] | ["report-menu", _] => {
             let client = options
@@ -361,18 +386,28 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
             Ok((0, Some(serde_json::Value::Array(list).to_string())))
         }
         ["preview"] | ["preview", _] => {
-            let (name, snapshot) = selected_snapshot(&words, "preview", &text)?;
-            let plan = plan_restore(server, &snapshot)?;
-            let output = serde_json::json!({
-                "stage": "preview",
-                "snapshot": name,
-                "sessions": plan.sessions,
-                "counts": plan.counts,
-            });
+            let name = match words.get(1) {
+                Some(name) => valid_name(name)?.to_owned(),
+                None => history::list(&options.socket)?
+                    .into_iter()
+                    .find(|entry| entry.digest.is_some())
+                    .map(|entry| entry.name)
+                    .ok_or_else(|| {
+                        text(
+                            "No readable saved sessions",
+                            "읽을 수 있는 저장본이 없습니다",
+                        )
+                    })?,
+            };
+            let output = history::preview(server, &options.socket, &name, None)?;
             Ok((0, Some(output.to_string())))
         }
-        ["restore"] | ["restore", _] => {
-            let (name, snapshot) = selected_snapshot(&words, "restore", &text)?;
+        ["restore"] | ["restore", _] | ["restore-reviewed", _, _] => {
+            let (name, snapshot) = if let ["restore-reviewed", name, digest] = words.as_slice() {
+                history::load_checked(name, digest)?
+            } else {
+                selected_snapshot(&words, "restore", &text)?
+            };
             let plan = plan_restore(server, &snapshot)?;
             let report = execute_restore(
                 server,
@@ -915,6 +950,17 @@ fn order(name: &str) -> (&str, u32, &str) {
 }
 
 fn load(path: &Path) -> Result<Snapshot, String> {
+    decode_snapshot(&read_snapshot(path)?)
+}
+
+fn load_reviewed(path: &Path) -> Result<(Snapshot, String), String> {
+    use sha2::{Digest, Sha256};
+    let text = read_snapshot(path)?;
+    let snapshot = decode_snapshot(&text)?;
+    Ok((snapshot, format!("{:x}", Sha256::digest(text.as_bytes()))))
+}
+
+fn read_snapshot(path: &Path) -> Result<String, String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -925,10 +971,17 @@ fn load(path: &Path) -> Result<Snapshot, String> {
         return Err(format!("{} is not a snapshot", path.display()));
     }
     let mut text = String::new();
-    file.take(MAX_BYTES)
+    file.take(MAX_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|error| error.to_string())?;
-    let snapshot: Snapshot = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err("snapshot exceeds the file size limit".into());
+    }
+    Ok(text)
+}
+
+fn decode_snapshot(text: &str) -> Result<Snapshot, String> {
+    let snapshot: Snapshot = serde_json::from_str(text).map_err(|error| error.to_string())?;
     validate(&snapshot)?;
     Ok(snapshot)
 }
@@ -1051,7 +1104,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (year, month, date)
 }
 
-/// Local time for menus, as MM-DD HH:MM.
+/// Local time for menus, as MM-DD HH:MM:SS.
 fn local_time(ms: u64) -> String {
     let seconds = (ms / 1000) as libc::time_t;
     // SAFETY: tm is plain data and localtime_r writes it fully on success.
@@ -1061,11 +1114,12 @@ fn local_time(ms: u64) -> String {
         return stamp(ms);
     }
     format!(
-        "{:02}-{:02} {:02}:{:02}",
+        "{:02}-{:02} {:02}:{:02}:{:02}",
         tm.tm_mon + 1,
         tm.tm_mday,
         tm.tm_hour,
-        tm.tm_min
+        tm.tm_min,
+        tm.tm_sec
     )
 }
 
@@ -1177,8 +1231,29 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     {
         // A failed recovery remains retryable even after enough later saves
         // would otherwise age its source snapshot out of the normal ring.
-        let protected = recovery::protected_snapshots(socket)?;
-        prune(&dir, kind, &source, &protected)?;
+        let mut protected = recovery::protected_snapshots(socket)?;
+        let committed = dir.join(format!("{name}.json"));
+        protected.insert(committed.canonicalize().unwrap_or(committed));
+        let decision = prune(&dir, kind, &source, &protected)?;
+        let warning = if decision.over_budget {
+            format!(
+                "Automatic snapshots exceed their limit or could not be pruned ({} bytes). Recovery snapshots are retained.",
+                decision.retained_bytes
+            )
+        } else {
+            String::new()
+        };
+        // The durable write already succeeded; an unavailable status channel
+        // must not turn it into a reported save failure during shutdown.
+        let _ = masil(
+            server,
+            &[
+                "set-option",
+                "-gq",
+                "@masil-workspace-storage-warning",
+                &warning,
+            ],
+        );
     }
     Ok((Some((name, snapshot)), skipped))
 }
@@ -1211,27 +1286,47 @@ fn prune(
     kind: Kind,
     source: &Source,
     protected: &HashSet<PathBuf>,
-) -> Result<(), String> {
+) -> Result<retention::Decision, String> {
     remove_stale_temporaries(dir);
     if kind == Kind::Manual {
-        return Ok(());
+        return Ok(retention::decide(&[]));
     }
     let suffix = format!("-{}", kind.as_str());
-    let names: Vec<_> = list_snapshots(dir)?
+    let candidates: Vec<_> = list_snapshots(dir)?
         .into_iter()
         .filter(|name| name.ends_with(&suffix))
-        .filter(|name| {
-            load(&dir.join(format!("{name}.json")))
-                .is_ok_and(|snapshot| snapshot.source.as_ref() == Some(source))
+        .filter_map(|name| {
+            let path = dir.join(format!("{name}.json"));
+            let snapshot = load(&path).ok()?;
+            if snapshot.source.as_ref() != Some(source) || snapshot.kind != "auto" {
+                return None;
+            }
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some(retention::Candidate {
+                name,
+                created_at_ms: snapshot.created_at_ms,
+                bytes: metadata.len(),
+                protected: protected.contains(&path.canonicalize().unwrap_or(path)),
+            })
         })
         .collect();
-    for name in names.iter().skip(KEEP) {
+    let mut decision = retention::decide(&candidates);
+    for name in &decision.remove {
         let path = dir.join(format!("{name}.json"));
-        if !protected.contains(&path.canonicalize().unwrap_or_else(|_| path.clone())) {
-            let _ = fs::remove_file(path);
+        if fs::remove_file(path).is_err() {
+            decision.over_budget = true;
+            decision.retained_bytes = decision.retained_bytes.saturating_add(
+                candidates
+                    .iter()
+                    .find(|entry| entry.name == *name)
+                    .map_or(0, |entry| entry.bytes),
+            );
         }
     }
-    Ok(())
+    Ok(decision)
 }
 
 // ---------------------------------------------------------------- restore
@@ -1287,6 +1382,7 @@ struct RestorePanePlan {
     cwd_exists: bool,
     command: Option<Vec<String>>,
     command_allowed: bool,
+    will_run: bool,
     resume: Option<Vec<String>>,
     #[serde(skip)]
     effective_cwd: String,
@@ -1480,6 +1576,7 @@ fn plan_restore(server: &Server, snapshot: &Snapshot) -> Result<RestorePlan, Str
                     cwd_exists,
                     command: pane.command.clone(),
                     command_allowed,
+                    will_run,
                     resume: pane.resume.clone(),
                     effective_cwd: directory(&pane.cwd),
                     title: pane.title.clone(),
@@ -2042,14 +2139,6 @@ enum MenuPageError {
     OutOfRange,
 }
 
-struct MenuSnapshot {
-    name: String,
-    created_at_ms: u64,
-    kind: String,
-    sessions: usize,
-    panes: usize,
-}
-
 /// Reads both sides of the actual drawing area. A shared window can be larger
 /// than one client, while a status column can make its window smaller.
 fn parse_menu_geometry(value: &str) -> Option<MenuGeometry> {
@@ -2217,22 +2306,14 @@ fn menu(
         )
         .into());
     }
-    let dir = snapshot_dir()?;
-    let snapshots = list_snapshots(&dir)?
-        .into_iter()
-        .filter_map(|name| {
-            let snapshot = load(&dir.join(format!("{name}.json"))).ok()?;
-            let (sessions, panes) = counts(&snapshot);
-            Some(MenuSnapshot {
-                name,
-                created_at_ms: snapshot.created_at_ms,
-                kind: snapshot.kind,
-                sessions,
-                panes,
-            })
-        })
-        .collect::<Vec<_>>();
-    let page = menu_page(snapshots.len(), geometry.height, requested_page).map_err(|error| {
+    let snapshots = history::list(socket)?;
+    let storage_warning = history::usage(&snapshots)["warning"] == true;
+    let page = menu_page(
+        snapshots.len(),
+        geometry.height.saturating_sub(usize::from(storage_warning)),
+        requested_page,
+    )
+    .map_err(|error| {
         match error {
             MenuPageError::TooShort => text(
                 "Terminal is too short for the restore menu",
@@ -2268,13 +2349,33 @@ fn menu(
     args.push(text("Restore report", "복원 결과").into());
     args.push("r".into());
     args.push(run_self(socket, client, &["report-menu"])?);
+    if storage_warning {
+        let label = nav_label(
+            text(
+                "Saved files exceed 50 MiB; manual/recovery files are kept",
+                "저장본 50 MiB 초과 · 수동/복구 저장본 보존",
+            ),
+            text("Storage exceeds 50 MiB", "저장본 50 MiB 초과"),
+            geometry.width.saturating_sub(MENU_BORDER_COLUMNS + 1),
+        );
+        args.extend([format!("-{label}"), String::new(), String::new()]);
+    }
     args.push(String::new());
     let label_width = geometry
         .width
         .saturating_sub(MENU_BORDER_COLUMNS + MENU_HOTKEY_COLUMNS);
     for (shown, snapshot) in snapshots[page.start..page.end].iter().enumerate() {
-        let label = snapshot_menu_label(
-            &local_time(snapshot.created_at_ms),
+        if snapshot.error.is_some() {
+            let label = report_menu::literal_label(
+                &format!("{} · {}", text("Unreadable", "읽을 수 없음"), snapshot.name),
+                label_width,
+            )
+            .ok_or_else(|| "restore menu is too narrow".to_owned())?;
+            args.extend([format!("-{label}"), String::new(), String::new()]);
+            continue;
+        }
+        let mut label = snapshot_menu_label(
+            &local_time(snapshot.created_at_ms.unwrap_or_default()),
             &snapshot.kind,
             snapshot.sessions,
             snapshot.panes,
@@ -2288,14 +2389,36 @@ fn menu(
             )
             .to_owned()
         })?;
-        // Labels are formats; keep a literal #.
-        args.push(label.replace('#', "##"));
+        if snapshot.source != "current" {
+            label = format!(
+                "{} · {label}",
+                if snapshot.source == "legacy" {
+                    text("Legacy", "이전 형식")
+                } else {
+                    text("Other server", "다른 서버")
+                }
+            );
+        }
+        args.push(
+            report_menu::literal_label(&label, label_width).ok_or("restore menu is too narrow")?,
+        );
         args.push(if shown < 9 {
             (shown + 1).to_string()
         } else {
             String::new()
         });
-        args.push(run_self(socket, client, &["restore", &snapshot.name])?);
+        args.push(run_self(
+            socket,
+            client,
+            &[
+                "preview-menu",
+                &snapshot.name,
+                snapshot
+                    .digest
+                    .as_deref()
+                    .ok_or("snapshot digest unavailable")?,
+            ],
+        )?);
     }
     if snapshots.is_empty() {
         let empty = nav_label(

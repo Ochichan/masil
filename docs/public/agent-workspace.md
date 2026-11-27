@@ -35,10 +35,10 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
 | M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration, explicit-close exclusion and recovery UI connected; interrupted-layout completion remains. |
-| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default saving and teardown fences connected; capacity controls and discovery-limit handling remain. |
+| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default saving, teardown fences and count/byte retention connected; discovery-limit handling remains. |
 | M-03 | 복원 범위·제외 대상 설정 | W01 | delivered | Off/layout/agents, project/name exclusions, TUI/CLI persistence; public gate 77, session tests 31, settings tests 35, real PTY save/cancel. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | delivered | Read-only report, confirmed binding, failed-only retry, guarded named-client navigation and native menu; public gate 84 and PTY flow passed. |
-| M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
+| M-05 | 저장 시점 선택·이전 배치 복구 | W02 | delivered | Read-only preview, source and command counts, byte-digest confirmation, paged native menu; public gate 89 and narrow Korean PTY passed. |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | pending | — |
 | M-07 | 통합 Go To | W04 | pending | — |
 | M-08 | 최근 작업·뒤로/앞으로 | W04 | pending | — |
@@ -175,3 +175,13 @@ The multiple-client regression exposed a pre-existing native navigation issue: `
 This checkpoint retains recovery records conservatively. Interrupted-layout rebuilding and snapshot retention capacity remain separate unfinished work in M-01/M-02.
 
 Validation: `make test-ci` passed 84 public tests on the final release build. Rust session tests passed 37, operation-store tests 50 and native UI tests 11. Existing sidebar focus and short restore-menu paging regressions passed. Real PTYs verified keyboard and mouse detail/retry/refresh/open flows and Korean report rendering. Review corrections require a provider-reported binding, preserve explicit client selection, and terminate menu option parsing before disabled labels. Native client resolution shipped separately as `c7e3016`.
+
+## Snapshot preview and retention checkpoint
+
+Selecting a saved workspace now opens a preview before restoration. It shows its timestamp, source, session/pane counts, ordinary command count and native resume count, followed by paged session/window/pane details. Missing working directories show the fallback explicitly. English and Korean previews keep provenance and both command counts visible on a 40-column terminal. Cancel leaves the workspace unchanged.
+
+`session history` lists readable, corrupt, foreign and legacy snapshots with storage usage. `session preview NAME` reads without creating panes. Every preview page and `restore-reviewed NAME DIGEST` checks the SHA-256 of the exact file bytes that were parsed. A changed file requires a new preview. Confirmation restores the already checked snapshot, avoiding a second file read between confirmation and execution.
+
+Automatic retention keeps at most 20 snapshots and 50 MiB per current source when unprotected candidates permit it. It always preserves the just-published snapshot and snapshots pinned by unresolved recovery. Manual, foreign, legacy and corrupt files are not automatically deleted. Protected data may exceed the limit; storage warnings report that condition. Retention runs only after a successful durable save, under the same lock as recovery pinning.
+
+Validation: the final release passed all 89 public tests. Session Rust tests passed 49 cases, including retention ordering and protected budgets. Integration tests cover changed bytes after preview, corrupt/foreign/legacy listing, byte limits, native preview cancellation and confirmation, and an injected file-write failure that preserves the prior snapshot without pruning. Real PTYs verified mouse paging and a 40-column Korean preview with both command counts. Independent review's narrow-terminal finding was corrected and covered by regression tests. M-05 is delivered; interrupted-layout completion and discovery-limit handling remain open.

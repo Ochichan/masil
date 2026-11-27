@@ -118,7 +118,7 @@ fn status_label(status: &str, korean: bool) -> &'static str {
 
 /// Makes user/report text literal in a tmux format and bounds both the byte
 /// count checked by menu parsing and the displayed cell width.
-fn literal_label(value: &str, width: usize) -> Option<String> {
+pub(super) fn literal_label(value: &str, width: usize) -> Option<String> {
     if width == 0 {
         return None;
     }
@@ -266,7 +266,7 @@ fn can_retry(target: &RestoreTarget) -> bool {
     target.can_retry && target.status != "unknown"
 }
 
-fn base_args(client: &str, target: &str, title: String) -> Vec<String> {
+pub(super) fn base_args(client: &str, target: &str, title: String) -> Vec<String> {
     [
         "display-menu",
         "-M",
@@ -288,19 +288,19 @@ fn base_args(client: &str, target: &str, title: String) -> Vec<String> {
     .collect()
 }
 
-fn action(args: &mut Vec<String>, label: String, key: &str, command: String) {
+pub(super) fn action(args: &mut Vec<String>, label: String, key: &str, command: String) {
     args.extend([label, key.to_owned(), command]);
 }
 
-fn disabled(args: &mut Vec<String>, label: String) {
+pub(super) fn disabled(args: &mut Vec<String>, label: String) {
     args.extend([format!("-{label}"), String::new(), String::new()]);
 }
 
-fn separator(args: &mut Vec<String>) {
+pub(super) fn separator(args: &mut Vec<String>) {
     args.push(String::new());
 }
 
-fn display(server: &Server, args: &[String]) -> Result<(), String> {
+pub(super) fn display(server: &Server, args: &[String]) -> Result<(), String> {
     let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
     masil(server, &refs).map(|_| ())
 }

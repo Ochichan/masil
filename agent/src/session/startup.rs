@@ -73,6 +73,7 @@ fn prepare(plan: &mut RestorePlan, snapshot: &Snapshot, mode: policy::RestoreMod
             for pane in &mut window.panes {
                 pane.command = None;
                 pane.command_allowed = false;
+                pane.will_run = false;
                 pane.resume = None;
                 if let Some((index, true)) =
                     slots.get(&(session.name.as_str(), window.index, pane.origin.as_str()))
@@ -311,6 +312,7 @@ mod tests {
                         cwd_exists: true,
                         command: Some(vec!["dangerous-command".into()]),
                         command_allowed: true,
+                        will_run: true,
                         resume: Some(vec!["provider".into()]),
                         effective_cwd: "/tmp".into(),
                         title: String::new(),

@@ -2,6 +2,7 @@
 """Session snapshot provenance and retention, without UI dependencies."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -9,7 +10,7 @@ import unittest
 
 from test_compatibility import MASIL, Server
 from test_compatibility import wait_for
-from test_workspace_startup import ProductServer
+from test_workspace_startup import ProductServer, start_client, stop_client, client_sessions
 
 AGENT = MASIL.with_name('masil-agent')
 
@@ -135,6 +136,149 @@ class SessionStorage(unittest.TestCase):
             self.assertIn('store_replaced', lost.stderr)
             self.assertEqual(set(directory.glob('*')), before)
             self.assertEqual(server.text('show-options', '-gqv', '@masil-operation-store').strip(), '12345')
+
+    def test_preview_is_readonly_and_restore_rejects_changed_snapshot_bytes(self):
+        with Server(MASIL) as server:
+            saved = self.command(server, server.path, 'save', '--auto')['snapshot']
+            server.run('rename-session', '-t', 'main', 'live')
+            before = server.text('list-panes', '-a', '-F', '#{pane_id}')
+            preview = self.command(server, server.path, 'preview', saved)
+            self.assertEqual(preview['source'], 'current')
+            self.assertEqual(len(preview['digest']), 64)
+            self.assertEqual(server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+            path = self.directory(server.path) / (saved + '.json')
+            # Even a byte-only change must invalidate the user's selection.
+            path.write_text(path.read_text() + '\n')
+            refused = self.command(server, server.path, 'restore-reviewed', saved,
+                                   preview['digest'], check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('snapshot_changed', refused.stderr)
+            self.assertEqual(server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+            current = self.command(server, server.path, 'preview', saved)
+            self.assertNotEqual(current['digest'], preview['digest'])
+            restored = self.command(server, server.path, 'restore-reviewed', saved, current['digest'])
+            self.assertEqual(restored['restored'], ['main'])
+            self.assertEqual(set(server.text('list-sessions', '-F', '#{session_name}').splitlines()), {'main', 'live'})
+
+    def test_history_preserves_corrupt_foreign_and_legacy_entries(self):
+        with Server(MASIL) as server:
+            saved = self.command(server, server.path, 'save', '--auto')['snapshot']
+            directory = self.directory(server.path)
+            document = json.loads((directory / (saved + '.json')).read_text())
+            foreign = json.loads(json.dumps(document))
+            foreign['source']['server_key'] = '0' * 64
+            foreign_name = '20200101-000000-auto'
+            (directory / (foreign_name + '.json')).write_text(json.dumps(foreign))
+            legacy = dict(document, version=1, kind='manual')
+            legacy.pop('source')
+            legacy_name = '20200102-000000-manual'
+            (directory / (legacy_name + '.json')).write_text(json.dumps(legacy))
+            corrupt_name = '20990101-000000-auto'
+            corrupt = directory / (corrupt_name + '.json')
+            corrupt.write_text('{broken')
+            before = {path.name: path.read_bytes() for path in directory.glob('*.json')}
+            history = self.command(server, server.path, 'history')
+            entries = {entry['name']: entry for entry in history['snapshots']}
+            self.assertEqual(entries[foreign_name]['source'], 'foreign')
+            self.assertEqual(entries[legacy_name]['source'], 'legacy')
+            self.assertIsNone(entries[corrupt_name]['digest'])
+            self.assertTrue(entries[corrupt_name]['error'])
+            self.assertIn(self.command(server, server.path, 'preview')['snapshot'],
+                          [saved, foreign_name, legacy_name])
+            self.assertEqual({path.name: path.read_bytes() for path in directory.glob('*.json')}, before)
+
+    def test_automatic_byte_budget_preserves_manual_foreign_and_corrupt_files(self):
+        with Server(MASIL) as server:
+            saved = self.command(server, server.path, 'save', '--auto')['snapshot']
+            directory = self.directory(server.path)
+            document = json.loads((directory / (saved + '.json')).read_text())
+            document['padding'] = 'x' * (7 * 1024 * 1024)
+            large = json.dumps(document)
+            for index in range(2, 10):
+                (directory / f'20200101-000000-{index}-auto.json').write_text(large)
+            manual = directory / '20190101-000000-auto.json'
+            manual.write_text(json.dumps(dict(document, kind='manual')))
+            foreign = directory / '20190102-000000-auto.json'
+            other = dict(document, source=dict(document['source'], server_key='0' * 64))
+            foreign.write_text(json.dumps(other))
+            corrupt = directory / '20190103-000000-auto.json'
+            corrupt.write_text('{broken')
+            server.run('select-pane', '-T', 'trigger bounded snapshot pruning')
+            self.command(server, server.path, 'save', '--auto')
+            self.assertTrue(manual.is_file())
+            self.assertTrue(foreign.is_file())
+            self.assertEqual(corrupt.read_text(), '{broken')
+            history = self.command(server, server.path, 'history')
+            own_auto = [entry for entry in history['snapshots']
+                        if entry['source'] == 'current' and entry['kind'] == 'auto']
+            self.assertLessEqual(sum(entry['bytes'] for entry in own_auto), 50 * 1024 * 1024)
+            self.assertLessEqual(len(own_auto), 20)
+            self.assertTrue(history['storage']['warning'])
+            self.assertGreaterEqual(history['storage']['manual_bytes'], 7 * 1024 * 1024)
+
+    def test_failed_snapshot_write_preserves_last_valid_snapshot_and_does_not_prune(self):
+        import resource
+        import signal
+        with Server(MASIL) as server:
+            self.command(server, server.path, 'save', '--auto')
+            directory = self.directory(server.path)
+            before = {path.name: path.read_bytes() for path in directory.glob('*.json')}
+            server.run('select-pane', '-T', 'x' * 4000)
+            def fail_large_regular_writes():
+                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+            failed = subprocess.run(
+                [str(AGENT), 'session', '--socket', str(server.socket), 'save', '--auto'],
+                env=server.env, text=True, capture_output=True, timeout=15,
+                preexec_fn=fail_large_regular_writes)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual({path.name: path.read_bytes() for path in directory.glob('*.json')}, before)
+            self.assertEqual(list(directory.glob('.snapshot.*.tmp')), [])
+            self.assertEqual(self.command(server, server.path, 'preview')['stage'], 'preview')
+
+    def test_native_preview_cancel_and_stale_restore_do_not_change_layout(self):
+        import select
+        with Server(MASIL) as server:
+            saved = self.command(server, server.path, 'save', '--auto')['snapshot']
+            server.run('rename-session', '-t', 'main', 'live')
+            master, child = start_client(server, '-f', '/dev/null', 'attach-session', '-t', 'live', width=40, height=12)
+            try:
+                wait_for(lambda: bool(client_sessions(server)))
+                client = server.text('list-clients', '-F', '#{client_name}').strip()
+                before = server.text('list-panes', '-a', '-F', '#{pane_id}')
+                preview = self.command(server, server.path, 'preview', saved)
+                output = bytearray()
+                def visible(text):
+                    while select.select([master], [], [], 0)[0]:
+                        data = os.read(master, 65536)
+                        if not data:
+                            break
+                        output.extend(data)
+                    return text.encode() in output
+                def show(digest):
+                    output.clear()
+                    self.command(server, server.path, '--client', client, 'preview-menu', saved,
+                                 digest, check=False)
+                    wait_for(lambda: visible('Cancel'))
+                show(preview['digest'])
+                wait_for(lambda: visible('Source: this server'))
+                wait_for(lambda: visible('Commands 0 / resumes 0'))
+                self.assertEqual(server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+                os.write(master, b'q')
+                self.assertEqual(server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+                show(preview['digest'])
+                path = self.directory(server.path) / (saved + '.json')
+                path.write_text(path.read_text() + '\n')
+                output.clear()
+                os.write(master, b'r')
+                wait_for(lambda: visible('snapshot_changed'))
+                self.assertEqual(server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+                current = self.command(server, server.path, 'preview', saved)
+                show(current['digest'])
+                os.write(master, b'r')
+                wait_for(lambda: 'main' in server.text('list-sessions', '-F', '#{session_name}').splitlines())
+            finally:
+                stop_client(master, child)
 
     def command(self, server, home, *args, check=True):
         env = dict(server.env, HOME=str(home))
