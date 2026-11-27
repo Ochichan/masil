@@ -737,67 +737,20 @@ impl Context {
     }
 
     async fn resolve_client(&self) -> Result<ClientInfo, String> {
-        let name = if let Some(name) = self.client.as_deref() {
-            require_client_name(name)?;
-            name.to_owned()
-        } else {
-            let output = self
-                .tmux(
-                    [
-                        OsString::from("list-clients"),
-                        OsString::from("-F"),
-                        OsString::from(CLIENT_FORMAT),
-                    ],
-                    None,
-                )
-                .await?;
-            let text = utf8_stdout(&output)?;
-            let mut eligible = Vec::new();
-            for line in text.lines() {
-                let fields: Vec<_> = line.split('\t').collect();
-                if fields.len() != 7 {
-                    return Err("native client list contains an unsafe client name".into());
-                }
-                if fields[1] == "0" && fields[2] == "0" {
-                    require_client_name(fields[0])?;
-                    eligible.push(fields[0].to_owned());
-                }
-            }
-            if eligible.len() != 1 {
-                return Err("native action needs one explicit eligible client".into());
-            }
-            eligible.pop().unwrap()
-        };
+        // display-message -c selects the destination for a message, not the
+        // format context when -p is used. list-clients evaluates each row in
+        // that client's own context, including its view revision.
         let output = self
             .tmux(
                 [
-                    OsString::from("display-message"),
-                    OsString::from("-p"),
-                    OsString::from("-c"),
-                    OsString::from(&name),
+                    OsString::from("list-clients"),
                     OsString::from("-F"),
                     OsString::from(CLIENT_FORMAT),
                 ],
                 None,
             )
             .await?;
-        let line = output_line(&output)?;
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 7
-            || fields[0] != name
-            || fields[1] != "0"
-            || fields[2] != "0"
-            || !valid_pane_id(fields[3])
-            || !valid_window_id(fields[4])
-        {
-            return Err("native client is detached, read-only, or ineligible".into());
-        }
-        Ok(ClientInfo {
-            name,
-            pane_id: fields[3].to_owned(),
-            id: fields[5].to_owned(),
-            view_revision: fields[6].to_owned(),
-        })
+        client_from_listing(utf8_stdout(&output)?, self.client.as_deref())
     }
 
     /// The terminal profile (`masil_client_profile`) of the client a
@@ -1540,6 +1493,44 @@ fn parse_owned(line: &str, boot: &str, manager_marker: &str) -> Result<OwnedInfo
     })
 }
 
+fn client_from_listing(text: &str, requested: Option<&str>) -> Result<ClientInfo, String> {
+    if let Some(name) = requested {
+        require_client_name(name)?;
+    }
+    let mut eligible = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 7 {
+            return Err("native client list contains an unsafe client name".into());
+        }
+        if requested.is_some_and(|name| fields[0] != name) {
+            continue;
+        }
+        if fields[1] == "0" && fields[2] == "0" {
+            require_client_name(fields[0])?;
+            eligible.push(fields);
+        }
+    }
+    if eligible.len() != 1 {
+        return Err(if requested.is_some() {
+            "native client is detached, read-only, or ineligible"
+        } else {
+            "native action needs one explicit eligible client"
+        }
+        .into());
+    }
+    let fields = eligible.pop().unwrap();
+    if !valid_pane_id(fields[3]) || !valid_window_id(fields[4]) {
+        return Err("native client is detached, read-only, or ineligible".into());
+    }
+    Ok(ClientInfo {
+        name: fields[0].to_owned(),
+        pane_id: fields[3].to_owned(),
+        id: fields[5].to_owned(),
+        view_revision: fields[6].to_owned(),
+    })
+}
+
 fn output_line(output: &ProcessOutput) -> Result<&str, String> {
     let text = utf8_stdout(output)?;
     let line = text.strip_suffix('\n').unwrap_or(text);
@@ -1676,6 +1667,33 @@ fn path_text<'a>(path: &'a Path, field: &str) -> Result<&'a str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_client_uses_its_own_view_and_never_falls_back_to_another_client() {
+        let rows = "/dev/ttys001\t0\t0\t%1\t@1\tclient-one\t7\n/dev/ttys002\t0\t0\t%2\t@2\tclient-two\t9\n";
+        let first = client_from_listing(rows, Some("/dev/ttys001")).unwrap();
+        assert_eq!(
+            (
+                first.pane_id.as_str(),
+                first.id.as_str(),
+                first.view_revision.as_str()
+            ),
+            ("%1", "client-one", "7")
+        );
+        let second = client_from_listing(rows, Some("/dev/ttys002")).unwrap();
+        assert_eq!(
+            (second.pane_id.as_str(), second.id.as_str()),
+            ("%2", "client-two")
+        );
+        assert!(client_from_listing(rows, None).is_err());
+        assert!(client_from_listing(rows, Some("/dev/ttys003")).is_err());
+        let readonly = rows.replacen("\t0\t0", "\t1\t0", 1);
+        assert!(client_from_listing(&readonly, Some("/dev/ttys001")).is_err());
+        assert_eq!(
+            client_from_listing(&readonly, None).unwrap().name,
+            "/dev/ttys002"
+        );
+    }
 
     const BOOT: &str = "01234567-89ab-4def-8123-456789abcdef";
 
