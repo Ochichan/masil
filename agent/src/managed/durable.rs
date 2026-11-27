@@ -220,6 +220,126 @@ pub(super) fn restored_launch_digest(
     )
 }
 
+pub(super) fn saved_conversation_launch_digest(
+    name: &str,
+    provider: &str,
+    cwd: &std::path::Path,
+    session: &str,
+) -> String {
+    saved_conversation_launch_digest_from_cwd_hash(name, provider, &launch_path_hash(cwd), session)
+}
+
+pub(super) fn saved_conversation_launch_digest_from_cwd_hash(
+    name: &str,
+    provider: &str,
+    saved_cwd_sha256: &str,
+    session: &str,
+) -> String {
+    sha256(
+        &json!({
+            "policy": "saved_conversation",
+            "name": name,
+            "provider": provider,
+            "saved_cwd_sha256": saved_cwd_sha256,
+            "native_session_ref": session,
+        })
+        .to_string(),
+    )
+}
+
+pub(super) fn launch_path_hash(cwd: &std::path::Path) -> String {
+    sha256(&json!(cwd).to_string())
+}
+
+#[derive(Clone, Copy)]
+enum LaunchPolicy<'a> {
+    Explicit,
+    Restored(&'a super::RestorePlacement),
+    SavedConversation,
+}
+
+impl<'a> LaunchPolicy<'a> {
+    fn restore(self) -> Option<&'a super::RestorePlacement> {
+        match self {
+            Self::Restored(placement) => Some(placement),
+            Self::Explicit | Self::SavedConversation => None,
+        }
+    }
+
+    fn enforces_native_identity(self) -> bool {
+        matches!(self, Self::Restored(_) | Self::SavedConversation)
+    }
+}
+
+fn launch_intent(
+    policy: LaunchPolicy<'_>,
+    core_path: bool,
+    provider: &str,
+    session: Option<&str>,
+    cwd: &std::path::Path,
+) -> Value {
+    match policy {
+        LaunchPolicy::SavedConversation => json!({
+            "path": if core_path { "core_ledger" } else { "native_guard" },
+            "provider": provider,
+            "native_session_requested": session,
+            "launch_policy": "saved_conversation",
+            "saved_cwd_sha256": launch_path_hash(cwd),
+        }),
+        _ if core_path => json!({
+            "path": "core_ledger",
+            "provider": provider,
+            "native_session_requested": session,
+        }),
+        _ => json!({}),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeIdentity {
+    Match,
+    Distinct,
+    Conflicting,
+}
+
+fn native_identity(
+    reported: Option<&str>,
+    requested: Option<&str>,
+    session: &str,
+) -> NativeIdentity {
+    match (reported, requested) {
+        (Some(reported), _) if reported == session => NativeIdentity::Match,
+        (Some(reported), Some(requested)) if requested == session && reported != requested => {
+            NativeIdentity::Conflicting
+        }
+        (None, Some(requested)) if requested == session => NativeIdentity::Match,
+        _ => NativeIdentity::Distinct,
+    }
+}
+
+fn durable_native_identity(
+    intent: Option<&Value>,
+    provider: &str,
+    session: &str,
+) -> NativeIdentity {
+    let Some(intent) = intent else {
+        return NativeIdentity::Conflicting;
+    };
+    let Some(recorded_provider) = intent.get("provider").and_then(Value::as_str) else {
+        return NativeIdentity::Conflicting;
+    };
+    if recorded_provider != provider {
+        return NativeIdentity::Distinct;
+    }
+    match intent.get("native_session_requested") {
+        Some(Value::String(recorded_session)) if recorded_session == session => {
+            NativeIdentity::Match
+        }
+        Some(Value::String(_)) | Some(Value::Null) => NativeIdentity::Distinct,
+        Some(_) | None => NativeIdentity::Conflicting,
+    }
+}
+
 pub(super) fn validate_restore_placement(
     placement: &super::RestorePlacement,
 ) -> Result<(), String> {
@@ -1266,7 +1386,48 @@ impl Manager {
             }),
             false,
             sandbox,
-            Some(placement),
+            LaunchPolicy::Restored(placement),
+        )
+        .await
+    }
+
+    /// Resume a saved provider conversation without replaying its original
+    /// prompt or provider arguments. The supplied operation key is pinned to
+    /// this native server boot and is the only launch attempt for this call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resume_saved_conversation(
+        &self,
+        name: &str,
+        provider: &str,
+        cwd: &std::path::Path,
+        session: &str,
+        boot: &str,
+        operation_id: &str,
+    ) -> Result<Value, String> {
+        super::valid_boot(boot)?;
+        if !operations::valid_id(operation_id) {
+            return Err(
+                "invalid_argument: operation ID must be 1–64 letters, digits, '.', '_', ':' or '-'"
+                    .into(),
+            );
+        }
+        let guard_cfg = crate::guard::config::GuardConfig::load();
+        let sandbox = crate::sandbox::resolve_start_profile(None, false, &guard_cfg.sandbox)
+            .unwrap_or(crate::sandbox::SandboxProfile::Worktree);
+        self.start_with_operation_and_sandbox_placement(
+            name,
+            provider,
+            cwd,
+            &[],
+            Some(session),
+            None,
+            Some(ClientKey {
+                pin: boot,
+                id: operation_id,
+            }),
+            false,
+            sandbox,
+            LaunchPolicy::SavedConversation,
         )
         .await
     }
@@ -1286,7 +1447,16 @@ impl Manager {
         sandbox: crate::sandbox::SandboxProfile,
     ) -> Result<Value, String> {
         self.start_with_operation_and_sandbox_placement(
-            name, provider, cwd, args, session, split, key, answers, sandbox, None,
+            name,
+            provider,
+            cwd,
+            args,
+            session,
+            split,
+            key,
+            answers,
+            sandbox,
+            LaunchPolicy::Explicit,
         )
         .await
     }
@@ -1303,8 +1473,9 @@ impl Manager {
         key: Option<ClientKey<'_>>,
         answers: bool,
         sandbox: crate::sandbox::SandboxProfile,
-        restore: Option<&super::RestorePlacement>,
+        policy: LaunchPolicy<'_>,
     ) -> Result<Value, String> {
+        let restore = policy.restore();
         if let Some(placement) = restore {
             validate_restore_placement(placement)?;
         }
@@ -1370,23 +1541,40 @@ impl Manager {
         let provider_id = crate::providers::find(provider)
             .ok_or("unknown_provider: unknown agent provider")?
             .id;
-        let canonical = cwd
-            .canonicalize()
-            .map_err(|e| format!("invalid_argument: working directory: {e}"))?;
-        let mut digest = match restore {
-            Some(placement) => restored_launch_digest(
+        let mut digest = match policy {
+            LaunchPolicy::Restored(placement) => restored_launch_digest(
                 name,
                 provider_id,
-                &canonical,
+                &cwd.canonicalize()
+                    .map_err(|e| format!("invalid_argument: working directory: {e}"))?,
                 args,
                 session.unwrap_or_default(),
                 placement,
             ),
-            None => launch_digest(name, provider_id, &canonical, args, session, split),
+            LaunchPolicy::Explicit => launch_digest(
+                name,
+                provider_id,
+                &cwd.canonicalize()
+                    .map_err(|e| format!("invalid_argument: working directory: {e}"))?,
+                args,
+                session,
+                split,
+            ),
+            // The saved path may be gone on a retry or when the conversation
+            // is already running under another name. Bind the exact supplied
+            // path so receipt replay and identity reuse precede filesystem
+            // validation; a new launch is canonicalized by `prepare_launch`.
+            LaunchPolicy::SavedConversation => saved_conversation_launch_digest(
+                name,
+                provider_id,
+                cwd,
+                session.unwrap_or_default(),
+            ),
         };
         if answers {
             digest = super::prompt::sha256(&format!("{digest}\nanswers"));
         }
+        let mut intent = launch_intent(policy, core_path, provider_id, session, cwd);
         // A retry of a finished launch answers from its record: the agent it
         // started now owns the name, so launch checks would reject it.
         // An expired attempt is resolved first for the same reason.
@@ -1410,28 +1598,145 @@ impl Manager {
                 return Ok(start_receipt(&record));
             }
         }
-        if restore.is_some()
+        if policy.enforces_native_identity()
             && let Some(native_session) = session
-            && let Some(existing) = self.list().await?.into_iter().find(|agent| {
-                agent.process == "running"
-                    && agent.provider == provider_id
-                    && (agent.session_id.as_deref() == Some(native_session)
-                        || agent.metadata.as_ref().and_then(|m| m.session.as_deref())
-                            == Some(native_session))
-            })
         {
-            // The launch lock covers this check and admission. Renaming an
-            // existing agent must not make its conversation launchable again.
-            return Ok(json!({
-                "stage": "already_running", "action": "skipped", "name": existing.name,
-                "pane_id": existing.pane_id, "run": existing.run,
-                "native_session_requested": native_session,
-                "native_session_verified": existing.session_id.as_deref() == Some(native_session),
-            }));
+            // `list` rejects an inventory beyond its discovery bound rather
+            // than returning a truncated set. Propagate that refusal: an
+            // incomplete identity search must never authorize a duplicate.
+            let agents = self.list().await?;
+            let mut conflicting = None;
+            let existing = agents.into_iter().find(|agent| {
+                if agent.process != "running" || agent.provider != provider_id {
+                    return false;
+                }
+                let identity = match policy {
+                    LaunchPolicy::Restored(_) | LaunchPolicy::SavedConversation => native_identity(
+                        agent.session_id.as_deref(),
+                        agent.binding.requested_session.as_deref(),
+                        native_session,
+                    ),
+                    LaunchPolicy::Explicit => NativeIdentity::Distinct,
+                };
+                match identity {
+                    NativeIdentity::Match => true,
+                    NativeIdentity::Conflicting => {
+                        conflicting = Some((agent.name.clone(), agent.pane_id.clone()));
+                        false
+                    }
+                    NativeIdentity::Distinct => false,
+                }
+            });
+            if let Some(existing) = existing {
+                // The launch lock covers this check and admission. Renaming an
+                // existing agent must not make its conversation launchable
+                // again. Only history callers need the serialized agent for a
+                // separately guarded focus; pane restore keeps its old shape.
+                let mut receipt = json!({
+                    "stage": "already_running", "action": "skipped", "name": existing.name,
+                    "pane_id": existing.pane_id, "run": existing.run,
+                    "native_session_requested": native_session,
+                    "native_session_verified": match policy {
+                        LaunchPolicy::SavedConversation => {
+                            existing.binding.resume.as_deref() == Some("verified")
+                                && existing.session_id.as_deref() == Some(native_session)
+                        },
+                        LaunchPolicy::Restored(_) => existing.session_id.as_deref() == Some(native_session),
+                        LaunchPolicy::Explicit => false,
+                    },
+                });
+                if matches!(policy, LaunchPolicy::SavedConversation) {
+                    receipt["boot"] = json!(existing.boot);
+                    receipt["generation"] = json!(existing.generation);
+                    receipt["agent"] = json!(existing);
+                    let operation_key = operations::key(&namespace, "start", &id);
+                    receipt["operation_key"] = json!(&operation_key);
+                    let mut durable_receipt = receipt.clone();
+                    if let Some(object) = durable_receipt.as_object_mut() {
+                        object.remove("agent");
+                    }
+                    let request = NewOperation {
+                        namespace: &namespace,
+                        action: "start",
+                        id: &id,
+                        explicit,
+                        target: name,
+                        run: None,
+                        boot: &boot,
+                        digest: &digest,
+                        payload_bytes: 0,
+                    };
+                    return match store.admit(&request, intent.clone(), now_ms())? {
+                        Admission::Dispatch(ticket) => {
+                            let evidence = json!({"receipt": durable_receipt});
+                            store.finish(
+                                &ticket,
+                                "already_running",
+                                "native_identity",
+                                Some(&evidence),
+                                now_ms(),
+                            )?;
+                            Ok(receipt)
+                        }
+                        Admission::Recorded(record) => Ok(start_receipt(&record)),
+                        Admission::NeedsReconcile(record) => Err(format!(
+                            "outcome_unknown: operation {} is still unresolved; query its receipt before retrying",
+                            record.operation_key
+                        )),
+                    };
+                }
+                return Ok(receipt);
+            }
+            if let Some((name, pane)) = conflicting {
+                return Err(format!(
+                    "identity_mismatch: running agent {name} ({pane}) requested native session {native_session} but reports a different session; refusing to duplicate an ambiguous conversation"
+                ));
+            }
+        }
+        if matches!(policy, LaunchPolicy::SavedConversation)
+            && let Some((record, identity)) = store
+                // Exhaust the unresolved set. A bounded/truncated search
+                // cannot prove that another key is safe to dispatch.
+                // The store admits at most 4,096 whole records; unresolved
+                // records are never compacted, so this cannot truncate.
+                .list(true, 4_096)?
+                .into_iter()
+                .filter(|record| record.action == "start" && record.boot == boot)
+                .find_map(|record| {
+                    let identity = durable_native_identity(
+                        record.intent(),
+                        provider_id,
+                        session.unwrap_or_default(),
+                    );
+                    (identity != NativeIdentity::Distinct).then_some((record, identity))
+                })
+        {
+            return Err(match identity {
+                NativeIdentity::Match => format!(
+                    "outcome_unknown: native conversation launch operation {} is {}; query its receipt before trying another operation",
+                    record.operation_key, record.state
+                ),
+                NativeIdentity::Conflicting => format!(
+                    "outcome_unknown: unresolved start operation {} has no safely distinguishable native conversation identity; query its receipt before resuming this conversation",
+                    record.operation_key
+                ),
+                NativeIdentity::Distinct => unreachable!(),
+            });
         }
         let mut prepared = self
             .prepare_launch(name, provider, cwd, args, session, split)
             .await?;
+        if matches!(policy, LaunchPolicy::SavedConversation) {
+            intent["launch_cwd_sha256"] = json!(launch_path_hash(&prepared.cwd));
+            intent["provider_argv_sha256"] = json!(sha256(&json!(prepared.argv).to_string()));
+            intent["launch_cwd_env"] = json!(format!(
+                "{}:{}:{}",
+                prepared.cwd_identity.0,
+                prepared.cwd_identity.1,
+                prepared.cwd.to_string_lossy()
+            ));
+            intent["launch_sandbox"] = json!(sandbox.as_str());
+        }
         prepared.answers = answers;
         prepared.core_path = core_path;
         prepared.sandbox = sandbox;
@@ -1448,16 +1753,7 @@ impl Manager {
                 digest: &digest,
                 payload_bytes: 0,
             };
-            let intent = if core_path {
-                json!({
-                    "path": "core_ledger",
-                    "provider": provider_id,
-                    "native_session_requested": session,
-                })
-            } else {
-                json!({})
-            };
-            match store.admit(&request, intent, now_ms())? {
+            match store.admit(&request, intent.clone(), now_ms())? {
                 Admission::Dispatch(ticket) => break ticket,
                 Admission::Recorded(record) => return Ok(start_receipt(&record)),
                 Admission::NeedsReconcile(record) if !reconciled => {
@@ -1980,6 +2276,148 @@ mod tests {
         assert_ne!(
             base,
             restored_launch_digest("a", "codex", cwd, &[], "resume", &changed)
+        );
+    }
+
+    #[test]
+    fn saved_conversation_digest_binds_history_policy_without_canonicalizing() {
+        let cwd = std::path::Path::new("/missing/saved/project");
+        let base = saved_conversation_launch_digest("a", "codex", cwd, "resume");
+        assert_eq!(
+            base,
+            saved_conversation_launch_digest("a", "codex", cwd, "resume")
+        );
+        assert_ne!(
+            base,
+            launch_digest("a", "codex", cwd, &[], Some("resume"), None)
+        );
+        assert_ne!(
+            base,
+            saved_conversation_launch_digest("b", "codex", cwd, "resume")
+        );
+        assert_ne!(
+            base,
+            saved_conversation_launch_digest("a", "codex", cwd, "other")
+        );
+        assert_ne!(
+            saved_conversation_launch_digest(
+                "a",
+                "codex",
+                std::path::Path::new("/saved/../project"),
+                "resume"
+            ),
+            saved_conversation_launch_digest(
+                "a",
+                "codex",
+                std::path::Path::new("/project"),
+                "resume"
+            )
+        );
+    }
+
+    #[test]
+    fn already_running_receipt_is_terminal_and_replayable() {
+        let receipt = json!({
+            "stage": "already_running",
+            "name": "renamed",
+            "pane_id": "%7",
+            "run": "live-run",
+            "operation_key": "boot:b/start/history-1",
+        });
+        let record = Record {
+            op: 1,
+            operation_key: "boot:b/start/history-1".into(),
+            action: "start".into(),
+            id: "history-1".into(),
+            explicit: true,
+            target: "saved-name".into(),
+            run: None,
+            boot: "b".into(),
+            digest: "digest".into(),
+            payload_bytes: 0,
+            state: "already_running".into(),
+            ticket: "unused-ticket".into(),
+            attempts: 1,
+            lease_until_ms: 0,
+            created_ms: 1,
+            updated_ms: 2,
+            compacted_ms: None,
+            receipts: vec![operations::ReceiptRow {
+                ordinal: 1,
+                stage: "already_running".into(),
+                source: "native_identity".into(),
+                evidence: Some(json!({"receipt": receipt})),
+                at_ms: 2,
+            }],
+        };
+        let replay = start_receipt(&record);
+        assert_eq!(replay["stage"], "already_running");
+        assert_eq!(replay["name"], "renamed");
+        assert_eq!(replay["pane_id"], "%7");
+        assert!(!proven_start_refusal(&record.state));
+    }
+
+    #[test]
+    fn native_identity_reuses_requested_or_reported_session_and_refuses_conflict() {
+        assert_eq!(
+            native_identity(Some("saved"), None, "saved"),
+            NativeIdentity::Match
+        );
+        assert_eq!(
+            native_identity(None, Some("saved"), "saved"),
+            NativeIdentity::Match
+        );
+        assert_eq!(
+            native_identity(Some("other"), Some("saved"), "saved"),
+            NativeIdentity::Conflicting
+        );
+        assert_eq!(
+            native_identity(Some("other"), None, "saved"),
+            NativeIdentity::Distinct
+        );
+        assert_eq!(
+            native_identity(None, None, "saved"),
+            NativeIdentity::Distinct
+        );
+    }
+
+    #[test]
+    fn durable_intent_distinguishes_native_identity_or_refuses_uncertainty() {
+        let intent = json!({
+            "launch_policy": "saved_conversation",
+            "provider": "codex",
+            "native_session_requested": "session-1",
+        });
+        assert_eq!(
+            durable_native_identity(Some(&intent), "codex", "session-1"),
+            NativeIdentity::Match
+        );
+        assert_eq!(
+            durable_native_identity(Some(&intent), "claude", "session-1"),
+            NativeIdentity::Distinct
+        );
+        assert_eq!(
+            durable_native_identity(Some(&intent), "codex", "session-2"),
+            NativeIdentity::Distinct
+        );
+        assert_eq!(
+            durable_native_identity(
+                Some(&json!({
+                    "provider": "codex",
+                    "native_session_requested": null,
+                })),
+                "codex",
+                "session-1"
+            ),
+            NativeIdentity::Distinct
+        );
+        assert_eq!(
+            durable_native_identity(Some(&json!({})), "codex", "session-1"),
+            NativeIdentity::Conflicting
+        );
+        assert_eq!(
+            durable_native_identity(None, "codex", "session-1"),
+            NativeIdentity::Conflicting
         );
     }
 

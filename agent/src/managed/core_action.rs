@@ -3845,7 +3845,12 @@ impl CoordinatorActions {
                 );
             }
         };
-        let expected_digest = launch_admission_digest(&request, provider.id);
+        let expected_digest = launch_admission_digest_for_intent(
+            &request,
+            provider.id,
+            record.intent(),
+            &self.socket,
+        )?;
         if record.digest != expected_digest {
             return Err("invalid_action: launch content does not match its admission".into());
         }
@@ -6510,6 +6515,132 @@ fn launch_admission_digest(request: &LaunchAction, provider: &str) -> String {
     digest
 }
 
+fn launch_admission_digest_for_intent(
+    request: &LaunchAction,
+    provider: &str,
+    intent: Option<&Value>,
+    socket: &Path,
+) -> Result<String, String> {
+    let Some(intent) = intent.filter(|intent| intent["launch_policy"] == "saved_conversation")
+    else {
+        return Ok(launch_admission_digest(request, provider));
+    };
+    let saved_cwd_sha256 = intent
+        .get("saved_cwd_sha256")
+        .and_then(Value::as_str)
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("invalid_action: saved conversation cwd digest is missing from its admission")?;
+    let launch_cwd_sha256 = intent
+        .get("launch_cwd_sha256")
+        .and_then(Value::as_str)
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("invalid_action: launch cwd digest is missing from its admission")?;
+    let admitted_provider = intent.get("provider").and_then(Value::as_str);
+    let admitted_session = intent
+        .get("native_session_requested")
+        .and_then(Value::as_str);
+    let expected_provider_argv = admitted_session
+        .and_then(|session| super::providers::resume(provider, session).ok())
+        .ok_or("invalid_action: saved conversation resume argv is invalid")?;
+    let actual_command = request
+        .provider_argv
+        .first()
+        .and_then(|command| Path::new(command).file_name())
+        .and_then(|command| command.to_str());
+    let expected_command = expected_provider_argv.first().map(String::as_str);
+    let provider_tail_matches = request.provider_argv.get(1..).is_some_and(|tail| {
+        tail.iter().eq(expected_provider_argv.iter().skip(1))
+            || (provider == "codex"
+                && tail.first().is_some_and(|word| word == "--no-daemon")
+                && tail
+                    .get(1..)
+                    .is_some_and(|tail| tail.iter().eq(expected_provider_argv.iter().skip(1))))
+    });
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("invalid_action: launch executable is unavailable: {error}"))?;
+    let admitted_cwd_env = intent
+        .get("launch_cwd_env")
+        .and_then(Value::as_str)
+        .ok_or("invalid_action: saved conversation directory environment is not admitted")?;
+    let admitted_sandbox = intent
+        .get("launch_sandbox")
+        .and_then(Value::as_str)
+        .ok_or("invalid_action: saved conversation sandbox is not admitted")?;
+    let expected_cwd_env = format!(
+        "{}:{}:{}",
+        request.cwd_dev,
+        request.cwd_ino,
+        request.cwd.to_string_lossy()
+    );
+    let mut expected_env = std::collections::BTreeMap::from([
+        ("MASIL_AGENT_RUN".to_owned(), request.run.clone()),
+        (
+            "MASIL_AGENT_SOCKET".to_owned(),
+            socket.to_string_lossy().into_owned(),
+        ),
+        (
+            "MASIL_AGENT_BIN".to_owned(),
+            executable.to_string_lossy().into_owned(),
+        ),
+        (super::LAUNCH_CWD.to_owned(), admitted_cwd_env.to_owned()),
+        (
+            super::LAUNCH_SANDBOX.to_owned(),
+            admitted_sandbox.to_owned(),
+        ),
+    ]);
+    if request.token.is_some() {
+        expected_env.insert(
+            super::tokens::VARIABLE.to_owned(),
+            super::tokens::expected_path(socket, &request.run)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let actual_env = request
+        .env
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let wrapper = [
+        executable.to_string_lossy().into_owned(),
+        "agent".into(),
+        "--socket".into(),
+        socket.to_string_lossy().into_owned(),
+        "exec-managed".into(),
+    ];
+    let wrapper_matches = request.argv.len() == wrapper.len() + request.provider_argv.len()
+        && request.argv[..wrapper.len()] == wrapper
+        && request.argv[wrapper.len()..] == request.provider_argv;
+    if request.mode != LaunchMode::Window
+        || !request.args.is_empty()
+        || request.answers
+        || admitted_provider != Some(provider)
+        || request.session.as_deref() != admitted_session
+        || admitted_session.is_none()
+        || super::durable::launch_path_hash(&request.cwd) != launch_cwd_sha256
+        || actual_command != expected_command
+        || !provider_tail_matches
+        || !wrapper_matches
+        || intent["provider_argv_sha256"]
+            != super::prompt::sha256(&json!(request.provider_argv).to_string())
+        || admitted_cwd_env != expected_cwd_env
+        || actual_env.len() != request.env.len()
+        || actual_env != expected_env
+    {
+        return Err(
+            "invalid_action: saved conversation launch content does not match its admission".into(),
+        );
+    }
+    Ok(
+        super::durable::saved_conversation_launch_digest_from_cwd_hash(
+            &request.name,
+            provider,
+            saved_cwd_sha256,
+            admitted_session.unwrap_or_default(),
+        ),
+    )
+}
+
 fn parse_keys(value: Option<&Value>) -> Result<Vec<String>, String> {
     let keys = value
         .and_then(Value::as_array)
@@ -7586,6 +7717,162 @@ mod tests {
         assert_eq!(fields["action"]["restore_slot"], "workspace:03.agent-1");
         assert!(fields["action"].get("expected_pty_generation").is_none());
         validate_guarded_action(&request).unwrap();
+    }
+
+    #[test]
+    fn saved_conversation_launch_verifies_both_saved_and_canonical_cwd() {
+        let mut params = pane_launch_params();
+        params["mode"] = json!("window");
+        params["target"] = json!("$1");
+        params["token"] = Value::Null;
+        params["env"] = json!([
+            ["MASIL_AGENT_RUN", "run"],
+            ["MASIL_AGENT_SOCKET", "/tmp/s"],
+            [
+                "MASIL_AGENT_BIN",
+                std::env::current_exe().unwrap().to_str().unwrap()
+            ],
+            ["MASIL_AGENT_CWD", "1:2:/tmp"],
+            ["MASIL_AGENT_SANDBOX", "worktree"],
+        ]);
+        params["provider_argv"] = json!(["/bin/codex", "resume", "resume-id"]);
+        params["argv"] = json!([
+            std::env::current_exe().unwrap().to_string_lossy(),
+            "agent",
+            "--socket",
+            "/tmp/s",
+            "exec-managed",
+            "/bin/codex",
+            "resume",
+            "resume-id",
+        ]);
+        params
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_pty_generation");
+        params.as_object_mut().unwrap().remove("restore_slot");
+        let ControlAction::Launch(mut action) = ControlAction::parse(&params).unwrap() else {
+            panic!("expected launch action");
+        };
+        let saved_cwd = Path::new("/saved/../project");
+        let intent = json!({
+            "launch_policy": "saved_conversation",
+            "provider": "codex",
+            "native_session_requested": "resume-id",
+            "saved_cwd_sha256": super::super::durable::launch_path_hash(saved_cwd),
+            "launch_cwd_sha256": super::super::durable::launch_path_hash(Path::new("/tmp")),
+            "provider_argv_sha256": super::super::prompt::sha256(&json!(action.provider_argv).to_string()),
+            "launch_cwd_env": "1:2:/tmp",
+            "launch_sandbox": "worktree",
+        });
+        assert_eq!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .unwrap(),
+            super::super::durable::saved_conversation_launch_digest(
+                "agent",
+                "codex",
+                saved_cwd,
+                "resume-id",
+            )
+        );
+
+        let original = action.clone();
+        action.args.push("--model".into());
+        assert!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .is_err()
+        );
+        action.args.clear();
+        action.cwd = PathBuf::from("/different");
+        assert!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .is_err()
+        );
+        action.cwd = PathBuf::from("/tmp");
+        action.provider_argv.push("--extra".into());
+        action.argv.push("--extra".into());
+        assert!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .is_err()
+        );
+        for (key, value) in [
+            ("MASIL_AGENT_CWD", "3:4:/different"),
+            ("MASIL_AGENT_SANDBOX", "off"),
+            ("MASIL_AGENT_BIN", "/tmp/other/masil-agent"),
+        ] {
+            let mut changed = original.clone();
+            changed
+                .env
+                .iter_mut()
+                .find(|(name, _)| name == key)
+                .unwrap()
+                .1 = value.into();
+            assert!(
+                launch_admission_digest_for_intent(
+                    &changed,
+                    "codex",
+                    Some(&intent),
+                    Path::new("/tmp/s")
+                )
+                .is_err()
+            );
+        }
+        let mut changed = original.clone();
+        changed
+            .env
+            .push(("LD_PRELOAD".into(), "/tmp/other.so".into()));
+        assert!(
+            launch_admission_digest_for_intent(
+                &changed,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s")
+            )
+            .is_err()
+        );
+        let mut changed = original.clone();
+        changed.provider_argv[0] = "/tmp/other/codex".into();
+        changed.argv[5] = "/tmp/other/codex".into();
+        assert!(
+            launch_admission_digest_for_intent(
+                &changed,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s")
+            )
+            .is_err()
+        );
+        let mut reordered = original;
+        reordered.env.reverse();
+        assert!(
+            launch_admission_digest_for_intent(
+                &reordered,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s")
+            )
+            .is_ok()
+        );
     }
 
     #[test]

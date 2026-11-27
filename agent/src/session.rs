@@ -20,6 +20,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
+mod conversation_menu;
+pub(crate) mod conversations;
 mod history;
 mod history_menu;
 mod lifecycle;
@@ -38,7 +40,7 @@ const VERSION: u32 = 2;
 /// Snapshots listed in the restore menu.
 const MENU_ITEMS: usize = 12;
 const MENU_BORDER_ROWS: usize = 2;
-const MENU_BASE_ROWS: usize = 3; // Save, recovery report and separator.
+const MENU_BASE_ROWS: usize = 4; // Save, recovery report, conversation history, separator.
 const MENU_PAGING_ROWS: usize = 3; // Separator plus newer and older links.
 const MENU_BORDER_COLUMNS: usize = 4;
 const MENU_HOTKEY_COLUMNS: usize = 4; // Space plus "(1)".
@@ -148,7 +150,8 @@ struct Options {
 fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
      save [--auto]|list|policy|startup|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
-     history|preview [NAME]|restore [NAME]|restore-reviewed NAME DIGEST|menu [PAGE]|report|report-menu [PAGE]|\
+     history|conversations [QUERY]|conversation SNAPSHOT DIGEST INDEX|resume-conversation SNAPSHOT DIGEST INDEX BOOT OPERATION|\
+     preview [NAME]|restore [NAME]|restore-reviewed NAME DIGEST|menu [PAGE]|report|report-menu [PAGE]|\
      retry-recovery DIGEST INDEX BOOT|autosave [--boot]"
         .into()
 }
@@ -196,6 +199,95 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["conversation", name, digest, index] => Ok((
+            0,
+            Some(
+                conversations::detail(
+                    server,
+                    &options.socket,
+                    name,
+                    digest,
+                    index.parse().map_err(|_| "invalid conversation index")?,
+                )?
+                .to_string(),
+            ),
+        )),
+        ["conversations-menu", query, page] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("conversations-menu requires --client")?;
+            let page = page
+                .parse::<usize>()
+                .ok()
+                .and_then(|p| p.checked_sub(1))
+                .ok_or("invalid history page")?;
+            conversation_menu::menu(server, &options.socket, client, korean, query, page)?;
+            Ok((0, None))
+        }
+        ["conversation-item", name, digest, index] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("conversation-item requires --client")?;
+            conversation_menu::item(
+                server,
+                &options.socket,
+                client,
+                korean,
+                name,
+                digest,
+                index.parse().map_err(|_| "invalid conversation index")?,
+            )?;
+            Ok((0, None))
+        }
+        ["copy-conversation", name, digest, index] => Ok((
+            0,
+            Some(
+                conversations::copy(
+                    server,
+                    &options.socket,
+                    options.client.as_deref(),
+                    name,
+                    digest,
+                    index.parse().map_err(|_| "invalid conversation index")?,
+                )?
+                .to_string(),
+            ),
+        )),
+        ["resume-conversation", name, digest, index, boot, operation] => {
+            let outcome = conversations::resume(
+                &options.socket,
+                options.client.as_deref(),
+                name,
+                digest,
+                index.parse().map_err(|_| "invalid conversation index")?,
+                boot,
+                operation,
+            )?;
+            if let Some(client) = options.client.as_deref() {
+                tell(
+                    server,
+                    Some(client),
+                    outcome["focus_error"].as_str().unwrap_or_else(|| {
+                        outcome["stage"]
+                            .as_str()
+                            .unwrap_or("Resume outcome available")
+                    }),
+                );
+            }
+            Ok((0, Some(outcome.to_string())))
+        }
+        ["conversations"] | ["conversations", _] => Ok((
+            0,
+            Some(
+                serde_json::to_string(&conversations::list(
+                    &options.socket,
+                    words.get(1).copied().unwrap_or(""),
+                )?)
+                .map_err(|error| error.to_string())?,
+            ),
+        )),
         ["history"] => {
             let entries = history::list(&options.socket)?;
             let usage = history::usage(&entries);
@@ -550,6 +642,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" => {
+                words.extend(args.cloned());
+                break;
+            }
             "--socket" => socket = Some(args.next().ok_or_else(usage)?.clone()),
             "--client" => client = Some(args.next().ok_or_else(usage)?.clone()),
             "--auto" => auto = true,
@@ -2349,6 +2445,9 @@ fn menu(
     args.push(text("Restore report", "복원 결과").into());
     args.push("r".into());
     args.push(run_self(socket, client, &["report-menu"])?);
+    args.push(text("Conversation history", "대화 이력").into());
+    args.push("h".into());
+    args.push(run_self(socket, client, &["conversations-menu", "", "1"])?);
     if storage_warning {
         let label = nav_label(
             text(
@@ -2818,6 +2917,25 @@ mod tests {
     }
 
     #[test]
+    fn positional_separator_keeps_search_queries_out_of_option_parsing() {
+        for query in ["--boot", "--socket", "--client", "--auto", "--"] {
+            let args = [
+                "--socket",
+                "/tmp/test.sock",
+                "--",
+                "conversations-menu",
+                query,
+                "1",
+            ]
+            .map(str::to_owned);
+            let options = parse(&args).unwrap();
+            assert_eq!(options.socket, "/tmp/test.sock");
+            assert!(!options.boot && !options.auto);
+            assert_eq!(options.words, ["conversations-menu", query, "1"]);
+        }
+    }
+
+    #[test]
     fn boot_flag_is_parsed_for_autosave() {
         let options = parse(&[
             "autosave".into(),
@@ -2902,7 +3020,7 @@ mod tests {
     #[test]
     fn restore_menu_pages_fit_and_keep_every_snapshot_reachable() {
         assert_eq!(
-            menu_page(8, 13, 0),
+            menu_page(8, 14, 0),
             Ok(MenuPage {
                 start: 0,
                 end: 8,
@@ -2911,7 +3029,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 13, 0),
+            menu_page(13, 14, 0),
             Ok(MenuPage {
                 start: 0,
                 end: 5,
@@ -2920,7 +3038,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 13, 1),
+            menu_page(13, 14, 1),
             Ok(MenuPage {
                 start: 5,
                 end: 10,
@@ -2929,7 +3047,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 13, 2),
+            menu_page(13, 14, 2),
             Ok(MenuPage {
                 start: 10,
                 end: 13,
@@ -2937,8 +3055,8 @@ mod tests {
                 older: false,
             })
         );
-        assert_eq!(menu_page(13, 13, 3), Err(MenuPageError::OutOfRange));
-        assert_eq!(menu_page(4, 7, 0), Err(MenuPageError::TooShort));
+        assert_eq!(menu_page(13, 14, 3), Err(MenuPageError::OutOfRange));
+        assert_eq!(menu_page(4, 8, 0), Err(MenuPageError::TooShort));
     }
 
     #[test]

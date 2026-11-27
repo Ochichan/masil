@@ -70,6 +70,305 @@ class ManagedRestore(_ManagedAgents):
                                       '#{masil_pty_generation}').strip()
         return pane, generation
 
+    def conversation(self):
+        entry = self.session_cli('conversations')['conversations'][0]
+        args = [entry['snapshot'], entry['digest'], str(entry['index'])]
+        return args, self.session_cli('conversation', *args)
+
+    def test_conversation_history_search_is_scoped_readonly_and_copies_native_command(self):
+        self.start('builder', '--', '--literal', 'never replay this prompt')
+        self.report_session('builder', 'history-native-session')
+        saved = self.session_cli('save', '--auto')['snapshot']
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        found = self.session_cli('conversations', 'builder codex')
+        self.assertEqual(len(found['conversations']), 1)
+        self.assertFalse(found['truncated'])
+        entry = found['conversations'][0]
+        self.assertEqual(entry['snapshot'], saved)
+        self.assertEqual(self.session_cli('conversations', 'no-matching-project')['conversations'], [])
+        args, detail = self.conversation()
+        self.assertEqual(detail['reason'], 'native_history_unverified')
+        self.assertNotIn('never replay', detail['command'])
+        self.assertIn('history-native-session', detail['command'])
+        copied = self.session_cli('copy-conversation', *args)
+        self.assertEqual(self.server.text('show-buffer', '-b', 'masil-resume').strip(), copied['command'])
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+        path = self.server.path / '.local/share/masil/sessions' / (saved + '.json')
+        document = json.loads(path.read_text())
+        document['source']['server_key'] = 'f' * 64
+        path.write_text(json.dumps(document))
+        foreign = self.session_cli('conversations')
+        self.assertEqual(foreign['conversations'], [])
+        self.assertEqual(foreign['other_sources'], 1)
+
+    def test_conversation_resume_reuses_renamed_live_session_and_fences_changed_history(self):
+        self.start('builder')
+        original = self.report_session('builder', 'history-native-session')
+        self.session_cli('save', '--auto')
+        args, detail = self.conversation()
+        self.cli('rename', 'builder', 'renamed')
+        self.start('builder')  # Reused saved name must not obscure native identity.
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        reused = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'])
+        self.assertEqual(reused['stage'], 'already_running', reused)
+        self.assertEqual(reused['run'], original['run'])
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+        path = self.server.path / '.local/share/masil/sessions' / (args[0] + '.json')
+        document = json.loads(path.read_text())
+        for session in document['sessions']:
+            for window in session['windows']:
+                for pane in window['panes']:
+                    if pane.get('native'):
+                        pane['cwd'] = str(self.server.path / 'moved-away-project')
+        path.write_text(json.dumps(document))
+        args, detail = self.conversation()
+        reused = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'])
+        self.assertEqual(reused['stage'], 'already_running', reused)
+        self.assertEqual(reused['run'], original['run'])
+        path.write_text(path.read_text() + '\n')
+        refused = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'], check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('snapshot_changed', refused.stderr)
+        path.unlink()
+        missing = self.session_cli('conversation', *args, check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_conversation_resume_concurrent_receipts_launch_only_once(self):
+        self.workspace_slot('--literal', 'do not resend')
+        args, detail = self.conversation()
+        before = len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines())
+        argv = [str(AGENT), 'session', '--socket', str(self.server.socket),
+                'resume-conversation', *args, detail['boot'], detail['operation_id']]
+        processes = [subprocess.Popen(argv, env=self.env, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) for _ in range(2)]
+        outcomes = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=25)
+            # A busy lock refuses before effect; the same operation can be replayed.
+            if process.returncode:
+                self.assertTrue('busy' in stderr or 'in progress' in stderr, stderr)
+            else:
+                outcomes.append(json.loads(stdout))
+        self.assertTrue(outcomes)
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 4)
+        agent = self.cli('get', 'builder')
+        replay = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'])
+        self.assertEqual(replay['stage'], 'process_started', replay)
+        self.assertEqual(self.cli('get', 'builder')['run'], agent['run'])
+        self.assertEqual(len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()), before + 1)
+        self.assertFalse(replay['native_session_verified'])
+        # A fresh user selection also reuses the live native conversation.
+        fresh = self.session_cli('conversation', *args)
+        reused = self.session_cli('resume-conversation', *args, fresh['boot'], fresh['operation_id'])
+        self.assertEqual(reused['stage'], 'already_running')
+        self.assertEqual(reused['run'], agent['run'])
+        self.close_and_wait('builder')
+        again = self.session_cli('conversation', *args)
+        reopened = self.session_cli('resume-conversation', *args, again['boot'], again['operation_id'])
+        self.assertEqual(reopened['stage'], 'process_started', reopened)
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 4)
+        self.assertNotEqual(self.cli('get', 'builder')['run'], agent['run'])
+
+    def test_conversation_new_selection_cannot_bypass_unknown_launch(self):
+        import sqlite3
+        self.workspace_slot()
+        args, detail = self.conversation()
+        database_path = next((self.server.path / '.local/state/masil/operations').glob('*.sqlite3'))
+        namespace = 'boot:' + detail['boot']
+        key = namespace + '/start/lost-conversation-launch'
+        with sqlite3.connect(database_path) as database:
+            database.execute('''INSERT INTO operations
+                (key,namespace,action,client_id,explicit,target,run,boot,digest,payload_bytes,
+                 state,ticket,attempts,lease_until_ms,owner_pid,created_ms,updated_ms,store_seq)
+                 VALUES (?,?, 'start','lost-conversation-launch',1,'builder',NULL,?,?,0,
+                         'outcome_unknown','unobserved-history-ticket',1,0,0,1,1,0)''',
+                (key, namespace, detail['boot'], 'a' * 64))
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        for _ in range(2):
+            selected = self.session_cli('conversation', *args)
+            refused = self.session_cli('resume-conversation', *args, selected['boot'],
+                                        selected['operation_id'], check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('outcome_unknown', refused.stderr)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_conversation_conflicting_report_cannot_duplicate_requested_session(self):
+        self.cli('start', 'builder', 'codex', '--cwd', str(self.server.path), '--session', 'requested-s')
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 4)
+        self.session_cli('save', '--auto')
+        args, detail = self.conversation()
+        reported = self.report_session('builder', 'reported-t')
+        self.assertEqual(reported['binding']['state'], 'conflict', reported['binding'])
+        self.cli('rename', 'builder', 'renamed')
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        refused = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'], check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('identity_mismatch', refused.stderr)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+        slot = self.session_cli('slots', args[0])['slots'][0]
+        pane, generation = self.reserve_slot(slot)
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        refused = self.session_cli('resume-slot', args[0], str(slot['index']), pane, generation, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('identity_mismatch', refused.stderr)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_conversation_reused_receipt_is_final_after_agent_closes(self):
+        self.start('builder')
+        self.report_session('builder', 'already-live-native')
+        self.session_cli('save', '--auto')
+        args, detail = self.conversation()
+        selected = (*args, detail['boot'], detail['operation_id'])
+        first = self.session_cli('resume-conversation', *selected)
+        self.assertEqual(first['stage'], 'already_running')
+        self.close_and_wait('builder')
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        replay = self.session_cli('resume-conversation', *selected)
+        for field in ['stage', 'operation_key', 'pane_id', 'run', 'boot', 'generation']:
+            self.assertEqual(replay[field], first[field])
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_conversation_resume_missing_directory_or_old_boot_has_no_effect(self):
+        saved, _ = self.workspace_slot()
+        path = self.server.path / '.local/share/masil/sessions' / (saved + '.json')
+        document = json.loads(path.read_text())
+        for session in document['sessions']:
+            for window in session['windows']:
+                for pane in window['panes']:
+                    if pane.get('native'):
+                        pane['cwd'] = str(self.server.path / 'missing-project')
+        path.write_text(json.dumps(document))
+        args, detail = self.conversation()
+        self.assertEqual(detail['reason'], 'missing_working_directory')
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        refused = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'], check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        refused = self.session_cli('resume-conversation', *args, '00000000-0000-0000-0000-000000000000', detail['operation_id'], check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('identity_mismatch', refused.stderr)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_conversation_history_bounds_saved_files_and_keeps_newest_reference(self):
+        saved, _ = self.workspace_slot()
+        directory = self.server.path / '.local/share/masil/sessions'
+        document = json.loads((directory / (saved + '.json')).read_text())
+        for index in range(130):
+            document['created_at_ms'] += 1
+            for session in document['sessions']:
+                for window in session['windows']:
+                    for pane in window['panes']:
+                        if pane.get('native'):
+                            pane['native']['name'] = f'new-name-{index}'
+            (directory / f'20991231-235959-{index + 2}-manual.json').write_text(json.dumps(document))
+        found = self.session_cli('conversations')
+        self.assertTrue(found['truncated'])
+        self.assertEqual(found['scanned_snapshots'], 128)
+        self.assertEqual(len(found['conversations']), 1)
+        self.assertEqual(found['conversations'][0]['name'], 'new-name-129')
+        rejected = self.session_cli('conversations', 'x' * 4097, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+
+    def test_conversation_native_menu_search_copy_and_resume(self):
+        import select
+        import time
+        self.workspace_slot()
+        self.server.run('set-environment', '-g', 'PATH', self.env['PATH'])
+        master, child = start_client(self.server, '-f', '/dev/null', 'attach-session', '-t', 'main',
+                                     width=40, height=20)
+        try:
+            wait_for(lambda: bool(client_sessions(self.server)))
+            client = self.server.text('list-clients', '-F', '#{client_name}').strip()
+            output = bytearray()
+            def visible(text):
+                while select.select([master], [], [], 0)[0]:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+                return text.encode() in output
+            self.session_cli('--client', client, 'conversations-menu', '', '1', check=False)
+            wait_for(lambda: visible('Conversation search'))
+            wait_for(lambda: visible('builder'))
+            output.clear()
+            os.write(master, b'/')
+            wait_for(lambda: visible('Search conversations:'))
+            sentinel = self.server.path / 'query-must-not-execute'
+            query = f"$(touch {sentinel}) #(touch {sentinel}) '; #{{session_name}},%Y"
+            output.clear()
+            os.write(master, query.encode() + b'\r')
+            wait_for(lambda: visible('No matches:'))
+            self.assertFalse(sentinel.exists())
+            output.clear()
+            os.write(master, b'/')
+            wait_for(lambda: visible('Search conversations:'))
+            time.sleep(.2)
+            self.assertFalse(sentinel.exists())
+            output.clear()
+            os.write(master, b'\x15codex\r')
+            wait_for(lambda: visible('builder'))
+            os.write(master, b'1')
+            wait_for(lambda: visible('Copy resume command'))
+            os.write(master, b'c')
+            wait_for(lambda: 'workspace-native-session' in self.server.run(
+                'show-buffer', '-b', 'masil-resume', check=False).stdout)
+            args, _ = self.conversation()
+            output.clear()
+            self.server.run('set-option', '-g', '@masil-lang', 'ko')
+            self.session_cli('--client', client, 'conversation-item', *args, check=False)
+            wait_for(lambda: visible('이력: 미확인'))
+            wait_for(lambda: visible('재개 / 열기'))
+            os.write(master, b'r')
+            wait_for(lambda: any(agent['name'] == 'builder' and agent['process'] == 'running'
+                                for agent in self.cli('list')['agents']), 5)
+            pane = self.cli('get', 'builder')['pane_id']
+            wait_for(lambda: self.server.text('list-clients', '-F', '#{pane_id}').strip() == pane)
+        finally:
+            stop_client(master, child)
+
+    def test_conversation_menu_paging_preserves_option_shaped_query(self):
+        import copy
+        import select
+        saved, _ = self.workspace_slot()
+        path = self.server.path / '.local/share/masil/sessions' / (saved + '.json')
+        document = json.loads(path.read_text())
+        window = next(w for s in document['sessions'] for w in s['windows']
+                      if any(p.get('native') for p in w['panes']))
+        original = next(p for p in window['panes'] if p.get('native'))
+        window['panes'] = []
+        for index in range(12):
+            pane = copy.deepcopy(original)
+            pane.update(index=index, origin=f'%{100 + index}', title='--boot')
+            pane['native']['name'] = f'builder-{index:02}'
+            pane['native']['session_ref'] = f'history-{index}'
+            pane['resume'][-1] = f'history-{index}'
+            window['panes'].append(pane)
+        path.write_text(json.dumps(document))
+        master, child = start_client(self.server, '-f', '/dev/null', 'attach-session', '-t', 'main',
+                                     width=80, height=20)
+        try:
+            wait_for(lambda: bool(client_sessions(self.server)))
+            client = self.server.text('list-clients', '-F', '#{client_name}').strip()
+            output = bytearray()
+            def visible(text):
+                while select.select([master], [], [], 0)[0]:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+                return text.encode() in output
+            self.session_cli('--client', client, '--', 'conversations-menu', '--boot', '1', check=False)
+            wait_for(lambda: visible('Next'))
+            self.assertTrue(visible('builder-00'))
+            output.clear()
+            os.write(master, b'Gkkk\r')  # Last (Cancel), then Back, Search, Next.
+            wait_for(lambda: visible('builder-09'))
+            wait_for(lambda: visible('Previous'))
+            os.write(master, b'q')
+            self.assertEqual(self.cli('list')['agents'], [])
+        finally:
+            stop_client(master, child)
+
     def restart_empty_server(self):
         self.server.run('kill-server')
         configuration = self.server.path / 'empty-server.conf'
@@ -432,17 +731,27 @@ class ManagedRestore(_ManagedAgents):
                              target['boot'], check=False)
             wait_for(lambda: visible('Agent restore details'))
             wait_for(lambda: visible('Retry restore'))
+            wait_for(lambda: visible('Back to report'))
             output.clear()
             os.write(master, b't')
             wait_for(lambda: any(agent['name'] == 'builder' and agent['process'] == 'running'
                                 for agent in self.cli('list')['agents']), 5)
             wait_for(lambda: visible('not confirmed'))
+            # Wait for the complete menu frame before deciding to refresh.
+            # A header can arrive before its Open row; refreshing on that
+            # partial frame leaves a gap in which the next key hits the shell.
+            wait_for(lambda: visible('Back to report'))
             if not visible('Open agent'):
                 output.clear()
                 os.write(master, b'r')
                 wait_for(lambda: visible('Open agent'))
+                wait_for(lambda: visible('Back to report'))
             os.write(master, b'o')
-            wait_for(lambda: self.server.text('list-clients', '-F', '#{pane_id}').strip() == pane)
+            try:
+                wait_for(lambda: self.server.text('list-clients', '-F', '#{pane_id}').strip() == pane)
+            except AssertionError as error:
+                visible('')
+                raise AssertionError(output[-3000:].decode(errors='replace')) from error
         finally:
             stop_client(master, child)
 
