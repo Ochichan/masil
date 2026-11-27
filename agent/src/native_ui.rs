@@ -534,6 +534,7 @@ impl Context {
     ) -> Result<Navigation, String> {
         let mut params = json!({
             "operation": "focus",
+            "expected_core_boot_id": expected_boot,
             "client_id": client.id,
             "expected_view_revision": client.view_revision,
             "scope": "client",
@@ -570,8 +571,7 @@ impl Context {
             if fresh.id.is_empty() || fresh.view_revision.is_empty() {
                 return Err("native client is detached, read-only, or ineligible".into());
             }
-            params["client_id"] = json!(fresh.id);
-            params["expected_view_revision"] = json!(fresh.view_revision);
+            refresh_focus_client(&mut params, &fresh);
             answer = self.core_focus_action(params).await;
         }
         let answer = answer.map_err(focus_error)?;
@@ -1319,6 +1319,14 @@ fn write_command(script: &mut String, command: &[String]) {
     script.push('\n');
 }
 
+/// A reconnect invalidates only the core's client-view baseline. The pane's
+/// boot identity remains the caller's original navigation target and is
+/// deliberately left unchanged for the coordinator to recheck.
+fn refresh_focus_client(params: &mut Value, client: &ClientInfo) {
+    params["client_id"] = json!(client.id);
+    params["expected_view_revision"] = json!(client.view_revision);
+}
+
 /// The native wording for a core focus rejection, so callers read the same
 /// text on either path. Errors that are not core rejections pass through.
 fn focus_error(error: String) -> String {
@@ -1696,6 +1704,27 @@ mod tests {
     }
 
     const BOOT: &str = "01234567-89ab-4def-8123-456789abcdef";
+
+    #[test]
+    fn focus_reconnect_refreshes_only_the_client_view_identity() {
+        let mut params = json!({
+            "expected_core_boot_id": BOOT,
+            "client_id": "old:1",
+            "expected_view_revision": "4",
+        });
+        let fresh = ClientInfo {
+            name: "/dev/ttys001".into(),
+            pane_id: "%7".into(),
+            id: "new:1".into(),
+            view_revision: "1".into(),
+        };
+
+        refresh_focus_client(&mut params, &fresh);
+
+        assert_eq!(params["expected_core_boot_id"], BOOT);
+        assert_eq!(params["client_id"], "new:1");
+        assert_eq!(params["expected_view_revision"], "1");
+    }
 
     #[test]
     fn core_focus_rejections_read_like_the_native_guard() {

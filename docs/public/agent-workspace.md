@@ -39,8 +39,8 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-03 | 복원 범위·제외 대상 설정 | W01 | delivered | Off/layout/agents, project/name exclusions, TUI/CLI persistence; public gate 77, session tests 31, settings tests 35, real PTY save/cancel. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | delivered | Read-only report, confirmed binding, failed-only retry, guarded named-client navigation and native menu; public gate 84 and PTY flow passed. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | delivered | Read-only preview, source and command counts, byte-digest confirmation, paged native menu; public gate 89 and narrow Korean PTY passed. |
-| M-06 | 에이전트 대화 이력 찾아 재개 | W04 | in progress | Saved-reference and opt-in Claude/Codex history validated by public gate 103; shared focus boot-race correction remains. |
-| M-07 | 통합 Go To | W04 | pending | — |
+| M-06 | 에이전트 대화 이력 찾아 재개 | W04 | delivered | Saved-reference/opt-in history public gate 103; focus boot correction validated by 24 Rust tests and three native navigation flows. |
+| M-07 | 통합 Go To | W04 | in progress | Exact window membership core and local inventory under implementation; palette integration remains. |
 | M-08 | 최근 작업·뒤로/앞으로 | W04 | pending | — |
 | M-09 | 프로젝트·worktree 묶음과 고정 | W04 | pending | — |
 | M-10 | 사용자·기기별 보기 유지 | W04 | pending | — |
@@ -211,3 +211,9 @@ A selection binds the provider, relative source path and exact bounded header by
 The chooser and provider lists preserve source and search text through paging, Search and Back. Both lists expose Ctrl-N/Ctrl-P page shortcuts. Provider titles are shown with a provider prefix, so titles beginning with a dash remain selectable instead of becoming disabled native-menu labels.
 
 Validation: the final release passed all 103 public tests. Session Rust tests passed 62, including six filesystem-reader cases, and the updated menu tests passed four cases. Public integration tests cover explicit-only discovery, Claude/Codex metadata, unchanged provider files, durable native resume, changed/deleted selection, unsupported readers, invalid references, symlinks/FIFOs and the 40-column chooser/copy/resume flow. The review finding about dash-prefixed titles is covered by the native chooser test. A shared focus boot-identity race found while planning M-07 remains a separate correction before M-06 is marked delivered.
+
+## Focus boot identity correction
+
+Focus now carries the caller's original server boot through the coordinator and its reconnect retry. The coordinator refuses a different connected boot before allocating a ticket, waiter or dispatch. A retry refreshes only the client ID and view revision. Reused pane/client numbers in a restarted server therefore cannot turn an old navigation request into a valid selection.
+
+The focus-filtered Rust suite passed 24 tests in the integrated tree. The isolated implementation also passed all 86 coordinator-action tests and 12 native UI tests. The rebuilt release passed named-client recovery navigation, saved-conversation search/copy/resume and external-provider chooser/resume in real PTYs. M-06 is now delivered. M-07 still requires its typed navigation inventory and palette routes.

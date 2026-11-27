@@ -2846,13 +2846,16 @@ impl CoordinatorActions {
         core: &mut Client,
         action: &FocusAction,
     ) -> Result<(Value, FocusWaiter), String> {
+        if action.expected_core_boot_id != core.core_boot_id() {
+            return Err(focus_rejection("core_boot_changed", &[]));
+        }
         if !core.supports_focus() {
             return Err("bridge_unavailable: the core does not support focus actions".into());
         }
         let nonce = nonce().map_err(|error| format!("bridge_unavailable: {error}"))?;
         let operation_key = durable_key_for_boot(
             &self.socket,
-            core.core_boot_id(),
+            &action.expected_core_boot_id,
             &nonce,
             &digest(&format!("focus:{}:{}", action.client_id, action.pane)),
         );
@@ -2864,7 +2867,7 @@ impl CoordinatorActions {
             payload_digest: digest(&wire.to_string()),
             retain: false,
             preconditions: Preconditions {
-                core_boot_id: core.core_boot_id().to_owned(),
+                core_boot_id: action.expected_core_boot_id.clone(),
                 pane_id: action.pane.clone(),
                 pty_generation: action.generation.clone(),
                 foreground_pgid: String::new(),
@@ -5917,6 +5920,7 @@ enum ControlAction {
 /// window state it can see; the core decides the shared-client question.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FocusAction {
+    expected_core_boot_id: String,
     client_id: String,
     view_revision: String,
     shared: bool,
@@ -6048,6 +6052,7 @@ impl ControlAction {
             ],
             "focus" => &[
                 "operation",
+                "expected_core_boot_id",
                 "client_id",
                 "expected_view_revision",
                 "scope",
@@ -6252,6 +6257,17 @@ fn launch_decimal(object: &serde_json::Map<String, Value>, field: &str) -> Resul
 }
 
 fn parse_focus_action(object: &serde_json::Map<String, Value>) -> Result<FocusAction, String> {
+    let expected_core_boot_id = launch_text(object, "expected_core_boot_id", 36, 36)?;
+    if !expected_core_boot_id
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+    {
+        return Err("invalid_action: expected_core_boot_id is invalid".into());
+    }
     let client_id = launch_text(object, "client_id", 1, 64)?;
     if client_id.chars().any(char::is_whitespace) {
         return Err("invalid_action: client_id is invalid".into());
@@ -6284,6 +6300,7 @@ fn parse_focus_action(object: &serde_json::Map<String, Value>) -> Result<FocusAc
         _ => return Err("invalid_action: restore_zoom is invalid".into()),
     };
     Ok(FocusAction {
+        expected_core_boot_id,
         client_id,
         view_revision: launch_decimal(object, "expected_view_revision")?,
         shared,
@@ -8253,6 +8270,7 @@ mod tests {
     fn focus_params() -> Value {
         json!({
             "operation": "focus",
+            "expected_core_boot_id": "01234567-89ab-4def-8123-456789abcdef",
             "client_id": "boot:3",
             "expected_view_revision": "12",
             "scope": "client",
@@ -8305,6 +8323,10 @@ mod tests {
         let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
             panic!("not a focus action");
         };
+        assert_eq!(
+            action.expected_core_boot_id,
+            "01234567-89ab-4def-8123-456789abcdef"
+        );
         assert_eq!(action.pane, "%7");
         assert_eq!(
             action.restore_zoom,
@@ -8325,6 +8347,11 @@ mod tests {
         assert!(action.shared && action.wire().get("restore_zoom").is_none());
 
         for (field, value) in [
+            ("expected_core_boot_id", json!("boot")),
+            (
+                "expected_core_boot_id",
+                json!("01234567-89ab-4def-8123-456789abcdeg"),
+            ),
             ("client_id", json!("")),
             ("client_id", json!("two words")),
             ("expected_view_revision", json!("-1")),
@@ -8361,6 +8388,7 @@ mod tests {
             assert!(ControlAction::parse(&params).is_err(), "{field}");
         }
         for field in [
+            "expected_core_boot_id",
             "client_id",
             "expected_view_revision",
             "scope",
@@ -8379,12 +8407,17 @@ mod tests {
             panic!("not a focus action");
         };
         let request = GuardedAction {
-            operation_key: durable_key_for_boot(Path::new("/tmp/s"), "boot", "nonce", "op"),
+            operation_key: durable_key_for_boot(
+                Path::new("/tmp/s"),
+                &action.expected_core_boot_id,
+                "nonce",
+                "op",
+            ),
             ticket: DispatchTicket { epoch: 1, seq: 0 },
             payload_digest: digest("x"),
             retain: false,
             preconditions: Preconditions {
-                core_boot_id: "boot".into(),
+                core_boot_id: action.expected_core_boot_id.clone(),
                 pane_id: action.pane.clone(),
                 pty_generation: action.generation.clone(),
                 foreground_pgid: String::new(),
@@ -8403,10 +8436,76 @@ mod tests {
         assert_eq!(fields["retain"], false);
         assert_eq!(
             fields["target"],
-            json!({"core_boot_id": "boot", "pane_id": "%7", "pty_generation": "2"})
+            json!({"core_boot_id": "01234567-89ab-4def-8123-456789abcdef",
+                "pane_id": "%7", "pty_generation": "2"})
         );
         assert_eq!(fields["preconditions"], json!({"pane_dead": false}));
         validate_guarded_action(&request).unwrap();
+    }
+
+    #[tokio::test]
+    async fn focus_rejects_a_restarted_core_before_dispatch() {
+        let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
+            panic!("not a focus action");
+        };
+        let actions = CoordinatorActions::new(
+            PathBuf::from("/nonexistent/masil-test.sock"),
+            Arc::new(PaneActionLocks::default()),
+        );
+        let (mut core, _frames, mut received) = wired_test_client();
+        core.core_boot_id = "fedcba98-7654-4cba-8765-43210fedcba9".into();
+        let ticket = core.next_ticket();
+
+        let error = actions
+            .focus(&mut core, &action)
+            .await
+            .err()
+            .expect("a stale boot is rejected");
+
+        assert_eq!(
+            error,
+            "identity_mismatch: focus target changed before delivery (core_boot_changed)"
+        );
+        assert_eq!(core.next_ticket(), ticket);
+        assert_eq!(core.request_number, 0);
+        assert!(received.try_recv().is_err(), "no guarded action dispatched");
+    }
+
+    #[tokio::test]
+    async fn focus_dispatches_when_the_reconnected_core_keeps_the_same_boot() {
+        let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
+            panic!("not a focus action");
+        };
+        let actions = CoordinatorActions::new(
+            PathBuf::from("/nonexistent/masil-test.sock"),
+            Arc::new(PaneActionLocks::default()),
+        );
+        let (mut core, _frames, received) = wired_test_client();
+        core.core_boot_id = action.expected_core_boot_id.clone();
+        let (seen, task) = scripted_core(received, |request| {
+            let mut reply = guarded_reply(&request["dispatch_ticket"], "applied");
+            reply["phase"] = json!("logical_selection_applied");
+            reply["view_revision"] = json!("13");
+            reply["affected"] = json!([]);
+            Ok(reply)
+        });
+
+        let (answer, waiter) = actions.focus(&mut core, &action).await.unwrap();
+        drop(waiter);
+        task.abort();
+
+        assert_eq!(answer["result"], "applied");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["kind"], "guarded_action");
+        assert_eq!(
+            seen[0]["operation_key"]["namespace_epoch"],
+            action.expected_core_boot_id
+        );
+        assert_eq!(
+            seen[0]["target"]["core_boot_id"],
+            action.expected_core_boot_id
+        );
     }
 
     #[test]
