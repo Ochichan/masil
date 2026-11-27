@@ -51,28 +51,37 @@ fn selected(socket: &str) -> Result<Option<String>, String> {
 }
 
 fn prepare(plan: &mut RestorePlan, snapshot: &Snapshot, mode: policy::RestoreMode, digest: &str) {
-    let mut index = 0;
-    let native: Vec<_> = snapshot
+    let slots: HashMap<_, _> = snapshot
         .sessions
         .iter()
-        .flat_map(|s| &s.windows)
-        .flat_map(|w| &w.panes)
-        .map(|p| p.native.is_some())
+        .flat_map(|s| {
+            s.windows.iter().flat_map(move |w| {
+                w.panes.iter().map(move |p| {
+                    (
+                        (s.name.as_str(), w.index, p.origin.as_str()),
+                        p.native.is_some(),
+                    )
+                })
+            })
+        })
+        .enumerate()
+        .map(|(index, (key, native))| (key, (index, native)))
         .collect();
     plan.counts.commands = 0;
-    for pane in plan
-        .sessions
-        .iter_mut()
-        .flat_map(|s| &mut s.windows)
-        .flat_map(|w| &mut w.panes)
-    {
-        pane.command = None;
-        pane.command_allowed = false;
-        pane.resume = None;
-        if mode != policy::RestoreMode::Off && native[index] {
-            pane.reservation = Some((index, recovery::slot_id(digest, index)));
+    for session in &mut plan.sessions {
+        for window in &mut session.windows {
+            for pane in &mut window.panes {
+                pane.command = None;
+                pane.command_allowed = false;
+                pane.resume = None;
+                if let Some((index, true)) =
+                    slots.get(&(session.name.as_str(), window.index, pane.origin.as_str()))
+                    && mode != policy::RestoreMode::Off
+                {
+                    pane.reservation = Some((*index, recovery::slot_id(digest, *index)));
+                }
+            }
         }
-        index += 1;
     }
 }
 
@@ -103,7 +112,14 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
         return Ok(json!({"stage":"empty"}));
     };
     let (path, snapshot, digest) = recovery::snapshot(&name, socket)?;
-    let mut plan = plan_restore(server, &snapshot)?;
+    let store_socket = Path::new(socket)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let filtered = lifecycle::filtered(socket, &snapshot, &digest)?;
+    if filtered.sessions.is_empty() {
+        return Ok(json!({"stage":"empty","snapshot":name,"closed":true}));
+    }
+    let mut plan = plan_restore(server, &filtered)?;
     prepare(&mut plan, &snapshot, mode, &digest);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -113,7 +129,15 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
     runtime.block_on(manager.record_workspace_layout(&digest, &path, boot, false))?;
     set(server, ATTEMPT_BOOT, boot)?;
     set(server, RESTORING, "on")?;
-    let mut report = Report::default();
+    let mut report = Report {
+        workspace: Some(lifecycle::BindingWriter::new(
+            &store_socket,
+            &snapshot,
+            &digest,
+            boot,
+        )?),
+        ..Report::default()
+    };
     let mut origins = HashSet::new();
     for session in &plan.sessions {
         match restore_session(
@@ -239,10 +263,13 @@ mod tests {
         window.panes[0].command = Some(vec!["dangerous-command".into()]);
         let snapshot = Snapshot {
             version: VERSION,
+            boot: None,
+            close_sequence: 0,
             source: None,
             created_at_ms: 0,
             kind: "auto".into(),
             sessions: vec![SavedSession {
+                origin: String::new(),
                 name: "work".into(),
                 last_attached: 0,
                 active_window: 1,

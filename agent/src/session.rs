@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
+mod lifecycle;
 mod native;
 pub(crate) mod policy;
 mod recovery;
@@ -55,6 +56,10 @@ const SEP: char = '\u{1f}';
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Snapshot {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
+    #[serde(default, skip_serializing_if = "zero_sequence")]
+    close_sequence: u64,
     /// Legacy snapshots remain available for explicit manual restore only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<Source>,
@@ -63,8 +68,14 @@ struct Snapshot {
     sessions: Vec<SavedSession>,
 }
 
+fn zero_sequence(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedSession {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    origin: String,
     name: String,
     last_attached: u64,
     active_window: i64,
@@ -73,6 +84,10 @@ struct SavedSession {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedWindow {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    link: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    origin: String,
     index: i64,
     name: String,
     zoomed: bool,
@@ -141,6 +156,13 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     }
     if options.boot {
         return Err(usage());
+    }
+    if let [command, boot, pairs @ ..] = options.words.as_slice()
+        && command == "record-close"
+    {
+        lifecycle::record(&options.socket, boot, pairs)?;
+        println!("{{\"stage\":\"recorded\"}}");
+        return Ok(0);
     }
     let server = Server::locate(Some(&options.socket))?;
     // From a key or menu, results go to the client's status line; run-shell
@@ -558,6 +580,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
                 "#{session_name}",
                 "#{session_last_attached}",
                 "#{window_index}",
+                "#{session_id}",
             ]),
         ],
     )?;
@@ -574,6 +597,8 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
                 "#{window_zoomed_flag}",
                 "#{window_layout}",
                 "#{@masil-columns}",
+                "#{window_id}",
+                "#{masil_workspace_link_id}",
             ]),
         ],
     )?;
@@ -603,7 +628,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
     let mut saved = Vec::new();
     let mut skipped = 0;
     for line in sessions.lines() {
-        let Some(f) = fields(line, 3) else { continue };
+        let Some(f) = fields(line, 4) else { continue };
         if f[0].is_empty() || plain(f[0]).is_none() {
             continue;
         }
@@ -612,6 +637,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
             continue;
         }
         saved.push(SavedSession {
+            origin: f[3].to_owned(),
             name: f[0].to_owned(),
             last_attached: f[1].parse().unwrap_or(0),
             active_window: f[2].parse().unwrap_or(0),
@@ -619,11 +645,13 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         });
     }
     for line in windows.lines() {
-        let Some(f) = fields(line, 6) else { continue };
+        let Some(f) = fields(line, 8) else { continue };
         let Some(session) = saved.iter_mut().find(|s| s.name == f[0]) else {
             continue;
         };
         session.windows.push(SavedWindow {
+            link: f[7].to_owned(),
+            origin: f[6].to_owned(),
             index: f[1].parse().map_err(|_| "invalid window index")?,
             name: clean(f[2]),
             zoomed: f[3] == "1",
@@ -861,15 +889,33 @@ fn validate(snapshot: &Snapshot) -> Result<(), String> {
     if snapshot.version == 1 && snapshot.source.is_some() {
         return Err("legacy snapshot cannot declare a server source".into());
     }
+    if let Some(boot) = &snapshot.boot {
+        crate::managed::valid_boot(boot)?;
+    }
+    if snapshot.close_sequence > i64::MAX as u64 {
+        return Err("invalid snapshot close sequence".into());
+    }
     if snapshot.sessions.len() > MAX_SESSIONS {
         return Err("too many sessions".into());
     }
     let mut panes = 0;
     for session in &snapshot.sessions {
+        if !session.origin.is_empty() {
+            crate::managed::Store::workspace_object("session", &session.origin)?;
+        }
         if session.name.is_empty() || bad_text(&session.name) || session.name.contains(':') {
             return Err("invalid session name".into());
         }
         for window in &session.windows {
+            if !window.link.is_empty() {
+                crate::managed::Store::workspace_object(
+                    "linkpane",
+                    &format!("{}:%0", window.link),
+                )?;
+            }
+            if !window.origin.is_empty() {
+                crate::managed::Store::workspace_object("window", &window.origin)?;
+            }
             if window.index < 0
                 || bad_text(&window.name)
                 || window.layout.len() > MAX_LAYOUT
@@ -1022,10 +1068,14 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     {
         return Err("automatic session saving is disabled".into());
     }
+    let boot = lifecycle::capture_fence(server)?;
     let source = Source::current(socket)?;
     let (sessions, skipped) = capture(server, socket)?;
     if sessions.is_empty() {
         return Ok((None, skipped));
+    }
+    if lifecycle::capture_fence(server)? != boot {
+        return Err("server restarted during workspace capture".into());
     }
     let dir = snapshot_dir()?;
     let names = list_snapshots(&dir)?;
@@ -1034,6 +1084,8 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
             let previous = load(&dir.join(format!("{name}.json"))).ok()?;
             (previous.source.as_ref() == Some(&source)).then_some(previous)
         })
+        && previous.boot.as_deref() == Some(&boot.0)
+        && previous.close_sequence == boot.1
         && previous.sessions == sessions
     {
         return Ok((None, skipped));
@@ -1042,6 +1094,8 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     let snapshot = Snapshot {
         version: VERSION,
         source: Some(source.clone()),
+        boot: Some(boot.0.clone()),
+        close_sequence: boot.1,
         created_at_ms,
         kind: kind.as_str().into(),
         sessions,
@@ -1052,6 +1106,9 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     let mut name = format!("{base}-{}", kind.as_str());
     let mut n = 2;
     loop {
+        if lifecycle::capture_fence(server)? != boot {
+            return Err("server restarted before workspace commit".into());
+        }
         match write_private(&dir.join(format!("{name}.json")), &bytes) {
             Err(error) if error == EXISTS && n < 100 => {
                 name = format!("{base}-{n}-{}", kind.as_str());
@@ -1205,6 +1262,7 @@ struct Report {
     /// `: error` when column mode failed rather than the layout falling back).
     columns_skipped: Vec<String>,
     reservations: Vec<(usize, String, String)>,
+    workspace: Option<lifecycle::BindingWriter>,
 }
 
 /// One wait for every restored shell to be ready to read a command.
@@ -1639,6 +1697,8 @@ fn restore_session(
                     &window.height.max(5).to_string(),
                 ],
                 window.panes[0].reservation.is_some(),
+                (session, window, &window.panes[0]),
+                report,
             )?;
             let first = masil(
                 server,
@@ -1676,6 +1736,8 @@ fn restore_session(
                     &literal(cwd),
                 ],
                 window.panes[0].reservation.is_some(),
+                (session, window, &window.panes[0]),
+                report,
             )?;
         }
         // Extra panes start floating; the saved layout places every pane.
@@ -1695,6 +1757,8 @@ fn restore_session(
                     &literal(&pane.effective_cwd),
                 ],
                 pane.reservation.is_some(),
+                (session, window, pane),
+                report,
             )?;
         }
         // A column layout is wider than the screen. select-layout resizes the
@@ -1831,12 +1895,36 @@ fn restore_session(
     Ok(())
 }
 
-fn create_restore_pane(server: &Server, args: &[&str], reserved: bool) -> Result<String, String> {
+fn create_restore_pane(
+    server: &Server,
+    args: &[&str],
+    reserved: bool,
+    binding: (&RestoreSessionPlan, &RestoreWindowPlan, &RestorePanePlan),
+    report: &mut Report,
+) -> Result<String, String> {
     let mut command = args.to_vec();
     if reserved {
         command.insert(1, if args[0] == "new-session" { "-R" } else { "-E" });
     }
-    masil(server, &command)
+    command.extend([
+        "-P",
+        "-F",
+        "#{pane_id}\u{1f}#{session_id}\u{1f}#{window_id}\u{1f}#{masil_workspace_link_id}",
+    ]);
+    let output = masil(server, &command)?;
+    let values = fields(output.trim_end_matches('\n'), 4).ok_or("invalid created pane identity")?;
+    if let Some(writer) = &mut report.workspace {
+        writer.record((
+            binding.0.name.clone(),
+            binding.1.index,
+            binding.2.origin.clone(),
+            values[0].to_owned(),
+            values[1].to_owned(),
+            values[2].to_owned(),
+            values[3].to_owned(),
+        ))?;
+    }
+    Ok(output)
 }
 
 fn shell_word(word: &str) -> String {
@@ -2709,16 +2797,21 @@ mod tests {
         };
         let mut snapshot = Snapshot {
             version: VERSION,
+            boot: None,
+            close_sequence: 0,
             source: Some(Source {
                 server_key: "a".repeat(64),
             }),
             created_at_ms: 0,
             kind: "manual".into(),
             sessions: vec![SavedSession {
+                origin: String::new(),
                 name: "work".into(),
                 last_attached: 0,
                 active_window: 0,
                 windows: vec![SavedWindow {
+                    link: String::new(),
+                    origin: String::new(),
                     index: 0,
                     name: "w".into(),
                     zoomed: false,
@@ -2748,6 +2841,8 @@ mod tests {
 
     pub(super) fn saved_window(columns: bool) -> SavedWindow {
         SavedWindow {
+            link: String::new(),
+            origin: String::new(),
             index: 1,
             name: "w".into(),
             zoomed: false,

@@ -38,6 +38,19 @@ static struct winlink *session_previous_alert(struct winlink *);
 static void	session_group_remove(struct session *);
 static void	session_group_synchronize1(struct session *, struct session *);
 
+static int
+session_group_winlink_used(struct winlink **used, u_int count,
+    struct winlink *wl)
+{
+	u_int	i;
+
+	for (i = 0; i < count; i++) {
+		if (used[i] == wl)
+			return (1);
+	}
+	return (0);
+}
+
 int
 session_cmp(struct session *s1, struct session *s2)
 {
@@ -690,7 +703,10 @@ session_group_synchronize1(struct session *target, struct session *s)
 {
 	struct winlinks		 old_windows, *ww;
 	struct winlink_stack	 old_lastw;
-	struct winlink		*wl, *wl2;
+	struct winlink		*wl, *wl2, *old;
+	struct winlink	       **new_links, **used_old;
+	int			*preserved;
+	u_int			 count, i, used_count = 0;
 
 	/* Don't do anything if the session is empty (it'll be destroyed). */
 	ww = &target->windows;
@@ -706,15 +722,49 @@ session_group_synchronize1(struct session *target, struct session *s)
 	/* Save the old pointer and reset it. */
 	memcpy(&old_windows, &s->windows, sizeof old_windows);
 	RB_INIT(&s->windows);
+	count = winlink_count(ww);
+	new_links = xcalloc(count, sizeof *new_links);
+	used_old = xcalloc(count, sizeof *used_old);
+	preserved = xcalloc(count, sizeof *preserved);
 
 	/* Link all the windows from the target. */
+	i = 0;
 	RB_FOREACH(wl, winlinks, ww) {
 		wl2 = winlink_add(&s->windows, wl->idx);
 		wl2->session = s;
 		winlink_set_window(wl2, wl->window);
-		events_fire_winlink("window-linked", wl2);
 		wl2->flags |= wl->flags & WINLINK_ALERTFLAGS;
+		new_links[i++] = wl2;
 	}
+
+	/* Preserve exact index/window matches before matching moved duplicates. */
+	for (i = 0; i < count; i++) {
+		wl2 = new_links[i];
+		old = winlink_find_by_index(&old_windows, wl2->idx);
+		if (old == NULL || old->window != wl2->window)
+			continue;
+		wl2->masil_workspace_id = old->masil_workspace_id;
+		used_old[used_count++] = old;
+		preserved[i] = 1;
+	}
+	for (i = 0; i < count; i++) {
+		if (preserved[i])
+			continue;
+		wl2 = new_links[i];
+		RB_FOREACH(old, winlinks, &old_windows) {
+			if (old->window == wl2->window &&
+			    !session_group_winlink_used(used_old, used_count, old)) {
+				wl2->masil_workspace_id = old->masil_workspace_id;
+				used_old[used_count++] = old;
+				break;
+			}
+		}
+	}
+	for (i = 0; i < count; i++)
+		events_fire_winlink("window-linked", new_links[i]);
+	free(preserved);
+	free(used_old);
+	free(new_links);
 
 	/* Fix up the current window. */
 	if (s->curw != NULL)
@@ -774,6 +824,7 @@ session_renumber_windows(struct session *s)
 	/* Go through the winlinks and assign new indexes. */
 	RB_FOREACH(wl, winlinks, &old_wins) {
 		wl_new = winlink_add(&s->windows, new_idx);
+		wl_new->masil_workspace_id = wl->masil_workspace_id;
 		wl_new->session = s;
 		winlink_set_window(wl_new, wl->window);
 		wl_new->flags |= wl->flags & WINLINK_ALERTFLAGS;

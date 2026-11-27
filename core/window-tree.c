@@ -1317,17 +1317,22 @@ window_tree_kill_each(__unused void *modedata, void *itemdata,
 		break;
 	case WINDOW_TREE_SESSION:
 		if (s != NULL) {
+			masil_workspace_session_closed(s);
 			server_destroy_session(s);
 			session_destroy(s, 1, __func__);
 		}
 		break;
 	case WINDOW_TREE_WINDOW:
-		if (wl != NULL)
+		if (wl != NULL) {
+			masil_workspace_window_closed(wl->window);
 			server_kill_window(wl->window, 0);
+		}
 		break;
 	case WINDOW_TREE_PANE:
-		if (wp != NULL)
+		if (wp != NULL) {
+			masil_workspace_closed("pane", wp->id);
 			server_kill_pane(wp);
+		}
 		break;
 	}
 }

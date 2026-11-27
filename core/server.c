@@ -47,6 +47,7 @@ struct tmuxproc		*server_proc;
 static int		 server_fd = -1;
 static uint64_t		 server_client_flags;
 static int		 server_exit;
+int			 masil_workspace_exiting;
 static struct event	 server_ev_accept;
 static struct event	 server_ev_tidy;
 
@@ -311,9 +312,10 @@ server_loop(void)
 	if (!TAILQ_EMPTY(&clients))
 		return (0);
 
-	if (job_still_running())
+	if (job_still_running() || masil_workspace_closes_pending())
 		return (0);
 
+	masil_workspace_exiting = 1;
 	masil_bridge_server_exiting();
 	return (1);
 }
@@ -325,6 +327,7 @@ server_send_exit(void)
 	struct client	*c, *c1;
 	struct session	*s, *s1;
 
+	masil_workspace_exiting = 1;
 	masil_bridge_server_exiting();
 	cmd_wait_for_flush();
 

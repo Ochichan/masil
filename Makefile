@@ -41,6 +41,7 @@ test-ci: core agent
 		test_install \
 		test_managed_restore.ManagedRestore.test_restore_and_repeat_do_not_duplicate_an_agent \
 		test_managed_restore.ManagedRestore.test_cold_workspace_startup_restores_native_first_pane_and_layout \
+		test_managed_restore.ManagedRestore.test_closed_shell_before_native_slot_keeps_correct_resume_binding \
 		test_managed_restore.ManagedRestore.test_implicit_cold_entry_restores_agent_or_layout_using_saved_policy \
 		test_managed_restore.ManagedRestore.test_failed_native_reference_is_carried_into_the_next_workspace_snapshot \
 		test_managed_restore.ManagedRestore.test_missing_native_directory_survives_autosave_and_second_restart \
@@ -56,6 +57,7 @@ test-ci: core agent
 		test_restore.Restore.test_a_previewed_restore_saves_the_files_first_and_writes_only_them \
 		test_session_storage \
 		test_workspace_startup \
+		test_workspace_closures \
 		test_remote_links.RemoteLinks.test_disconnect_ends_the_stream_and_starts_nothing_there
 
 # Every tests/test_*.py runs, so a new suite is never left out. A failure

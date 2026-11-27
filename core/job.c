@@ -50,6 +50,7 @@ struct job {
 
 	char			*cmd;
 	pid_t			 pid;
+	pid_t			 helper_pgid;
 	char			 tty[TTY_NAME_MAX];
 	int			 status;
 
@@ -136,6 +137,8 @@ job_run(const char *cmd, int argc, char **argv, struct environ *e,
 		}
 		goto fail;
 	case 0:
+		if ((flags & JOB_KILLGROUP) && setpgid(0, 0) != 0)
+			_exit(1);
 		proc_clear_signals(server_proc, 1);
 		sigprocmask(SIG_SETMASK, &oldset, NULL);
 
@@ -204,6 +207,10 @@ job_run(const char *cmd, int argc, char **argv, struct environ *e,
 	else
 		job->cmd = cmd_stringify_argv(argc, argv);
 	job->pid = pid;
+	if (flags & JOB_KILLGROUP) {
+		(void)setpgid(pid, pid);
+		job->helper_pgid = pid;
+	}
 	if (flags & JOB_PTY)
 		strlcpy(job->tty, tty, sizeof job->tty);
 	job->status = 0;
@@ -262,6 +269,14 @@ job_transfer(struct job *job, pid_t *pid, char *tty, size_t ttylen)
 
 	free(job);
 	return (fd);
+}
+
+/* Kill an isolated helper and descendants which inherited its group. */
+void
+job_kill_group(struct job *job)
+{
+	if ((job->flags & JOB_KILLGROUP) && job->helper_pgid > 0)
+		(void)killpg(job->helper_pgid, SIGKILL);
 }
 
 /* Kill and free an individual job. */

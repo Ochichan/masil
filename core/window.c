@@ -274,6 +274,7 @@ winlink_count(struct winlinks *wwl)
 struct winlink *
 winlink_add(struct winlinks *wwl, int idx)
 {
+	static uint64_t	 next_masil_workspace_id = 1;
 	struct winlink	*wl;
 
 	if (idx < 0) {
@@ -283,6 +284,10 @@ winlink_add(struct winlinks *wwl, int idx)
 		return (NULL);
 
 	wl = xcalloc(1, sizeof *wl);
+	if (next_masil_workspace_id == 0 ||
+	    next_masil_workspace_id > INT64_MAX)
+		fatalx("workspace winlink ID exhausted");
+	wl->masil_workspace_id = next_masil_workspace_id++;
 	wl->idx = idx;
 	RB_INSERT(winlinks, wwl, wl);
 

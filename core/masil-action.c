@@ -2804,6 +2804,7 @@ masil_action_apply(const struct masil_action_request *request,
 			*reason = MASIL_ACTION_REASON_WINDOW_UNLINKED;
 			return (MASIL_ACTION_RESULT_REJECTED);
 		}
+		masil_workspace_closed("pane", wp->id);
 		server_kill_pane(wp);
 		return (MASIL_ACTION_RESULT_APPLIED);
 	case MASIL_ACTION_INPUT_COMMIT:

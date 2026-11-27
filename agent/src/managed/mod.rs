@@ -4371,7 +4371,7 @@ fn command_word_os(arg: OsString) -> OsString {
     OsString::from_vec(bytes)
 }
 
-fn valid_boot(boot: &str) -> Result<&str, String> {
+pub(crate) fn valid_boot(boot: &str) -> Result<&str, String> {
     if boot.len() != 36
         || !boot.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {

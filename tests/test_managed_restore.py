@@ -11,6 +11,7 @@ import unittest
 
 from test_compatibility import MASIL, Server, wait_for
 from test_managed_agents import AGENT, ManagedAgents as _ManagedAgents
+from test_workspace_closures import closure_recorded, server_alive
 from test_workspace_startup import start_client, stop_client, client_sessions
 
 
@@ -75,6 +76,31 @@ class ManagedRestore(_ManagedAgents):
         configuration.write_text('set-option -s exit-empty off\n')
         subprocess.run([str(MASIL), '-S', str(self.server.socket), '-f', str(configuration),
                         'start-server'], env=self.env, check=True, capture_output=True)
+
+    def test_closed_shell_before_native_slot_keeps_correct_resume_binding(self):
+        self.start('builder')
+        self.report_session('builder', 'surviving-native-slot')
+        self.session_cli('save', '--auto')
+        (self.server.path / '.tmux.conf').write_text(
+            'set -s exit-empty off\nset -g @masil-session-autosave off\n')
+        def restart_product():
+            self.server.run('kill-server', check=False)
+            wait_for(lambda: not server_alive(self.server), timeout=5)
+            subprocess.run([str(MASIL), '-S', str(self.server.socket), 'start-server'],
+                           env=self.env, check=True, capture_output=True, timeout=10)
+            return self.session_cli('startup')
+        self.assertEqual(restart_product()['resumed'], 1)
+        shell = self.server.text('display-message', '-p', '-t', 'main:0', '#{pane_id}').strip()
+        self.server.run('kill-window', '-t', 'main:0')
+        wait_for(lambda: closure_recorded(self.server, 'pane', shell), timeout=5)
+        result = restart_product()
+        self.assertEqual(result['resumed'], 1, result)
+        self.assertEqual(len(self.server.text('list-panes', '-a').splitlines()), 1)
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'idle', 4)
+        agent = self.cli('get', 'builder')
+        self.cli('close', 'builder')
+        wait_for(lambda: closure_recorded(self.server, 'pane', agent['pane_id']), timeout=5)
+        self.assertEqual(restart_product()['stage'], 'empty')
 
     def test_cold_workspace_startup_restores_native_first_pane_and_layout(self):
         self.start('builder')

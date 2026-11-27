@@ -1526,6 +1526,7 @@ RB_HEAD(windows, window);
 /* Entry on local window list. */
 struct winlink {
 	int		 idx;
+	uint64_t	 masil_workspace_id;
 	struct session	*session;
 	struct window	*window;
 
@@ -2706,7 +2707,16 @@ void	 cfg_client_lost(struct client *);
 
 /* masil-ui.c */
 extern int masil_ui_enabled;
+extern int masil_workspace_exiting;
+extern uint64_t masil_workspace_close_sequence;
 void	 masil_ui_load(struct client *, int);
+int	 masil_workspace_closes_pending(void);
+void	 masil_workspace_closed(const char *, u_int);
+void	 masil_workspace_link_closed(u_int, u_int, int);
+void	 masil_workspace_link_pane_closed(struct winlink *,
+	     struct window_pane *);
+void	 masil_workspace_window_closed(struct window *);
+void	 masil_workspace_session_closed(struct session *);
 
 /* masil-agent-name.c */
 const char	*masil_agent_name(int);
@@ -2977,6 +2987,7 @@ typedef void (*job_free_cb) (void *);
 #define JOB_PTY 0x4
 #define JOB_DEFAULTSHELL 0x8
 #define JOB_SHOWSTDERR 0x10
+#define JOB_KILLGROUP 0x20 /* isolated helper process group */
 struct job	*job_run(const char *, int, char **, struct environ *,
 		     struct session *, const char *, job_update_cb,
 		     job_complete_cb, job_free_cb, void *, int, int, int);
@@ -2984,6 +2995,7 @@ void		 job_free(struct job *);
 int		 job_transfer(struct job *, pid_t *, char *, size_t);
 void		 job_resize(struct job *, u_int, u_int);
 void		 job_check_died(pid_t, int);
+void		 job_kill_group(struct job *);
 int		 job_get_status(struct job *);
 void		*job_get_data(struct job *);
 struct bufferevent *job_get_event(struct job *);

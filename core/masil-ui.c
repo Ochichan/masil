@@ -5,8 +5,10 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -15,6 +17,7 @@
 #endif
 
 #include "tmux.h"
+#include "masil-bridge.h"
 
 static const char masil_ui_layer[] =
 #include "masil-ui-layer.h"
@@ -22,6 +25,337 @@ static const char masil_ui_layer[] =
 
 /* Cleared by -f; the layer and saved choices are then not loaded. */
 int	masil_ui_enabled = 1;
+
+#define MASIL_WORKSPACE_CLOSE_BATCH 128
+
+struct masil_workspace_close_item {
+	char	*kind;
+	char	*id;
+	char	*sequence;
+	TAILQ_ENTRY(masil_workspace_close_item) entry;
+};
+TAILQ_HEAD(masil_workspace_close_items, masil_workspace_close_item);
+
+struct masil_workspace_close_batch {
+	u_int	 count;
+	u_int	 attempts;
+	char	*kind[MASIL_WORKSPACE_CLOSE_BATCH];
+	char	*id[MASIL_WORKSPACE_CLOSE_BATCH];
+	char	*sequence[MASIL_WORKSPACE_CLOSE_BATCH];
+	struct event timeout;
+};
+
+static struct masil_workspace_close_items masil_workspace_close_pending =
+    TAILQ_HEAD_INITIALIZER(masil_workspace_close_pending);
+static struct masil_workspace_close_batch *masil_workspace_close_active;
+static struct job *masil_workspace_close_job;
+uint64_t masil_workspace_close_sequence;
+
+static void	masil_workspace_close_start(void);
+
+static const char *
+masil_workspace_close_agent(void)
+{
+	struct options_entry	*agent, *layer;
+	const char		*value;
+
+	if (!masil_ui_enabled)
+		return (NULL);
+	layer = options_get(global_s_options, "@masil-ui");
+	if (layer != NULL && strcmp(options_get_string(global_s_options,
+	    "@masil-ui"), "off") == 0)
+		return (NULL);
+	agent = options_get(global_s_options, "@masil-agent");
+	if (agent == NULL || *(value = options_get_string(global_s_options,
+	    "@masil-agent")) == '\0')
+		return (NULL);
+	return (value);
+}
+
+static void
+masil_workspace_close_batch_free(struct masil_workspace_close_batch *batch)
+{
+	u_int	i;
+
+	if (evtimer_initialized(&batch->timeout))
+		evtimer_del(&batch->timeout);
+	for (i = 0; i < batch->count; i++) {
+		free(batch->kind[i]);
+		free(batch->id[i]);
+		free(batch->sequence[i]);
+	}
+	free(batch);
+}
+
+static void
+masil_workspace_close_output(struct job *job)
+{
+	struct evbuffer	*input = job_get_event(job)->input;
+
+	evbuffer_drain(input, EVBUFFER_LENGTH(input));
+}
+
+static void
+masil_workspace_close_diagnostic(const char *message)
+{
+	log_debug("warning: %s", message);
+	server_add_message("warning: %s", message);
+	options_set_string(global_s_options, "@masil-workspace-close-error", 0,
+	    "%s", message);
+}
+
+static void
+masil_workspace_close_failed(struct masil_workspace_close_batch *batch,
+    const char *reason)
+{
+	struct masil_workspace_close_item *item;
+	u_int	 count = batch->count;
+	char	*message;
+
+	/* A broken helper must not delay exit once per queued batch. */
+	while ((item = TAILQ_FIRST(&masil_workspace_close_pending)) != NULL) {
+		TAILQ_REMOVE(&masil_workspace_close_pending, item, entry);
+		free(item->kind);
+		free(item->id);
+		free(item->sequence);
+		free(item);
+		count++;
+	}
+	xasprintf(&message, "record-close helper failed for %u workspace "
+	    "close%s: %s", count, count == 1 ? "" : "s", reason);
+	masil_workspace_close_diagnostic(message);
+	free(message);
+
+	masil_workspace_close_active = NULL;
+	masil_workspace_close_batch_free(batch);
+	masil_workspace_close_start();
+}
+
+static void
+masil_workspace_close_complete(struct job *job)
+{
+	struct masil_workspace_close_batch	*batch =
+		job_get_data(job);
+	char					 reason[64];
+	int					 status;
+
+	masil_workspace_close_output(job);
+	if (evtimer_initialized(&batch->timeout))
+		evtimer_del(&batch->timeout);
+	masil_workspace_close_job = NULL;
+	status = job_get_status(job);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+		masil_workspace_close_active = NULL;
+		masil_workspace_close_batch_free(batch);
+		masil_workspace_close_start();
+		return;
+	}
+	if (batch->attempts < 2) {
+		masil_workspace_close_start();
+		return;
+	}
+	if (WIFEXITED(status))
+		snprintf(reason, sizeof reason, "exit status %d", WEXITSTATUS(status));
+	else if (WIFSIGNALED(status))
+		snprintf(reason, sizeof reason, "signal %d", WTERMSIG(status));
+	else
+		strlcpy(reason, "unknown status", sizeof reason);
+	masil_workspace_close_failed(batch, reason);
+}
+
+static void
+masil_workspace_close_timeout(__unused int fd, __unused short events,
+    void *data)
+{
+	struct masil_workspace_close_batch	*batch = data;
+	struct job				*job;
+
+	job = masil_workspace_close_job;
+	if (job == NULL || batch != masil_workspace_close_active)
+		return;
+	masil_workspace_close_job = NULL;
+	job_kill_group(job);
+	job_free(job);
+	if (batch->attempts < 2) {
+		masil_workspace_close_start();
+		return;
+	}
+	masil_workspace_close_failed(batch, "timed out after 45 seconds");
+}
+
+static void
+masil_workspace_close_start(void)
+{
+	struct masil_workspace_close_batch	*batch;
+	struct masil_workspace_close_item	*item;
+	const char				*agent;
+	char					*argv[6 +
+						    MASIL_WORKSPACE_CLOSE_BATCH * 3];
+	struct timeval				 timeout = { .tv_sec = 45 };
+	u_int					 i;
+	int					 argc;
+
+	if (masil_workspace_close_job != NULL)
+		return;
+	batch = masil_workspace_close_active;
+	if (batch == NULL) {
+		if (TAILQ_EMPTY(&masil_workspace_close_pending))
+			return;
+		batch = xcalloc(1, sizeof *batch);
+		while (batch->count < MASIL_WORKSPACE_CLOSE_BATCH &&
+		    (item = TAILQ_FIRST(&masil_workspace_close_pending)) != NULL) {
+			TAILQ_REMOVE(&masil_workspace_close_pending, item, entry);
+			batch->kind[batch->count] = item->kind;
+			batch->id[batch->count] = item->id;
+			batch->sequence[batch->count] = item->sequence;
+			batch->count++;
+			free(item);
+		}
+		masil_workspace_close_active = batch;
+	}
+
+	agent = masil_workspace_close_agent();
+	if (agent == NULL) {
+		batch->attempts++;
+		if (batch->attempts < 2) {
+			masil_workspace_close_start();
+			return;
+		}
+		masil_workspace_close_failed(batch, "agent unavailable");
+		return;
+	}
+	argc = 0;
+	argv[argc++] = (char *)agent;
+	argv[argc++] = "session";
+	argv[argc++] = "record-close";
+	argv[argc++] = "--socket";
+	argv[argc++] = (char *)socket_path;
+	argv[argc++] = (char *)masil_bridge_get_boot_id();
+	for (i = 0; i < batch->count; i++) {
+		argv[argc++] = batch->kind[i];
+		argv[argc++] = batch->id[i];
+		argv[argc++] = batch->sequence[i];
+	}
+	batch->attempts++;
+	masil_workspace_close_job = job_run(NULL, argc, argv, NULL, NULL, NULL,
+	    masil_workspace_close_output, masil_workspace_close_complete, NULL,
+	    batch, JOB_KILLGROUP, -1, -1);
+	if (masil_workspace_close_job != NULL) {
+		evtimer_set(&batch->timeout, masil_workspace_close_timeout, batch);
+		evtimer_add(&batch->timeout, &timeout);
+		return;
+	}
+	if (batch->attempts < 2) {
+		masil_workspace_close_start();
+		return;
+	}
+	masil_workspace_close_failed(batch, "could not start");
+}
+
+static void
+masil_workspace_close_enqueue(const char *kind, char *id)
+{
+	struct masil_workspace_close_item	*item;
+	char					*message;
+
+	if (masil_workspace_exiting || masil_workspace_close_agent() == NULL) {
+		free(id);
+		return;
+	}
+	if (masil_workspace_close_sequence == INT64_MAX) {
+		xasprintf(&message, "record-close sequence exhausted before %s %s",
+		    kind, id);
+		masil_workspace_close_diagnostic(message);
+		free(message);
+		free(id);
+		return;
+	}
+	masil_workspace_close_sequence++;
+	item = xcalloc(1, sizeof *item);
+	item->kind = xstrdup(kind);
+	item->id = id;
+	xasprintf(&item->sequence, "%llu",
+	    (unsigned long long)masil_workspace_close_sequence);
+	TAILQ_INSERT_TAIL(&masil_workspace_close_pending, item, entry);
+	masil_workspace_close_start();
+}
+
+int
+masil_workspace_closes_pending(void)
+{
+	return (masil_workspace_close_active != NULL ||
+	    !TAILQ_EMPTY(&masil_workspace_close_pending));
+}
+
+void
+masil_workspace_closed(const char *kind, u_int id)
+{
+	char	*token;
+
+	if (strcmp(kind, "pane") == 0)
+		xasprintf(&token, "%%%u", id);
+	else if (strcmp(kind, "window") == 0)
+		xasprintf(&token, "@%u", id);
+	else if (strcmp(kind, "session") == 0)
+		xasprintf(&token, "$%u", id);
+	else
+		return;
+	masil_workspace_close_enqueue(kind, token);
+}
+
+void
+masil_workspace_link_closed(u_int session_id, u_int window_id, int index)
+{
+	char	*token;
+
+	if (index < 0)
+		return;
+	xasprintf(&token, "$%u:@%u:%d", session_id, window_id, index);
+	masil_workspace_close_enqueue("link", token);
+}
+
+void
+masil_workspace_link_pane_closed(struct winlink *wl, struct window_pane *wp)
+{
+	char	*token;
+
+	xasprintf(&token, "l%llu:%%%u",
+	    (unsigned long long)wl->masil_workspace_id, wp->id);
+	masil_workspace_close_enqueue("linkpane", token);
+}
+
+void
+masil_workspace_window_closed(struct window *w)
+{
+	struct window_pane	*wp;
+
+	masil_workspace_closed("window", w->id);
+	TAILQ_FOREACH(wp, &w->panes, entry)
+		masil_workspace_closed("pane", wp->id);
+}
+
+void
+masil_workspace_session_closed(struct session *s)
+{
+	struct winlink	*wl, *loop;
+	struct window	*w;
+	struct window_pane *wp;
+
+	masil_workspace_closed("session", s->id);
+	RB_FOREACH(wl, winlinks, &s->windows) {
+		w = wl->window;
+		TAILQ_FOREACH(wp, &w->panes, entry)
+			masil_workspace_link_pane_closed(wl, wp);
+		if (TAILQ_FIRST(&w->winlinks) != wl)
+			continue;
+		TAILQ_FOREACH(loop, &w->winlinks, wentry) {
+			if (loop->session != s)
+				break;
+		}
+		if (loop == NULL)
+			masil_workspace_window_closed(w);
+	}
+}
 
 /* masil: only executable regular files are exposed as the layer agent. */
 static int

@@ -34,8 +34,8 @@ This work implements the approved 44-feature workspace plan. The native terminal
 
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
-| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live reattach and cold native restoration connected; explicit close/shutdown handling and recovery UI remain. |
-| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default five-second changed-state saving connected; lifecycle persistence and capacity controls remain. |
+| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration and explicit-close exclusion connected; recovery UI and interrupted-layout completion remain. |
+| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default saving and teardown fences connected; capacity controls and discovery-limit handling remain. |
 | M-03 | 복원 범위·제외 대상 설정 | W01 | in progress | Off/layout/agents settings applied at startup; target exclusions remain. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | in progress | Durable reserved-pane retry, startup report and retained failed references; recovery UI remains. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
@@ -131,3 +131,15 @@ Changed workspaces save every five seconds by default without a manual save. Bot
 The bounded startup result is stored in `@masil-workspace-restore-report`. Explicit close/shutdown causes, interrupted-layout retry UI, exclusions, snapshot capacity limits and the remaining workspace features are still in progress. This commit does not mark M-01–M-05 complete.
 
 Verification: `make test-ci` passed 51 tests on the final release build; session Rust tests passed 28 and settings Rust tests passed 27. All 10 upstream-comparison compatibility tests passed after building the baseline. Three local layer/autosaver regressions also passed. Independent review found no remaining blocking issue in this scope after correcting reference pinning, original-directory retention, snapshot time ordering and configuration-read races.
+
+## Explicit-close persistence checkpoint
+
+Explicit pane/window/session deletion, tree deletion, guarded agent close and unlink now queue a private closure-record helper. Its direct argv contains boot-scoped target identities and monotonic event sequences. The existing operation database commits batches atomically. The core waits for active and queued batches when the last session closes; each attempt has a 45-second limit and one retry. A terminal helper failure reports `@masil-workspace-close-error` and drops remaining pending records instead of delaying shutdown once per queued batch. The durability boundary is the last committed record, not a promise to persist through a failed disk or helper.
+
+Snapshots capture the core boot, closure sequence, session/window IDs and stable window-link IDs. Link IDs follow moves, swaps, renumbering and group synchronization. Filtering uses actual destroyed panes and actual pane membership in removed links. Session/window audit records do not discard work that moved out before deletion. A later snapshot's sequence fence prevents an older unlink from suppressing a deliberately re-added link.
+
+Every automatically created restore pane writes its source binding from the creation command's returned IDs. A close after restore but before another snapshot therefore excludes the corresponding original slot on the next restart. Unsaved moves can still restore at their last durable placement; their surviving work is retained. Graceful server teardown does not create explicit-close records, and capture checks the boot/teardown/closure fence before and after reading state and before publishing a snapshot.
+
+Closure tests cover final-session exit, multiple helper batches, shared/grouped links, movement in both directions, moved/swapped link identity, relinking, malformed batches, boot reuse, and a SIGTERM-ignoring helper with a descendant. The public gate passes 71 tests; Rust session tests pass 28 and operation-store tests pass 49. Native compatibility tests also pass. This checkpoint leaves recovery UI, exclusions, retention limits and the remaining 44-feature acceptance work open.
+
+After the final snapshot-link validation change, the rebuilt release passed 11 focused storage/closure tests, including native resume after an earlier shell slot is deleted and guarded agent closure before another snapshot. The latter regression is also included in the public gate. A separate 45-second fault test verified that timeout kills the isolated helper process group before retry.

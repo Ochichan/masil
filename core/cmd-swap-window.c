@@ -52,6 +52,7 @@ cmd_swap_window_exec(struct cmd *self, struct cmdq_item *item)
 	struct session_group	*sg_src, *sg_dst;
 	struct winlink		*wl_src = source->wl, *wl_dst = target->wl;
 	struct window		*w_src, *w_dst;
+	uint64_t		 workspace_id;
 
 	sg_src = session_group_contains(src);
 	sg_dst = session_group_contains(dst);
@@ -67,6 +68,9 @@ cmd_swap_window_exec(struct cmd *self, struct cmdq_item *item)
 	if (wl_dst->window == wl_src->window)
 		return (CMD_RETURN_NORMAL);
 
+	workspace_id = wl_src->masil_workspace_id;
+	wl_src->masil_workspace_id = wl_dst->masil_workspace_id;
+	wl_dst->masil_workspace_id = workspace_id;
 	w_dst = wl_dst->window;
 	TAILQ_REMOVE(&w_dst->winlinks, wl_dst, wentry);
 	w_src = wl_src->window;

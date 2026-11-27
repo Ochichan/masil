@@ -2444,6 +2444,31 @@ format_cb_masil_core_boot_id(__unused struct format_tree *ft)
 	return (xstrdup(masil_bridge_get_boot_id()));
 }
 
+/* True once graceful server teardown has started. */
+static void *
+format_cb_masil_workspace_exiting(__unused struct format_tree *ft)
+{
+	return (format_printf("%d", masil_workspace_exiting));
+}
+
+/* Last sequence assigned to an explicit workspace close intent. */
+static void *
+format_cb_masil_workspace_close_sequence(__unused struct format_tree *ft)
+{
+	return (format_printf("%llu",
+	    (unsigned long long)masil_workspace_close_sequence));
+}
+
+/* Stable identity for a session/window link. */
+static void *
+format_cb_masil_workspace_link_id(struct format_tree *ft)
+{
+	if (ft->wl == NULL)
+		return (NULL);
+	return (format_printf("l%llu",
+	    (unsigned long long)ft->wl->masil_workspace_id));
+}
+
 /*
  * masil: this value is fixed for the boot when the bridge starts with actions
  * built in. A lost socket fails effects instead of switching callers to another
@@ -4022,6 +4047,15 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "masil_viewport_width", FORMAT_TABLE_STRING,
 	  format_cb_masil_viewport_width
+	},
+	{ "masil_workspace_close_sequence", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_close_sequence
+	},
+	{ "masil_workspace_exiting", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_exiting
+	},
+	{ "masil_workspace_link_id", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_link_id
 	},
 	{ "mouse_all_flag", FORMAT_TABLE_STRING,
 	  format_cb_mouse_all_flag

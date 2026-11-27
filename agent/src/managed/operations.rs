@@ -112,6 +112,7 @@ const FEATURES: &[(&str, &str)] = &[
     ("extensions", EXTENSIONS_SCHEMA),
     ("operations_compaction", COMPACTION_SCHEMA),
     ("restore_plans", RESTORE_SCHEMA),
+    ("workspace_closures", WORKSPACE_CLOSURES_SCHEMA),
     ("view_preferences", VIEW_PREFERENCES_SCHEMA),
     ("turn_audits", TURN_AUDITS_SCHEMA),
     ("collision_snapshots", COLLISION_SNAPSHOTS_SCHEMA),
@@ -313,6 +314,20 @@ CREATE TABLE prompt_sequences (
 /// and how far each of its targets got. The store is this server's, so
 /// another server keeps its own plan (claims beside the snapshot tell it
 /// what this one restored).
+const WORKSPACE_CLOSURES_SCHEMA: &str = "
+CREATE TABLE workspace_closures (
+ source TEXT NOT NULL, boot TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+ seq INTEGER NOT NULL, cause TEXT NOT NULL CHECK(cause='explicit_delete'), at_ms INTEGER NOT NULL,
+ PRIMARY KEY(source,boot,kind,target,seq)
+);
+CREATE TABLE workspace_bindings (
+ source TEXT NOT NULL, snapshot TEXT NOT NULL, slot INTEGER NOT NULL,
+ boot TEXT NOT NULL, session_id TEXT NOT NULL, window_id TEXT NOT NULL,
+ window_index INTEGER NOT NULL, pane_id TEXT NOT NULL, link_id TEXT NOT NULL,
+ PRIMARY KEY(source,snapshot,slot,boot,pane_id)
+);
+";
+
 const RESTORE_SCHEMA: &str = "
 CREATE TABLE restore_plans (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1599,6 +1614,172 @@ impl Store {
             .map_err(sql)?
             .collect::<Result<_, _>>()
             .map_err(sql)
+    }
+
+    pub(crate) fn workspace_record_closures(
+        &mut self,
+        source: &str,
+        boot: &str,
+        targets: &[(String, String, u64)],
+        now: u64,
+    ) -> Result<(), String> {
+        super::valid_boot(boot)?;
+        if source.len() != 64
+            || !source.bytes().all(|b| b.is_ascii_hexdigit())
+            || targets.is_empty()
+            || targets.len() > 128
+        {
+            return Err("invalid workspace closure batch".into());
+        }
+        for (kind, target, seq) in targets {
+            Self::workspace_object(kind, target)?;
+            if *seq == 0 || *seq > i64::MAX as u64 {
+                return Err("invalid workspace close sequence".into());
+            }
+        }
+        // These records outlive the server boot, unlike dispatch receipts.
+        self.conn
+            .execute_batch("PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;")
+            .map_err(sql)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        for (kind, target, seq) in targets {
+            tx.execute(
+                "INSERT INTO workspace_closures VALUES (?1,?2,?3,?4,?5,'explicit_delete',?6)
+                ON CONFLICT(source,boot,kind,target,seq) DO NOTHING",
+                params![source, boot, kind, target, *seq as i64, now as i64],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
+    pub(crate) fn workspace_object(kind: &str, target: &str) -> Result<(), String> {
+        let id = |text: &str, prefix: char| {
+            text.strip_prefix(prefix).is_some_and(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
+            })
+        };
+        let valid = match kind {
+            "pane" => id(target, '%'),
+            "window" => id(target, '@'),
+            "session" => id(target, '$'),
+            "linkpane" => target.split_once(':').is_some_and(|(link, pane)| {
+                link.strip_prefix('l').is_some_and(|n| {
+                    !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                        && n.parse::<u64>()
+                            .is_ok_and(|n| n > 0 && n <= i64::MAX as u64)
+                }) && id(pane, '%')
+            }),
+            "link" => {
+                let fields: Vec<_> = target.split(':').collect();
+                matches!(fields.as_slice(), [session, window, index] if id(session, '$') && id(window, '@')
+                    && !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) && index.parse::<u32>().is_ok())
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("invalid workspace closure target".into())
+        }
+    }
+
+    pub(crate) fn workspace_bind(
+        &mut self,
+        source: &str,
+        digest: &str,
+        boot: &str,
+        bindings: &[(usize, String, String, i64, String, String)],
+    ) -> Result<(), String> {
+        super::valid_boot(boot)?;
+        if [source, digest]
+            .iter()
+            .any(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("invalid workspace binding identity".into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        for (slot, session, window, index, pane, link) in bindings {
+            Self::workspace_object("session", session)?;
+            Self::workspace_object("window", window)?;
+            Self::workspace_object("pane", pane)?;
+            Self::workspace_object("linkpane", &format!("{link}:%0"))?;
+            if *slot >= 4096 || *index < 0 {
+                return Err("invalid workspace binding index".into());
+            }
+            tx.execute(
+                "INSERT INTO workspace_bindings VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                ON CONFLICT(source,snapshot,slot,boot,pane_id) DO NOTHING",
+                params![
+                    source,
+                    digest,
+                    *slot as i64,
+                    boot,
+                    session,
+                    window,
+                    index,
+                    pane,
+                    link
+                ],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
+    pub(crate) fn workspace_closed(
+        &self,
+        source: &str,
+        boot: &str,
+        digest: &str,
+        after: u64,
+    ) -> Result<
+        (
+            std::collections::HashSet<(String, String)>,
+            std::collections::HashSet<usize>,
+        ),
+        String,
+    > {
+        let mut direct = self
+            .conn
+            .prepare(
+                "SELECT kind,target FROM workspace_closures WHERE source=?1 AND boot=?2 AND seq>?3",
+            )
+            .map_err(sql)?;
+        let direct = direct
+            .query_map(params![source, boot, after as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(sql)?
+            .collect::<Result<_, _>>()
+            .map_err(sql)?;
+        let mut slots = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT b.slot FROM workspace_bindings b
+            JOIN workspace_closures c ON c.source=b.source AND c.boot=b.boot
+            WHERE b.source=?1 AND b.snapshot=?2 AND (
+              (c.kind='pane' AND c.target=b.pane_id) OR
+              (c.kind='linkpane' AND c.target=b.link_id || ':' || b.pane_id))",
+            )
+            .map_err(sql)?;
+        let slots = slots
+            .query_map(params![source, digest], |r| {
+                r.get::<_, i64>(0).map(|n| n as usize)
+            })
+            .map_err(sql)?
+            .collect::<Result<_, _>>()
+            .map_err(sql)?;
+        Ok((direct, slots))
     }
 
     pub(crate) fn workspace_recovery_entries(&self) -> Result<Vec<Value>, String> {
@@ -6540,6 +6721,105 @@ mod tests {
     }
 
     #[test]
+    fn workspace_closures_follow_capture_cutoffs_and_late_bindings() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let source = "a".repeat(64);
+        let digest = "b".repeat(64);
+        let boot = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let target = ("pane".into(), "%9".into(), 3);
+        store
+            .workspace_record_closures(&source, boot, &[target.clone()], 10)
+            .unwrap();
+        store
+            .workspace_record_closures(&source, boot, &[target], 11)
+            .unwrap();
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM workspace_closures", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .workspace_closed(&source, boot, &digest, 0)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .workspace_closed(&source, boot, &digest, 3)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert!(
+            store
+                .workspace_closed(&source, other, &digest, 0)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        // A close can be committed before the corresponding layout binding.
+        store
+            .workspace_bind(
+                &source,
+                &digest,
+                boot,
+                &[(7, "$1".into(), "@2".into(), 0, "%9".into(), "l3".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .workspace_closed(&source, other, &digest, 0)
+                .unwrap()
+                .1,
+            HashSet::from([7])
+        );
+        assert!(
+            store
+                .workspace_closed(&"c".repeat(64), other, &digest, 0)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_workspace_close_batch_has_no_partial_write() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        assert!(
+            store
+                .workspace_record_closures(
+                    &"a".repeat(64),
+                    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                    &[
+                        ("pane".into(), "%0".into(), 1),
+                        ("link".into(), "$1:@2".into(), 2)
+                    ],
+                    0
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM workspace_closures", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn workspace_recovery_keeps_unresolved_plans_and_pins_their_snapshots() {
         let dir = temp();
         let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
@@ -7610,7 +7890,8 @@ mod tests {
                 "restore_plans",
                 "schedules",
                 "turn_audits",
-                "view_preferences"
+                "view_preferences",
+                "workspace_closures"
             ])
         );
         fs::remove_dir_all(dir).unwrap();
@@ -7746,7 +8027,8 @@ mod tests {
                 "restore_plans",
                 "schedules",
                 "turn_audits",
-                "view_preferences"
+                "view_preferences",
+                "workspace_closures"
             ])
         );
         fs::remove_dir_all(dir).unwrap();
@@ -7938,7 +8220,8 @@ mod tests {
                 "restore_plans",
                 "schedules",
                 "turn_audits",
-                "view_preferences"
+                "view_preferences",
+                "workspace_closures"
             ])
         );
         fs::remove_dir_all(dir).unwrap();
