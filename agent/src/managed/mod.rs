@@ -979,6 +979,19 @@ pub(crate) struct Manager {
     queries: Option<QueryState>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RestorePlacement {
+    pub pane_id: String,
+    pub pty_generation: String,
+    pub restore_slot: String,
+}
+
+impl RestorePlacement {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        durable::validate_restore_placement(self)
+    }
+}
+
 /// What the query Manager keeps beyond a CLI Manager: when each cached
 /// screen was captured, so an old one is captured again, and the inventory
 /// text its last pass used.
@@ -2555,6 +2568,7 @@ impl Manager {
         ticket: &operations::Ticket,
         session: Option<&str>,
         split: Option<&str>,
+        restore: Option<&RestorePlacement>,
         worktree: Option<(i64, &str)>,
     ) -> Result<Value, String> {
         let PreparedLaunch {
@@ -2568,6 +2582,12 @@ impl Manager {
             worktree: _,
             sandbox,
         } = prepared;
+        if restore.is_some() && !core_path {
+            return Err(
+                "unsupported_action: restoring into a reserved pane requires native core launch"
+                    .into(),
+            );
+        }
         let run = ticket.ticket.as_str();
         let operation_key = ticket.key.as_str();
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -2650,10 +2670,12 @@ impl Manager {
         }
         launch_argv.extend(argv.iter().cloned());
         if core_path {
-            let mode = if split.is_some() { "split" } else { "window" };
-            let target = match split {
-                Some(target) => target.to_owned(),
-                None => match self
+            let (mode, target) = if let Some(restore) = restore {
+                ("pane", restore.pane_id.clone())
+            } else if let Some(target) = split {
+                ("split", target.to_owned())
+            } else {
+                let target = match self
                     .command(&["display-message", "-p", "#{session_id}"])
                     .await
                 {
@@ -2662,9 +2684,10 @@ impl Manager {
                         tokens::remove(&self.native.socket, run);
                         return Err(error);
                     }
-                },
+                };
+                ("window", target)
             };
-            let params = json!({
+            let mut params = json!({
                 "operation": "launch",
                 "operation_key": operation_key,
                 "operation_ticket": run,
@@ -2685,6 +2708,10 @@ impl Manager {
                 "target": target,
                 "worktree": worktree.map(|(id, name)| json!({"id": id, "name": name})),
             });
+            if let Some(restore) = restore {
+                params["restore_slot"] = json!(&restore.restore_slot);
+                params["expected_pty_generation"] = json!(&restore.pty_generation);
+            }
             let socket = self.native.socket.clone();
             let launched = match tokio::task::spawn_blocking(move || {
                 crate::coordinator::action_after_ensure(&socket, params)

@@ -4350,6 +4350,8 @@ void		  masil_launch_context_argv(struct masil_launch_context *, int *,
 void		  masil_launch_context_command_started(
 		     struct masil_launch_context *);
 int		  masil_launch_context_cancelled(struct masil_launch_context *);
+int		  masil_launch_context_restore_target_ready(
+		     struct masil_launch_context *, struct window_pane *);
 uint64_t	  masil_launch_context_cwd_dev(struct masil_launch_context *);
 uint64_t	  masil_launch_context_cwd_ino(struct masil_launch_context *);
 void		  masil_launch_context_retain(struct masil_launch_context *);

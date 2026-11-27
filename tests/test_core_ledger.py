@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -154,10 +155,15 @@ def receive_exact(connection: socket.socket, count: int) -> bytes:
 def send_request(connection: socket.socket, payload: dict[str, object]) -> dict[str, Any]:
     body = json.dumps(payload, separators=(",", ":")).encode()
     connection.sendall(struct.pack(">I", len(body)) + body)
-    length = struct.unpack(">I", receive_exact(connection, 4))[0]
-    if not 0 < length <= 65536:
-        raise AssertionError(f"invalid bridge response length {length}")
-    return json.loads(receive_exact(connection, length))
+    while True:
+        length = struct.unpack(">I", receive_exact(connection, 4))[0]
+        if not 0 < length <= 65536:
+            raise AssertionError(f"invalid bridge response length {length}")
+        response = json.loads(receive_exact(connection, length))
+        if response.get("request_id") == payload.get("request_id"):
+            return response
+        if response.get("kind") != "event":
+            raise AssertionError(f"unexpected bridge frame {response!r}")
 
 
 class Peer:
@@ -283,6 +289,82 @@ class CoreLedger(unittest.TestCase):
             "preconditions": state["preconditions"],
             "action": {"kind": "keys", "keys": keys},
         }
+
+    def empty_restore_pane(self, slot: str) -> str:
+        pane = self.server.text(
+            "split-window", "-d", "-E", "-P", "-F", "#{pane_id}",
+            "-t", "main",
+        ).strip()
+        self.server.run(
+            "set-option", "-p", "-t", pane, "@masil-restore-slot", slot,
+        )
+        self.assertEqual(
+            self.server.text(
+                "display-message", "-p", "-t", pane,
+                "#{pane_pid}\t#{pane_dead}\t#{@masil-restore-slot}",
+            ).rstrip("\n"),
+            f"\t0\t{slot}",
+        )
+        return pane
+
+    def pane_launch_payload(
+        self,
+        peer: Peer,
+        seq: int,
+        operation: str,
+        pane: str,
+        restore_slot: str,
+        argv: list[str],
+        *,
+        env: list[list[str]] | None = None,
+        staged: bool = False,
+        state: dict[str, Any] | None = None,
+    ) -> dict[str, object]:
+        state = state or self.state(pane)
+        cwd = self.server.path
+        identity = cwd.stat()
+        request = self.payload(peer, seq, operation, [], state=state)
+        request["preconditions"] = {}
+        action: dict[str, object] = {
+            "kind": "launch",
+            "mode": "pane",
+            "target": pane,
+            "restore_slot": restore_slot,
+            "cwd": str(cwd),
+            "cwd_dev": str(identity.st_dev),
+            "cwd_ino": str(identity.st_ino),
+        }
+        launch_env = env or []
+        if staged:
+            staging_id = f"pane-launch-{seq}-{operation}"
+            spec = json.dumps(
+                {"env": launch_env, "argv": argv}, separators=(",", ":"),
+            ).encode()
+            begin = peer.request(
+                "input_begin",
+                staging_id=staging_id,
+                operation_key=request["operation_key"],
+                total_len=len(spec),
+                sha256=hashlib.sha256(spec).hexdigest(),
+                core_boot_id=state["target"]["core_boot_id"],
+            )
+            self.assertEqual(begin["kind"], "input_begin", begin)
+            chunk = peer.request(
+                "input_chunk",
+                staging_id=staging_id,
+                offset=0,
+                data_b64=base64.b64encode(spec).decode(),
+            )
+            self.assertEqual(chunk["received"], len(spec), chunk)
+            action["spec_staging_id"] = staging_id
+        else:
+            action["env"] = launch_env
+            action["argv"] = argv
+        request["action"] = action
+        request["payload_digest"] = sha256(
+            json.dumps(action, sort_keys=True, separators=(",", ":")),
+        )
+        return request
 
     def capture(self) -> str:
         return self.server.text("capture-pane", "-p", "-e", "-J", "-t", "main", "-S", "-")
@@ -456,6 +538,202 @@ class CoreLedger(unittest.TestCase):
                 request["action"] = {"kind": kind}
                 reply = coordinator.request("guarded_action", **request)
                 self.assertEqual(reply["result"], "unsupported_action", reply)
+        finally:
+            coordinator.close()
+
+    def test_pane_launch_reserved_empty_replays_exact_receipt_and_literal_argv(self):
+        coordinator = self.coordinator()
+        try:
+            slot = "restore.slot:1_test-ok"
+            pane = self.empty_restore_pane(slot)
+            before = self.state(pane)
+            panes_before = self.server.text(
+                "list-panes", "-a", "-F", "#{pane_id}",
+            ).splitlines()
+            marker = self.server.path / "pane-launch-marker"
+            literal = "$HOME;$(touch must-not-run) ' \" `"
+            request = self.pane_launch_payload(
+                coordinator,
+                0,
+                "pane-launch-replay",
+                pane,
+                slot,
+                [
+                    "/bin/sh", "-c",
+                    'printf "%s\\n" "$1" >> "$2"; exec /bin/cat',
+                    "masil-pane-launch", literal, str(marker),
+                ],
+            )
+            wire = {
+                "v": 1,
+                "kind": "guarded_action",
+                "request_id": "pane-launch-replay",
+                **request,
+            }
+            first = send_request(coordinator.socket, wire)
+            self.assertEqual(first["result"], "applied", first)
+            self.assertEqual(first["pane_id"], pane, first)
+            self.assertGreater(int(first["pid"]), 0, first)
+            self.assertEqual(
+                int(first["pty_generation"]),
+                int(before["target"]["pty_generation"]) + 1,
+                first,
+            )
+            wait_for(marker.exists, message="pane launch command did not run")
+            self.assertEqual(marker.read_text(), f"{literal}\n")
+
+            replay = send_request(coordinator.socket, wire)
+            self.assertEqual(replay, first)
+            time.sleep(0.05)
+            self.assertEqual(marker.read_text(), f"{literal}\n")
+            self.assertEqual(
+                self.server.text(
+                    "display-message", "-p", "-t", pane,
+                    "#{pane_pid}\t#{masil_pty_generation}",
+                ).strip(),
+                f"{first['pid']}\t{first['pty_generation']}",
+            )
+            self.assertEqual(
+                self.server.text(
+                    "list-panes", "-a", "-F", "#{pane_id}",
+                ).splitlines(),
+                panes_before,
+            )
+        finally:
+            coordinator.close()
+
+    def test_pane_launch_rejects_wrong_slot_stale_generation_and_live_target(self):
+        coordinator = self.coordinator()
+        try:
+            inherited_pane = self.server.text(
+                "split-window", "-d", "-E", "-P", "-F", "#{pane_id}",
+                "-t", "main",
+            ).strip()
+            self.server.run(
+                "set-option", "-w", "-t", inherited_pane,
+                "@masil-restore-slot", "inherited-slot",
+            )
+            inherited = self.pane_launch_payload(
+                coordinator, 0, "inherited-slot", inherited_pane,
+                "inherited-slot", ["/bin/cat"],
+            )
+            self.assert_rejected(
+                coordinator.request("guarded_action", **inherited),
+                "restore_target_changed",
+            )
+            self.server.run(
+                "set-option", "-wu", "-t", inherited_pane,
+                "@masil-restore-slot",
+            )
+
+            wrong_slot_pane = self.empty_restore_pane("actual-slot")
+            wrong_slot = self.pane_launch_payload(
+                coordinator, 1, "wrong-slot", wrong_slot_pane,
+                "expected-slot", ["/bin/cat"],
+            )
+            self.assert_rejected(
+                coordinator.request("guarded_action", **wrong_slot),
+                "restore_target_changed",
+            )
+            self.assertEqual(
+                self.state(wrong_slot_pane)["target"]["pty_generation"],
+                wrong_slot["target"]["pty_generation"],
+            )
+
+            stale_pane = self.empty_restore_pane("stale-slot")
+            stale = self.pane_launch_payload(
+                coordinator, 2, "stale-generation", stale_pane,
+                "stale-slot", ["/bin/cat"],
+            )
+            stale["target"]["pty_generation"] = str(
+                int(stale["target"]["pty_generation"]) + 1,
+            )
+            self.assert_rejected(
+                coordinator.request("guarded_action", **stale),
+                "pty_generation_changed",
+            )
+
+            live_pane = self.empty_restore_pane("live-slot")
+            self.server.run("respawn-pane", "-t", live_pane, "/bin/cat")
+            live_state = self.state(live_pane)
+            live_pid = self.server.text(
+                "display-message", "-p", "-t", live_pane, "#{pane_pid}",
+            ).strip()
+            live = self.pane_launch_payload(
+                coordinator, 3, "live-target", live_pane,
+                "live-slot", ["/bin/sh", "-c", "exit 77"], state=live_state,
+            )
+            self.assert_rejected(
+                coordinator.request("guarded_action", **live),
+                "restore_target_changed",
+            )
+            self.assertEqual(
+                self.server.text(
+                    "display-message", "-p", "-t", live_pane, "#{pane_pid}",
+                ).strip(),
+                live_pid,
+            )
+        finally:
+            coordinator.close()
+
+    def test_pane_launch_staged_spec_uses_existing_reserved_pane(self):
+        coordinator = self.coordinator()
+        try:
+            pane = self.empty_restore_pane("staged-slot")
+            before = self.state(pane)
+            marker = self.server.path / "staged-pane-env"
+            request = self.pane_launch_payload(
+                coordinator, 0, "staged-pane", pane, "staged-slot",
+                [
+                    "/bin/sh", "-c",
+                    'printf "%s" "$MASIL_STAGED_PANE" > "$1"; exec /bin/cat',
+                    "masil-staged-pane", str(marker),
+                ],
+                env=[["MASIL_STAGED_PANE", "1"]], staged=True,
+            )
+            reply = coordinator.request("guarded_action", **request)
+            self.assertEqual(reply["result"], "applied", reply)
+            self.assertEqual(reply["pane_id"], pane, reply)
+            self.assertEqual(
+                int(reply["pty_generation"]),
+                int(before["target"]["pty_generation"]) + 1,
+                reply,
+            )
+            wait_for(marker.exists, message="staged pane launch command did not run")
+            self.assertEqual(marker.read_text(), "1")
+        finally:
+            coordinator.close()
+
+    def test_pane_launch_restore_slot_schema_is_mode_specific(self):
+        coordinator = self.coordinator()
+        try:
+            pane = self.empty_restore_pane("schema-slot")
+            missing = self.pane_launch_payload(
+                coordinator, 0, "missing-slot", pane, "schema-slot", ["/bin/cat"],
+            )
+            del missing["action"]["restore_slot"]
+            self.assert_code(
+                coordinator.request("guarded_action", **missing), "invalid_action",
+            )
+
+            invalid = self.pane_launch_payload(
+                coordinator, 0, "invalid-slot", pane, "schema-slot", ["/bin/cat"],
+            )
+            invalid["action"]["restore_slot"] = "bad/slot"
+            self.assert_code(
+                coordinator.request("guarded_action", **invalid), "invalid_action",
+            )
+
+            for mode in ("window", "split"):
+                inappropriate = self.pane_launch_payload(
+                    coordinator, 0, f"{mode}-slot", pane,
+                    "schema-slot", ["/bin/cat"],
+                )
+                inappropriate["action"]["mode"] = mode
+                self.assert_code(
+                    coordinator.request("guarded_action", **inappropriate),
+                    "invalid_action",
+                )
         finally:
             coordinator.close()
 

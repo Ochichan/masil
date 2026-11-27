@@ -54,6 +54,7 @@
 #define MASIL_ACTION_LAUNCH_MAX_ARGV	256
 #define MASIL_ACTION_LAUNCH_MAX_ENV	64
 #define MASIL_ACTION_LAUNCH_BYTES	(32 * 1024)
+#define MASIL_ACTION_RESTORE_SLOT_BYTES	128
 /* masil: D1a answers list this many affected clients and flag the rest. */
 #define MASIL_ACTION_FOCUS_AFFECTED	64
 #define MASIL_ACTION_FOCUS_CLIENT_ID	96
@@ -93,7 +94,8 @@ enum masil_action_reason {
 	MASIL_ACTION_REASON_CLIENT_READONLY,
 	MASIL_ACTION_REASON_VIEW_CHANGED,
 	MASIL_ACTION_REASON_ZOOM_CHANGED,
-	MASIL_ACTION_REASON_SHARED_FOCUS_CONFLICT
+	MASIL_ACTION_REASON_SHARED_FOCUS_CONFLICT,
+	MASIL_ACTION_REASON_RESTORE_TARGET_CHANGED
 };
 
 enum masil_action_kind {
@@ -172,7 +174,8 @@ struct masil_action_preconditions {
 
 enum masil_action_launch_mode {
 	MASIL_ACTION_LAUNCH_WINDOW,
-	MASIL_ACTION_LAUNCH_SPLIT
+	MASIL_ACTION_LAUNCH_SPLIT,
+	MASIL_ACTION_LAUNCH_PANE
 };
 
 struct masil_action_data {
@@ -189,6 +192,8 @@ struct masil_action_data {
 	const char		*launch_name;
 	size_t			 launch_name_length;
 	int			 launch_has_name;
+	const char		*launch_restore_slot;
+	size_t			 launch_restore_slot_length;
 	const char		*launch_cwd;
 	size_t			 launch_cwd_length;
 	uint64_t		 launch_cwd_dev;
@@ -258,6 +263,13 @@ struct masil_launch_context {
 	int		 pane_created;
 	int		 command_started;
 	int		 cancelled;
+	int		 pane_launch;
+	char		*core_boot_id;
+	u_int		 target_pane_id;
+	uint64_t	 target_pty_generation;
+	char		*restore_slot;
+	size_t		 restore_slot_length;
+	enum masil_action_reason failure_reason;
 };
 
 struct masil_action_json {
@@ -678,6 +690,8 @@ masil_action_reason_name(enum masil_action_reason reason)
 		return ("zoom_changed");
 	case MASIL_ACTION_REASON_SHARED_FOCUS_CONFLICT:
 		return ("shared_focus_conflict");
+	case MASIL_ACTION_REASON_RESTORE_TARGET_CHANGED:
+		return ("restore_target_changed");
 	case MASIL_ACTION_REASON_NONE:
 		break;
 	}
@@ -1084,6 +1098,24 @@ masil_action_staging_id_valid(const char *id, size_t length)
 }
 
 static int
+masil_action_restore_slot_valid(const char *slot, size_t length)
+{
+	size_t i;
+
+	if (length == 0 || length > MASIL_ACTION_RESTORE_SLOT_BYTES)
+		return (0);
+	for (i = 0; i < length; i++) {
+		if ((slot[i] >= 'A' && slot[i] <= 'Z') ||
+		    (slot[i] >= 'a' && slot[i] <= 'z') ||
+		    (slot[i] >= '0' && slot[i] <= '9') || slot[i] == '.' ||
+		    slot[i] == '_' || slot[i] == ':' || slot[i] == '-')
+			continue;
+		return (0);
+	}
+	return (1);
+}
+
+static int
 masil_action_parse_launch_values(yyjson_val *env, yyjson_val *argv)
 {
 	yyjson_arr_iter	 iter;
@@ -1136,11 +1168,11 @@ masil_action_parse_launch(struct masil_action_data *action, yyjson_val *value)
 {
 	static const char *const inline_fields[] = {
 		"kind", "type", "mode", "target", "name", "cwd", "cwd_dev",
-		"cwd_ino", "env", "argv"
+		"cwd_ino", "env", "argv", "restore_slot"
 	};
 	static const char *const staged_fields[] = {
 		"kind", "type", "mode", "target", "name", "cwd", "cwd_dev",
-		"cwd_ino", "spec_staging_id"
+		"cwd_ino", "spec_staging_id", "restore_slot"
 	};
 	yyjson_val	*mode, *name, *env, *argv;
 	const char	*string;
@@ -1173,6 +1205,8 @@ masil_action_parse_launch(struct masil_action_data *action, yyjson_val *value)
 		action->launch_mode = MASIL_ACTION_LAUNCH_WINDOW;
 	else if (length == 5 && memcmp(string, "split", length) == 0)
 		action->launch_mode = MASIL_ACTION_LAUNCH_SPLIT;
+	else if (length == 4 && memcmp(string, "pane", length) == 0)
+		action->launch_mode = MASIL_ACTION_LAUNCH_PANE;
 	else
 		return (-1);
 	if (masil_action_parse_string(value, "target", &action->launch_target,
@@ -1204,6 +1238,15 @@ masil_action_parse_launch(struct masil_action_data *action, yyjson_val *value)
 			return (-1);
 		action->launch_has_name = 1;
 	}
+	if (action->launch_mode == MASIL_ACTION_LAUNCH_PANE) {
+		if (masil_action_parse_string(value, "restore_slot",
+		    &action->launch_restore_slot,
+		    &action->launch_restore_slot_length) != 0 ||
+		    !masil_action_restore_slot_valid(action->launch_restore_slot,
+		    action->launch_restore_slot_length))
+			return (-1);
+	} else if (yyjson_obj_get(value, "restore_slot") != NULL)
+		return (-1);
 	return (0);
 }
 
@@ -1779,6 +1822,22 @@ masil_action_option_value(struct window_pane *wp, const char *name)
 	return (options_get_string(wp->options, name));
 }
 
+static int
+masil_action_restore_target_matches(struct window_pane *wp, const char *expected,
+    size_t expected_length)
+{
+	struct options_entry *entry;
+	const char	     *slot;
+
+	entry = options_get_only(wp->options, "@masil-restore-slot");
+	if (entry == NULL || !options_is_string(entry))
+		return (0);
+	slot = options_get_string(wp->options, "@masil-restore-slot");
+	return (strlen(slot) == expected_length &&
+	    memcmp(slot, expected, expected_length) == 0 && wp->fd == -1 &&
+	    (wp->flags & PANE_EMPTY) && wp->pid == 0);
+}
+
 static char *
 masil_action_current_command(struct window_pane *wp)
 {
@@ -1861,6 +1920,11 @@ masil_action_check_launch_preconditions(const struct masil_action_request *reque
 	if (wp->masil_generation_exhausted ||
 	    wp->masil_pty_generation != request->target.pty_generation)
 		return (MASIL_ACTION_REASON_PTY_GENERATION_CHANGED);
+	if (request->action.launch_mode == MASIL_ACTION_LAUNCH_PANE &&
+	    !masil_action_restore_target_matches(wp,
+	    request->action.launch_restore_slot,
+	    request->action.launch_restore_slot_length))
+		return (MASIL_ACTION_REASON_RESTORE_TARGET_CHANGED);
 	return (MASIL_ACTION_REASON_NONE);
 }
 
@@ -2175,6 +2239,8 @@ masil_launch_context_release(struct masil_launch_context *context)
 	if (context->argv != NULL)
 		cmd_free_argv(context->argc, context->argv);
 	environ_free(context->environ);
+	free(context->core_boot_id);
+	free(context->restore_slot);
 	free(context->error);
 	free(context);
 }
@@ -2287,6 +2353,37 @@ masil_launch_context_cancelled(struct masil_launch_context *context)
 	return (context->cancelled);
 }
 
+int
+masil_launch_context_restore_target_ready(struct masil_launch_context *context,
+    struct window_pane *wp)
+{
+	if (!context->pane_launch)
+		return (1);
+	if (strcmp(masil_bridge_get_boot_id(), context->core_boot_id) != 0) {
+		context->failure_reason = MASIL_ACTION_REASON_CORE_BOOT_CHANGED;
+		masil_launch_context_set_error(context, "core boot changed");
+		return (0);
+	}
+	if (wp == NULL || wp->id != context->target_pane_id) {
+		context->failure_reason = MASIL_ACTION_REASON_TARGET_GONE;
+		masil_launch_context_set_error(context, "restore target changed");
+		return (0);
+	}
+	if (wp->masil_generation_exhausted ||
+	    wp->masil_pty_generation != context->target_pty_generation) {
+		context->failure_reason = MASIL_ACTION_REASON_PTY_GENERATION_CHANGED;
+		masil_launch_context_set_error(context, "pty generation changed");
+		return (0);
+	}
+	if (!masil_action_restore_target_matches(wp, context->restore_slot,
+	    context->restore_slot_length)) {
+		context->failure_reason = MASIL_ACTION_REASON_RESTORE_TARGET_CHANGED;
+		masil_launch_context_set_error(context, "restore target changed");
+		return (0);
+	}
+	return (1);
+}
+
 uint64_t
 masil_launch_context_cwd_dev(struct masil_launch_context *context)
 {
@@ -2337,10 +2434,11 @@ masil_launch_context_set_error(struct masil_launch_context *context,
 }
 
 static struct masil_launch_context *
-masil_launch_context_create(const struct masil_action_data *action,
-    yyjson_val *env, yyjson_val *argv)
+masil_launch_context_create(const struct masil_action_request *request,
+    yyjson_val *env, yyjson_val *argv, u_int target_id)
 {
 	struct masil_launch_context *context;
+	const struct masil_action_data *action = &request->action;
 	yyjson_arr_iter		 iter;
 	yyjson_val		*item, *key, *value;
 	const char		*string;
@@ -2376,6 +2474,16 @@ masil_launch_context_create(const struct masil_action_data *action,
 	}
 	context->cwd_dev = action->launch_cwd_dev;
 	context->cwd_ino = action->launch_cwd_ino;
+	if (action->launch_mode == MASIL_ACTION_LAUNCH_PANE) {
+		context->pane_launch = 1;
+		context->core_boot_id = xstrndup(request->target.core_boot_id,
+		    request->target.core_boot_id_length);
+		context->target_pane_id = target_id;
+		context->target_pty_generation = request->target.pty_generation;
+		context->restore_slot = xstrndup(action->launch_restore_slot,
+		    action->launch_restore_slot_length);
+		context->restore_slot_length = action->launch_restore_slot_length;
+	}
 	context->status_fd = -1;
 	return (context);
 }
@@ -2456,7 +2564,7 @@ masil_action_apply_launch(const struct masil_action_request *request,
 		*reason = MASIL_ACTION_REASON_LAUNCH_FAILED;
 		return (MASIL_ACTION_RESULT_REJECTED);
 	}
-	context = masil_launch_context_create(&request->action, env, argv);
+	context = masil_launch_context_create(request, env, argv, target_id);
 	if (document != NULL)
 		yyjson_doc_free(document);
 	command = xcalloc(5, sizeof *command);
@@ -2465,10 +2573,14 @@ masil_action_apply_launch(const struct masil_action_request *request,
 		command[position++] = xstrdup("-d");
 		command[position++] = xstrdup("-t");
 		xasprintf(&command[position++], "$%u", target_id);
-	} else {
+	} else if (request->action.launch_mode == MASIL_ACTION_LAUNCH_SPLIT) {
 		command[position++] = xstrdup("split-window");
 		command[position++] = xstrdup("-h");
 		command[position++] = xstrdup("-d");
+		command[position++] = xstrdup("-t");
+		xasprintf(&command[position++], "%%%u", target_id);
+	} else {
+		command[position++] = xstrdup("respawn-pane");
 		command[position++] = xstrdup("-t");
 		xasprintf(&command[position++], "%%%u", target_id);
 	}
@@ -2513,8 +2625,11 @@ masil_action_apply_launch(const struct masil_action_request *request,
 	if (!context->pane_created) {
 		if (context->error == NULL)
 			masil_launch_context_set_error(context, "launch command failed");
+		if (context->failure_reason != MASIL_ACTION_REASON_NONE)
+			*reason = context->failure_reason;
+		else
+			*reason = MASIL_ACTION_REASON_LAUNCH_FAILED;
 		masil_launch_context_release(context);
-		*reason = MASIL_ACTION_REASON_LAUNCH_FAILED;
 		return (MASIL_ACTION_RESULT_REJECTED);
 	}
 	outcome->launch = 1;

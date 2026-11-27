@@ -5,7 +5,6 @@
 
 use crate::managed::Manager;
 use crate::native_ui::tmux_quote;
-use crate::providers;
 use crate::ui::settings::catalog::Scope;
 use crate::ui::settings::server::Server;
 use serde::{Deserialize, Serialize};
@@ -21,8 +20,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
+mod native;
 pub(crate) mod policy;
+mod recovery;
 mod source;
+use native::NativeResume;
 use source::Source;
 
 const VERSION: u32 = 2;
@@ -94,6 +96,8 @@ struct SavedPane {
     /// commands, this does not depend on the restore command allow-list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeResume>,
     /// The saved pane's ID; a pane listed under several sessions runs its
     /// command once.
     #[serde(default)]
@@ -125,7 +129,8 @@ struct Options {
 
 fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
-     save [--auto]|list|policy|preview [NAME]|restore [NAME]|menu [PAGE]|autosave [--boot]"
+     save [--auto]|list|policy|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
+     preview [NAME]|restore [NAME]|menu [PAGE]|autosave [--boot]"
         .into()
 }
 
@@ -165,6 +170,19 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["slots", name] => Ok((0, Some(recovery::slots(name, &options.socket)?.to_string()))),
+        ["resume-slot", name, index, pane, generation] => {
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore slot index")?;
+            Ok((
+                0,
+                Some(
+                    recovery::resume_slot(server, &options.socket, name, index, pane, generation)?
+                        .to_string(),
+                ),
+            ))
+        }
         ["policy"] => {
             let restore = policy_value(server, policy::RESTORE_KEY)?;
             let autosave = policy_value(server, policy::AUTOSAVE_KEY)?;
@@ -632,7 +650,8 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         // back: they would edit the shell's line.
         // As before the split, an argv with control characters is dropped
         // here rather than failing the whole snapshot at validation.
-        let resume = agents.get(f[3]).cloned().filter(|argv| safe_argv(argv));
+        let native = agents.get(f[3]).cloned();
+        let resume = native.as_ref().and_then(|saved| saved.resume_argv().ok());
         let command = if resume.is_none() {
             (group > 0 && group != pid)
                 .then(|| crate::process::argv(group))
@@ -653,6 +672,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
             },
             command,
             resume,
+            native,
             origin: f[3].to_owned(),
         });
     }
@@ -712,9 +732,8 @@ fn is_allowed(argv: &[String], allowed: &HashSet<String>) -> bool {
     !argv.is_empty() && allowed.contains(program(argv))
 }
 
-/// Coding agents that report a native session, by pane ID, as the argv that
-/// resumes that session.
-fn resumable_agents(socket: &str) -> HashMap<String, Vec<String>> {
+/// Coding agents that report a native session, indexed by current pane ID.
+fn resumable_agents(socket: &str) -> HashMap<String, NativeResume> {
     let mut map = HashMap::new();
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -729,13 +748,8 @@ fn resumable_agents(socket: &str) -> HashMap<String, Vec<String>> {
         return map;
     };
     for agent in agents {
-        if agent.process != "running" {
-            continue;
-        }
-        if let Some(session) = &agent.session_id
-            && let Ok(argv) = providers::resume(&agent.provider, session)
-        {
-            map.insert(agent.pane_id.clone(), argv);
+        if let Some(saved) = NativeResume::capture(&agent) {
+            map.insert(agent.pane_id.clone(), saved);
         }
     }
     map
@@ -875,6 +889,14 @@ fn validate(snapshot: &Snapshot) -> Result<(), String> {
                     && !safe_argv(argv)
                 {
                     return Err(format!("invalid resume in session {}", session.name));
+                }
+                if let Some(native) = &pane.native {
+                    native.validate()?;
+                    if pane.command.is_some()
+                        || pane.resume.as_ref() != Some(&native.resume_argv()?)
+                    {
+                        return Err("saved native identity and resume command disagree".into());
+                    }
                 }
                 if pane.command.is_some() && pane.resume.is_some() {
                     return Err(format!(
@@ -1032,7 +1054,14 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
             result => break result?,
         }
     }
-    prune(&dir, kind, &source)?;
+    if kind == Kind::Auto
+        && let Some(_storage_guard) = recovery::storage_lock(socket)?
+    {
+        // A failed recovery remains retryable even after enough later saves
+        // would otherwise age its source snapshot out of the normal ring.
+        let protected = recovery::protected_snapshots(socket)?;
+        prune(&dir, kind, &source, &protected)?;
+    }
     Ok((Some((name, snapshot)), skipped))
 }
 
@@ -1059,7 +1088,12 @@ fn remove_stale_temporaries(dir: &Path) {
     }
 }
 
-fn prune(dir: &Path, kind: Kind, source: &Source) -> Result<(), String> {
+fn prune(
+    dir: &Path,
+    kind: Kind,
+    source: &Source,
+    protected: &HashSet<PathBuf>,
+) -> Result<(), String> {
     remove_stale_temporaries(dir);
     if kind == Kind::Manual {
         return Ok(());
@@ -1074,7 +1108,10 @@ fn prune(dir: &Path, kind: Kind, source: &Source) -> Result<(), String> {
         })
         .collect();
     for name in names.iter().skip(KEEP) {
-        let _ = fs::remove_file(dir.join(format!("{name}.json")));
+        let path = dir.join(format!("{name}.json"));
+        if !protected.contains(&path.canonicalize().unwrap_or_else(|_| path.clone())) {
+            let _ = fs::remove_file(path);
+        }
     }
     Ok(())
 }
@@ -2594,6 +2631,7 @@ mod tests {
             title: String::new(),
             command: Some(vec!["vim".into()]),
             resume: None,
+            native: None,
             origin: "%0".into(),
         };
         let mut snapshot = Snapshot {
@@ -2649,6 +2687,7 @@ mod tests {
                 title: String::new(),
                 command: None,
                 resume: None,
+                native: None,
                 origin: "%0".into(),
             }],
         }

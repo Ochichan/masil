@@ -194,6 +194,62 @@ pub(super) fn launch_digest(
     sha256(&json!([name, provider, cwd, args, session, split]).to_string())
 }
 
+pub(super) fn restored_launch_digest(
+    name: &str,
+    provider: &str,
+    cwd: &std::path::Path,
+    args: &[String],
+    session: &str,
+    placement: &super::RestorePlacement,
+) -> String {
+    sha256(
+        &json!([
+            name,
+            provider,
+            cwd,
+            args,
+            session,
+            {
+                "mode": "pane",
+                "pane_id": placement.pane_id,
+                "expected_pty_generation": placement.pty_generation,
+                "restore_slot": placement.restore_slot,
+            }
+        ])
+        .to_string(),
+    )
+}
+
+pub(super) fn validate_restore_placement(
+    placement: &super::RestorePlacement,
+) -> Result<(), String> {
+    crate::pane_id(&placement.pane_id)
+        .map_err(|error| format!("invalid_argument: restore pane: {error}"))?;
+    if placement.pty_generation.is_empty()
+        || placement.pty_generation.len() > 20
+        || !placement
+            .pty_generation
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+        || placement.pty_generation.parse::<u64>().is_err()
+    {
+        return Err("invalid_argument: expected PTY generation is invalid".into());
+    }
+    if placement.restore_slot.is_empty()
+        || placement.restore_slot.len() > 128
+        || !placement
+            .restore_slot
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(
+            "invalid_argument: restore slot must be 1–128 ASCII letters, digits, '.', '_', ':' or '-'"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 impl Manager {
     /// Runs of live panes, as `collect` names them, and the server boot.
     pub(super) async fn live_runs(&self) -> Result<(HashSet<String>, String), String> {
@@ -1174,6 +1230,47 @@ impl Manager {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_restored_in_pane(
+        &self,
+        name: &str,
+        provider: &str,
+        cwd: &std::path::Path,
+        args: &[String],
+        session: &str,
+        placement: &super::RestorePlacement,
+        boot: &str,
+        operation_id: &str,
+    ) -> Result<Value, String> {
+        super::valid_boot(boot)?;
+        if !operations::valid_id(operation_id) {
+            return Err(
+                "invalid_argument: operation ID must be 1–64 letters, digits, '.', '_', ':' or '-'"
+                    .into(),
+            );
+        }
+        validate_restore_placement(placement)?;
+        let guard_cfg = crate::guard::config::GuardConfig::load();
+        let sandbox = crate::sandbox::resolve_start_profile(None, false, &guard_cfg.sandbox)
+            .unwrap_or(crate::sandbox::SandboxProfile::Worktree);
+        self.start_with_operation_and_sandbox_placement(
+            name,
+            provider,
+            cwd,
+            args,
+            Some(session),
+            None,
+            Some(ClientKey {
+                pin: boot,
+                id: operation_id,
+            }),
+            false,
+            sandbox,
+            Some(placement),
+        )
+        .await
+    }
+
     /// Start with explicit OS micro-sandbox profile (Phase 3A, D-11).
     #[allow(clippy::too_many_arguments)]
     pub async fn start_with_operation_and_sandbox(
@@ -1188,6 +1285,29 @@ impl Manager {
         answers: bool,
         sandbox: crate::sandbox::SandboxProfile,
     ) -> Result<Value, String> {
+        self.start_with_operation_and_sandbox_placement(
+            name, provider, cwd, args, session, split, key, answers, sandbox, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_operation_and_sandbox_placement(
+        &self,
+        name: &str,
+        provider: &str,
+        cwd: &std::path::Path,
+        args: &[String],
+        session: Option<&str>,
+        split: Option<&str>,
+        key: Option<ClientKey<'_>>,
+        answers: bool,
+        sandbox: crate::sandbox::SandboxProfile,
+        restore: Option<&super::RestorePlacement>,
+    ) -> Result<Value, String> {
+        if let Some(placement) = restore {
+            validate_restore_placement(placement)?;
+        }
         if answers {
             // docs/agent-answers.md: only the TUI of a provider with an
             // answer profile can take the listening options safely.
@@ -1203,6 +1323,12 @@ impl Manager {
         // ensure it before taking that flock so another start is never held
         // behind coordinator startup.
         let core_path = self.action_path().await? == super::ActionPath::CoreLedger;
+        if restore.is_some() && !core_path {
+            return Err(
+                "unsupported_action: restoring into a reserved pane requires native core launch"
+                    .into(),
+            );
+        }
         if core_path {
             let socket = self.native.socket.clone();
             tokio::task::spawn_blocking(move || crate::coordinator::ensure(&socket))
@@ -1247,7 +1373,17 @@ impl Manager {
         let canonical = cwd
             .canonicalize()
             .map_err(|e| format!("invalid_argument: working directory: {e}"))?;
-        let mut digest = launch_digest(name, provider_id, &canonical, args, session, split);
+        let mut digest = match restore {
+            Some(placement) => restored_launch_digest(
+                name,
+                provider_id,
+                &canonical,
+                args,
+                session.unwrap_or_default(),
+                placement,
+            ),
+            None => launch_digest(name, provider_id, &canonical, args, session, split),
+        };
         if answers {
             digest = super::prompt::sha256(&format!("{digest}\nanswers"));
         }
@@ -1273,6 +1409,25 @@ impl Manager {
             ) {
                 return Ok(start_receipt(&record));
             }
+        }
+        if restore.is_some()
+            && let Some(native_session) = session
+            && let Some(existing) = self.list().await?.into_iter().find(|agent| {
+                agent.process == "running"
+                    && agent.provider == provider_id
+                    && (agent.session_id.as_deref() == Some(native_session)
+                        || agent.metadata.as_ref().and_then(|m| m.session.as_deref())
+                            == Some(native_session))
+            })
+        {
+            // The launch lock covers this check and admission. Renaming an
+            // existing agent must not make its conversation launchable again.
+            return Ok(json!({
+                "stage": "already_running", "action": "skipped", "name": existing.name,
+                "pane_id": existing.pane_id, "run": existing.run,
+                "native_session_requested": native_session,
+                "native_session_verified": existing.session_id.as_deref() == Some(native_session),
+            }));
         }
         let mut prepared = self
             .prepare_launch(name, provider, cwd, args, session, split)
@@ -1348,6 +1503,7 @@ impl Manager {
                 &ticket,
                 session,
                 split,
+                restore,
                 lease
                     .as_ref()
                     .map(|lease| (lease.worktree, lease.name.as_str())),
@@ -1798,6 +1954,53 @@ mod tests {
             base,
             launch_digest("a", "codex", cwd, &[], None, Some("%1"))
         );
+    }
+
+    #[test]
+    fn restored_launch_digest_binds_the_reserved_pane_identity() {
+        let cwd = std::path::Path::new("/tmp/project");
+        let placement = super::super::RestorePlacement {
+            pane_id: "%7".into(),
+            pty_generation: "11".into(),
+            restore_slot: "workspace:03.agent-1".into(),
+        };
+        let base = restored_launch_digest("a", "codex", cwd, &[], "resume", &placement);
+        assert_ne!(
+            base,
+            launch_digest("a", "codex", cwd, &[], Some("resume"), None)
+        );
+        let mut changed = placement.clone();
+        changed.pty_generation = "12".into();
+        assert_ne!(
+            base,
+            restored_launch_digest("a", "codex", cwd, &[], "resume", &changed)
+        );
+        changed = placement.clone();
+        changed.restore_slot = "workspace:03.agent-2".into();
+        assert_ne!(
+            base,
+            restored_launch_digest("a", "codex", cwd, &[], "resume", &changed)
+        );
+    }
+
+    #[test]
+    fn restore_placement_rejects_bad_slot_and_generation() {
+        let valid = super::super::RestorePlacement {
+            pane_id: "%7".into(),
+            pty_generation: "11".into(),
+            restore_slot: "workspace:03.agent-1".into(),
+        };
+        validate_restore_placement(&valid).unwrap();
+
+        let mut bad = valid.clone();
+        bad.restore_slot = "bad/slot".into();
+        assert!(validate_restore_placement(&bad).is_err());
+        bad = valid.clone();
+        bad.restore_slot = "x".repeat(129);
+        assert!(validate_restore_placement(&bad).is_err());
+        bad = valid;
+        bad.pty_generation = "not-a-generation".into();
+        assert!(validate_restore_placement(&bad).is_err());
     }
 
     #[test]

@@ -55,6 +55,15 @@ cmd_respawn_pane_exec(struct cmd *self, struct cmdq_item *item)
 	struct window_pane	*wp = target->wp;
 	char			*cause = NULL;
 	struct args_value	*av;
+	struct masil_launch_context *masil_launch = cmdq_get_masil_launch(item);
+
+	if (masil_launch != NULL) {
+		masil_launch_context_command_started(masil_launch);
+		if (masil_launch_context_cancelled(masil_launch)) {
+			cmdq_error(item, "launch command cancelled");
+			return (CMD_RETURN_ERROR);
+		}
+	}
 
 	sc.item = item;
 	sc.s = s;
@@ -62,25 +71,47 @@ cmd_respawn_pane_exec(struct cmd *self, struct cmdq_item *item)
 
 	sc.wp0 = wp;
 
-	args_to_vector(args, &sc.argc, &sc.argv);
-	sc.environ = environ_create();
+	if (masil_launch == NULL) {
+		args_to_vector(args, &sc.argc, &sc.argv);
+		sc.environ = environ_create();
 
-	av = args_first_value(args, 'e');
-	while (av != NULL) {
-		environ_put(sc.environ, av->string, 0);
-		av = args_next_value(av);
+		av = args_first_value(args, 'e');
+		while (av != NULL) {
+			environ_put(sc.environ, av->string, 0);
+			av = args_next_value(av);
+		}
+	} else {
+		masil_launch_context_argv(masil_launch, &sc.argc, &sc.argv);
+		sc.environ = masil_launch_context_environ(masil_launch);
 	}
 
 	sc.idx = -1;
-	sc.cwd = args_get(args, 'c');
+	sc.cwd = masil_launch == NULL ? args_get(args, 'c') :
+	    masil_launch_context_cwd(masil_launch);
 
 	sc.flags = SPAWN_RESPAWN;
-	if (args_has(args, 'E'))
-		sc.flags |= SPAWN_EMPTY;
-	if (args_has(args, 'k'))
-		sc.flags |= SPAWN_KILL;
+	if (masil_launch == NULL) {
+		if (args_has(args, 'E'))
+			sc.flags |= SPAWN_EMPTY;
+		if (args_has(args, 'k'))
+			sc.flags |= SPAWN_KILL;
+	} else {
+		sc.masil_launch = masil_launch;
+		sc.flags |= SPAWN_MASIL_STRICT_CWD;
+	}
+
+	if (masil_launch != NULL &&
+	    !masil_launch_context_restore_target_ready(masil_launch, wp)) {
+		cmdq_error(item, "restore target changed before launch");
+		if (sc.argv != NULL)
+			cmd_free_argv(sc.argc, sc.argv);
+		environ_free(sc.environ);
+		return (CMD_RETURN_ERROR);
+	}
 
 	if (spawn_pane(&sc, &cause) == NULL) {
+		if (masil_launch != NULL)
+			masil_launch_context_set_error(masil_launch, "%s", cause);
 		cmdq_error(item, "respawn pane failed: %s", cause);
 		free(cause);
 		if (sc.argv != NULL)
@@ -88,6 +119,8 @@ cmd_respawn_pane_exec(struct cmd *self, struct cmdq_item *item)
 		environ_free(sc.environ);
 		return (CMD_RETURN_ERROR);
 	}
+	if (masil_launch != NULL)
+		masil_launch_context_pane_created(masil_launch, wp);
 
 	wp->flags |= PANE_REDRAW;
 	server_redraw_window_borders(wp->window);

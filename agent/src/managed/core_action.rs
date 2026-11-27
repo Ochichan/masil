@@ -219,6 +219,11 @@ pub(crate) enum LaunchTarget {
         pane_id: String,
         pty_generation: String,
     },
+    Pane {
+        core_boot_id: String,
+        pane_id: String,
+        pty_generation: String,
+    },
 }
 
 impl LaunchTarget {
@@ -226,6 +231,11 @@ impl LaunchTarget {
         match self {
             Self::Window { core_boot_id } => json!({"core_boot_id": core_boot_id}),
             Self::Split {
+                core_boot_id,
+                pane_id,
+                pty_generation,
+            }
+            | Self::Pane {
                 core_boot_id,
                 pane_id,
                 pty_generation,
@@ -3835,17 +3845,7 @@ impl CoordinatorActions {
                 );
             }
         };
-        let mut expected_digest = super::durable::launch_digest(
-            &request.name,
-            provider.id,
-            &request.cwd,
-            &request.args,
-            request.session.as_deref(),
-            (request.mode == LaunchMode::Split).then_some(request.target.as_str()),
-        );
-        if request.answers {
-            expected_digest = super::prompt::sha256(&format!("{expected_digest}\nanswers"));
-        }
+        let expected_digest = launch_admission_digest(&request, provider.id);
         if record.digest != expected_digest {
             return Err("invalid_action: launch content does not match its admission".into());
         }
@@ -3916,12 +3916,18 @@ impl CoordinatorActions {
                     pty_generation: fields[2].to_owned(),
                 }
             }
+            LaunchMode::Pane => LaunchTarget::Pane {
+                core_boot_id: core.core_boot_id().to_owned(),
+                pane_id: request.target.clone(),
+                pty_generation: request.expected_pty_generation.clone().unwrap_or_default(),
+            },
         };
         let mut action = json!({
             "kind": "launch",
             "mode": match request.mode {
                 LaunchMode::Window => "window",
                 LaunchMode::Split => "split",
+                LaunchMode::Pane => "pane",
             },
             "target": request.target,
             "cwd": request.cwd,
@@ -3932,6 +3938,9 @@ impl CoordinatorActions {
         });
         if request.mode == LaunchMode::Window {
             action["name"] = json!(&request.name);
+        }
+        if request.mode == LaunchMode::Pane {
+            action["restore_slot"] = json!(request.restore_slot.as_deref().unwrap_or_default());
         }
         let payload_digest = digest(&action.to_string());
         let unused_preconditions = Preconditions {
@@ -5935,6 +5944,7 @@ impl FocusAction {
 enum LaunchMode {
     Window,
     Split,
+    Pane,
 }
 
 #[derive(Clone, Debug)]
@@ -5960,6 +5970,8 @@ struct LaunchAction {
     token: Option<String>,
     mode: LaunchMode,
     target: String,
+    expected_pty_generation: Option<String>,
+    restore_slot: Option<String>,
     /// A launch lease is owned outside the coordinator, but its public
     /// receipt must retain the same worktree identity for keyed replay.
     worktree: Option<(i64, String)>,
@@ -6024,6 +6036,8 @@ impl ControlAction {
                 "token",
                 "mode",
                 "target",
+                "expected_pty_generation",
+                "restore_slot",
                 "worktree",
             ],
             "focus" => &[
@@ -6199,7 +6213,9 @@ impl ControlAction {
             | Self::Close { pane, .. }
             | Self::Prompt { pane, .. } => pane,
             Self::Focus(action) => &action.pane,
-            Self::Launch(action) if action.mode == LaunchMode::Split => &action.target,
+            Self::Launch(action) if matches!(action.mode, LaunchMode::Split | LaunchMode::Pane) => {
+                &action.target
+            }
             Self::Launch(_) => "",
         }
     }
@@ -6383,15 +6399,40 @@ fn parse_launch_action(object: &serde_json::Map<String, Value>) -> Result<Launch
     let mode = match object.get("mode").and_then(Value::as_str) {
         Some("window") => LaunchMode::Window,
         Some("split") => LaunchMode::Split,
+        Some("pane") => LaunchMode::Pane,
         _ => return Err("invalid_action: launch mode is invalid".into()),
     };
     let target = launch_text(object, "target", 2, 32)?;
     if !match mode {
         LaunchMode::Window => launch_id(&target, '$'),
-        LaunchMode::Split => launch_id(&target, '%'),
+        LaunchMode::Split | LaunchMode::Pane => launch_id(&target, '%'),
     } {
         return Err("invalid_action: launch target is invalid".into());
     }
+    let (expected_pty_generation, restore_slot) = match mode {
+        LaunchMode::Pane => {
+            if session.is_none() {
+                return Err("invalid_action: pane launch session is invalid".into());
+            }
+            let generation = launch_decimal(object, "expected_pty_generation")?;
+            let slot = launch_text(object, "restore_slot", 1, 128)?;
+            if !slot.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+            }) {
+                return Err("invalid_action: restore_slot is invalid".into());
+            }
+            (Some(generation), Some(slot))
+        }
+        LaunchMode::Window | LaunchMode::Split => {
+            if object.contains_key("expected_pty_generation") || object.contains_key("restore_slot")
+            {
+                return Err(
+                    "invalid_action: restore placement is only valid for pane launch".into(),
+                );
+            }
+            (None, None)
+        }
+    };
     let worktree = match object.get("worktree") {
         None | Some(Value::Null) => None,
         Some(Value::Object(worktree))
@@ -6433,8 +6474,39 @@ fn parse_launch_action(object: &serde_json::Map<String, Value>) -> Result<Launch
         token,
         mode,
         target,
+        expected_pty_generation,
+        restore_slot,
         worktree,
     })
+}
+
+fn launch_admission_digest(request: &LaunchAction, provider: &str) -> String {
+    let mut digest = match request.mode {
+        LaunchMode::Pane => super::durable::restored_launch_digest(
+            &request.name,
+            provider,
+            &request.cwd,
+            &request.args,
+            request.session.as_deref().unwrap_or_default(),
+            &super::RestorePlacement {
+                pane_id: request.target.clone(),
+                pty_generation: request.expected_pty_generation.clone().unwrap_or_default(),
+                restore_slot: request.restore_slot.clone().unwrap_or_default(),
+            },
+        ),
+        LaunchMode::Window | LaunchMode::Split => super::durable::launch_digest(
+            &request.name,
+            provider,
+            &request.cwd,
+            &request.args,
+            request.session.as_deref(),
+            (request.mode == LaunchMode::Split).then_some(request.target.as_str()),
+        ),
+    };
+    if request.answers {
+        digest = super::prompt::sha256(&format!("{digest}\nanswers"));
+    }
+    digest
 }
 
 fn parse_keys(value: Option<&Value>) -> Result<Vec<String>, String> {
@@ -7356,6 +7428,32 @@ mod tests {
         })
     }
 
+    fn pane_launch_params() -> Value {
+        json!({
+            "operation": "launch",
+            "operation_key": "boot:boot/start/restore",
+            "operation_ticket": "run",
+            "name": "agent",
+            "provider": "codex",
+            "run": "run",
+            "cwd": "/tmp",
+            "cwd_dev": "1",
+            "cwd_ino": "2",
+            "argv": ["/bin/masil-agent", "agent", "exec-managed", "/bin/codex"],
+            "provider_argv": ["/bin/codex"],
+            "env": [],
+            "session": "resume-id",
+            "args": [],
+            "answers": false,
+            "token": null,
+            "mode": "pane",
+            "target": "%7",
+            "expected_pty_generation": "11",
+            "restore_slot": "workspace:03.agent-1",
+            "worktree": null,
+        })
+    }
+
     #[test]
     fn maps_core_results_without_collapsing_rejections() {
         let ticket = DispatchTicket { epoch: 7, seq: 2 };
@@ -7420,6 +7518,90 @@ mod tests {
             }
             action => panic!("expected launch action, got {}", action.pane()),
         }
+    }
+
+    #[test]
+    fn pane_launch_parses_and_serializes_the_restore_guard() {
+        let ControlAction::Launch(action) = ControlAction::parse(&pane_launch_params()).unwrap()
+        else {
+            panic!("expected launch action");
+        };
+        assert_eq!(action.mode, LaunchMode::Pane);
+        assert_eq!(action.target, "%7");
+        assert_eq!(action.expected_pty_generation.as_deref(), Some("11"));
+        assert_eq!(action.restore_slot.as_deref(), Some("workspace:03.agent-1"));
+        assert_eq!(
+            launch_admission_digest(&action, "codex"),
+            super::super::durable::restored_launch_digest(
+                "agent",
+                "codex",
+                Path::new("/tmp"),
+                &[],
+                "resume-id",
+                &super::super::RestorePlacement {
+                    pane_id: "%7".into(),
+                    pty_generation: "11".into(),
+                    restore_slot: "workspace:03.agent-1".into(),
+                },
+            )
+        );
+
+        let request = GuardedAction {
+            operation_key: durable_key_for_boot(Path::new("/tmp/s"), "boot", "nonce", "op"),
+            ticket: DispatchTicket { epoch: 1, seq: 0 },
+            payload_digest: digest("x"),
+            retain: true,
+            preconditions: Preconditions {
+                core_boot_id: "boot".into(),
+                pane_id: String::new(),
+                pty_generation: String::new(),
+                foreground_pgid: String::new(),
+                current_command: String::new(),
+                meta_digest: String::new(),
+                tracked_digest: None,
+                expected_output_generation: None,
+                expected_title: None,
+                expected_progress: None,
+            },
+            launch_target: Some(LaunchTarget::Pane {
+                core_boot_id: "boot".into(),
+                pane_id: action.target,
+                pty_generation: action.expected_pty_generation.unwrap(),
+            }),
+            focus: false,
+            action: json!({
+                "kind": "launch",
+                "mode": "pane",
+                "target": "%7",
+                "restore_slot": action.restore_slot.unwrap(),
+            }),
+        };
+        let fields = guarded_action_fields(&request);
+        assert_eq!(
+            fields["target"],
+            json!({"core_boot_id": "boot", "pane_id": "%7", "pty_generation": "11"})
+        );
+        assert_eq!(fields["preconditions"], json!({}));
+        assert_eq!(fields["action"]["restore_slot"], "workspace:03.agent-1");
+        assert!(fields["action"].get("expected_pty_generation").is_none());
+        validate_guarded_action(&request).unwrap();
+    }
+
+    #[test]
+    fn pane_launch_rejects_wrong_slot_and_expected_generation() {
+        let mut request = pane_launch_params();
+        request["restore_slot"] = json!("wrong/slot");
+        assert_eq!(
+            ControlAction::parse(&request).err().unwrap(),
+            "invalid_action: restore_slot is invalid"
+        );
+
+        request = pane_launch_params();
+        request["expected_pty_generation"] = json!("changed");
+        assert_eq!(
+            ControlAction::parse(&request).err().unwrap(),
+            "invalid_action: expected_pty_generation is invalid"
+        );
     }
 
     #[test]

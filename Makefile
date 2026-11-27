@@ -32,10 +32,21 @@ test-ci: core agent
 	PYTHONPATH=tests python3 -m unittest -v \
 		test_compatibility.BasicContracts \
 		test_core_ledger.CoreLedger.test_replay_conflict_and_nonretained_receipts \
+		test_core_ledger.CoreLedger.test_pane_launch_reserved_empty_replays_exact_receipt_and_literal_argv \
+		test_core_ledger.CoreLedger.test_pane_launch_rejects_wrong_slot_stale_generation_and_live_target \
+		test_core_ledger.CoreLedger.test_pane_launch_staged_spec_uses_existing_reserved_pane \
+		test_core_ledger.CoreLedger.test_pane_launch_restore_slot_schema_is_mode_specific \
 		test_core_prompt.CorePrompt.test_delivery_replay_uses_the_core_receipt_and_fences_old_options \
 		test_core_prompt.CorePrompt.test_a_32k_multiline_prompt_arrives_once_with_bracket_markers \
 		test_install \
 		test_managed_restore.ManagedRestore.test_restore_and_repeat_do_not_duplicate_an_agent \
+		test_managed_restore.ManagedRestore.test_workspace_snapshot_keeps_structured_native_resume_identity \
+		test_managed_restore.ManagedRestore.test_workspace_resume_uses_reserved_pane_and_replays_without_duplication \
+		test_managed_restore.ManagedRestore.test_workspace_resume_refuses_changed_target_and_disabled_policy \
+		test_managed_restore.ManagedRestore.test_workspace_failed_resume_survives_autosave_retention_and_restart \
+		test_managed_restore.ManagedRestore.test_workspace_resume_reuses_renamed_live_native_conversation \
+		test_managed_restore.ManagedRestore.test_invalid_workspace_placement_does_not_poison_a_retry \
+		test_managed_restore.ManagedRestore.test_workspace_storage_lock_defers_pruning_and_resume_admission \
 		test_restore.Restore.test_a_previewed_restore_saves_the_files_first_and_writes_only_them \
 		test_session_storage \
 		test_workspace_startup \

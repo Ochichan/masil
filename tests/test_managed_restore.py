@@ -42,6 +42,135 @@ class ManagedRestore(_ManagedAgents):
     def snapshot(self, name='agents.json'):
         return self.server.path / name
 
+    def session_cli(self, *args, check=True):
+        result = subprocess.run(
+            [str(AGENT), 'session', '--socket', str(self.server.socket), *args],
+            env=self.env, text=True, capture_output=True, timeout=20,
+        )
+        if not check:
+            return result
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return json.loads(result.stdout)
+
+    def workspace_slot(self, *args):
+        self.start('builder', *(['--', *args] if args else []))
+        self.report_session('builder', 'workspace-native-session')
+        saved = self.session_cli('save', '--auto')['snapshot']
+        slot = self.session_cli('slots', saved)['slots'][0]
+        self.close_and_wait('builder')
+        return saved, slot
+
+    def reserve_slot(self, slot):
+        pane = self.server.text('new-pane', '-d', '-E', '-t', 'main:', '-P',
+                                '-F', '#{pane_id}').strip()
+        self.server.run('set-option', '-p', '-t', pane, '@masil-restore-slot', slot['restore_slot'])
+        generation = self.server.text('display-message', '-p', '-t', pane,
+                                      '#{masil_pty_generation}').strip()
+        return pane, generation
+
+    def test_workspace_resume_uses_reserved_pane_and_replays_without_duplication(self):
+        saved, slot = self.workspace_slot('PROMPT-MUST-NOT-REPLAY')
+        pane, generation = self.reserve_slot(slot)
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        args = ('resume-slot', saved, str(slot['index']), pane, generation)
+        first = self.session_cli(*args)
+        self.assertEqual(first['stage'], 'process_started', first)
+        self.assertEqual(first['pane_id'], pane)
+        self.assertEqual(first['original_arguments_held'], ['PROMPT-MUST-NOT-REPLAY'])
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running')
+        pid = self.server.text('display-message', '-p', '-t', pane, '#{pane_pid}').strip()
+        command = subprocess.check_output(['ps', '-p', pid, '-o', 'args='], text=True)
+        self.assertNotIn('PROMPT-MUST-NOT-REPLAY', command)
+        second = self.session_cli(*args)
+        self.assertEqual(second['pane_id'], pane)
+        self.assertEqual(second['run'], first['run'])
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_workspace_resume_reuses_renamed_live_native_conversation(self):
+        self.start('builder')
+        live = self.report_session('builder', 'workspace-native-session')
+        saved = self.session_cli('save', '--auto')['snapshot']
+        slot = self.session_cli('slots', saved)['slots'][0]
+        self.cli('rename', 'builder', 'renamed')
+        pane, generation = self.reserve_slot(slot)
+        reservation = self.server.text('display-message', '-p', '-t', pane, '#{pane_pid}:#{masil_pty_generation}')
+        result = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        self.assertEqual(result['stage'], 'already_running', result)
+        self.assertEqual(result['pane_id'], live['pane_id'])
+        self.assertEqual(self.server.text('display-message', '-p', '-t', pane, '#{pane_pid}:#{masil_pty_generation}'), reservation)
+        self.assertEqual(self.server.text('display-message', '-p', '-t', pane, '#{masil_pty_generation}').strip(), generation)
+        self.assertEqual(len(self.cli('list')['agents']), 1)
+
+    def test_invalid_workspace_placement_does_not_poison_a_retry(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        invalid = self.session_cli('resume-slot', saved, str(slot['index']), pane, 'oops', check=False)
+        self.assertNotEqual(invalid.returncode, 0)
+        result = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        self.assertEqual(result['stage'], 'process_started', result)
+
+    def test_workspace_storage_lock_defers_pruning_and_resume_admission(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        directory = Path(self.env['HOME']) / '.local/share/masil/sessions'
+        source = self.session_cli('policy')['source']['server_key']
+        original = directory / (saved + '.json')
+        for index in range(23):
+            (directory / f'20990101-000000-{index + 2}-auto.json').write_text(original.read_text())
+        fd = os.open(directory / f'.workspace-storage-{source}.lock', os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            before = set(directory.glob('*.json'))
+            self.session_cli('save', '--auto')
+            self.assertTrue(before <= set(directory.glob('*.json')))
+            busy = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation, check=False)
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn('storage is busy', busy.stderr)
+        finally:
+            os.close(fd)
+        resumed = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        self.assertEqual(resumed['stage'], 'process_started', resumed)
+
+    def test_workspace_resume_refuses_changed_target_and_disabled_policy(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        self.server.run('respawn-pane', '-t', pane, '/bin/sh')
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id} #{pane_pid} #{masil_pty_generation}')
+        args = ('resume-slot', saved, str(slot['index']), pane, generation)
+        failed = self.session_cli(*args, check=False)
+        if failed.returncode == 0:
+            self.assertNotEqual(json.loads(failed.stdout)['stage'], 'process_started')
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id} #{pane_pid} #{masil_pty_generation}'), before)
+        self.server.run('set-option', '-g', '@masil-session-restore', 'layout')
+        disabled = self.session_cli(*args, check=False)
+        self.assertNotEqual(disabled.returncode, 0)
+        self.assertIn('disabled by the workspace policy', disabled.stderr)
+
+    def test_workspace_failed_resume_survives_autosave_retention_and_restart(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        executable = self.fixture / 'codex'
+        permissions = executable.stat().st_mode
+        try:
+            executable.chmod(0o600)
+            failed = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+        finally:
+            executable.chmod(permissions)
+        directory = Path(self.env['HOME']) / '.local/share/masil/sessions'
+        original = directory / (saved + '.json')
+        document = original.read_text()
+        for index in range(23):
+            (directory / f'20990101-000000-{index + 2}-auto.json').write_text(document)
+        self.session_cli('save', '--auto')
+        self.assertTrue(original.is_file(), 'incomplete recovery snapshot was pruned')
+        self.server.run('kill-server')
+        self.server.run('new-session', '-d', '-s', 'main', '/bin/sh')
+        pane, generation = self.reserve_slot(slot)
+        resumed = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        self.assertEqual(resumed['stage'], 'process_started', resumed)
+        self.assertEqual(resumed['pane_id'], pane)
+
     def cli_on(self, server, *args, check=True):
         result = subprocess.run(
             [str(AGENT), 'agent', '--socket', str(server.socket), *args],
@@ -129,6 +258,31 @@ class ManagedRestore(_ManagedAgents):
             self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines(),
             after_first,
         )
+
+    def test_workspace_snapshot_keeps_structured_native_resume_identity(self):
+        self.start('builder', '--', '--literal', 'arg with spaces')
+        observed = self.report_session('builder', 'workspace-native-session')
+        result = subprocess.run(
+            [str(AGENT), 'session', '--socket', str(self.server.socket), 'save', '--auto'],
+            env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        name = json.loads(result.stdout)['snapshot']
+        path = Path(self.env['HOME']) / '.local/share/masil/sessions' / (name + '.json')
+        saved = json.loads(path.read_text())
+        pane = next(p for s in saved['sessions'] for w in s['windows'] for p in w['panes']
+                    if p['origin'] == observed['pane_id'])
+        self.assertEqual(pane['native'], {
+            'name': 'builder', 'provider': 'codex',
+            'session_ref': 'workspace-native-session',
+            'original_args': ['--literal', 'arg with spaces'],
+            'boot': observed['boot'], 'generation': observed['generation'],
+            'run': observed['run'],
+        })
+        self.assertEqual(pane['resume'][-1], 'workspace-native-session')
+        self.assertNotIn('--literal', pane['resume'])
+        self.assertIsNone(pane['command'])
+        self.assertNotIn('environment', pane['native'])
 
     def test_partial_failure_retries_only_the_proven_unlaunched_entry(self):
         missing = self.server.path / 'disappearing-cwd'

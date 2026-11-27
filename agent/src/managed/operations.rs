@@ -1539,7 +1539,11 @@ impl Store {
             .map_err(sql)?;
         Self::check_reader_in(&tx)?;
         tx.execute(
-            "DELETE FROM restore_plans WHERE updated_ms < ?1",
+            "DELETE FROM restore_plans WHERE updated_ms < ?1
+             AND (snapshot_sha256 NOT LIKE 'workspace:%' OR NOT EXISTS (
+               SELECT 1 FROM restore_targets t WHERE t.plan_id = restore_plans.id
+               AND t.stage NOT IN ('ready', 'dismissed')
+             ))",
             [now.saturating_sub(RESTORE_KEEP_MS) as i64],
         )
         .map_err(sql)?;
@@ -1578,6 +1582,25 @@ impl Store {
         Ok(plan)
     }
 
+    /// Snapshot files referenced by workspace targets not yet verified ready
+    /// or explicitly dismissed. Ordinary snapshot retention must preserve them.
+    pub(crate) fn workspace_recovery_snapshots(&self) -> Result<Vec<String>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT p.snapshot_path FROM restore_plans p
+             JOIN restore_targets t ON t.plan_id = p.id
+             WHERE p.snapshot_sha256 LIKE 'workspace:%'
+               AND t.stage NOT IN ('ready', 'dismissed') ORDER BY p.snapshot_path",
+            )
+            .map_err(sql)?;
+        statement
+            .query_map([], |row| row.get(0))
+            .map_err(sql)?
+            .collect::<Result<_, _>>()
+            .map_err(sql)
+    }
+
     /// The targets of a plan that got anywhere, by snapshot index.
     pub fn restore_targets(
         &self,
@@ -1610,6 +1633,60 @@ impl Store {
             .map_err(sql)?
             .collect::<Result<_, _>>()
             .map_err(sql)
+    }
+
+    /// Compare and set a workspace placement in one transaction. A losing
+    /// claim or a late outcome cannot overwrite the winning pane or boot.
+    pub(crate) fn workspace_restore_set(
+        &mut self,
+        plan: i64,
+        name: &str,
+        target: &RestoreTarget,
+        outcome: bool,
+        now: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        type PlacementRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let previous: Option<PlacementRow> = tx.query_row(
+            "SELECT boot, pane_id, start_key, detail FROM restore_targets WHERE plan_id=?1 AND target=?2",
+            params![plan, target.index as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).optional().map_err(sql)?;
+        if let Some((boot, pane, key, detail)) = previous {
+            if boot == target.boot {
+                let previous: Value = serde_json::from_str(detail.as_deref().unwrap_or(""))
+                    .map_err(|_| "workspace restore placement record is invalid")?;
+                let next: Value = serde_json::from_str(target.detail.as_deref().unwrap_or(""))
+                    .map_err(|_| "workspace restore placement record is invalid")?;
+                if pane != target.pane_id
+                    || key != target.start_key
+                    || previous["generation"] != next["generation"]
+                    || previous["restore_slot"] != next["restore_slot"]
+                {
+                    return Err("identity_mismatch: workspace slot already belongs to another pane or generation".into());
+                }
+                if !outcome {
+                    return tx.commit().map_err(sql);
+                }
+            } else if outcome {
+                return Err(
+                    "identity_mismatch: workspace outcome belongs to an earlier boot".into(),
+                );
+            }
+        } else if outcome {
+            return Err("workspace outcome has no admitted placement".into());
+        }
+        Self::restore_set_in(&tx, plan, name, target, now)?;
+        tx.commit().map_err(sql)
     }
 
     /// Records how far a target got.
@@ -6442,6 +6519,106 @@ mod tests {
             Admission::Dispatch(ticket) => ticket,
             other => panic!("expected dispatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn workspace_recovery_keeps_unresolved_plans_and_pins_their_snapshots() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (pending, _) = store
+            .restore_plan("workspace:pending", "/pending.json", &[], 10)
+            .unwrap();
+        let (ready, _) = store
+            .restore_plan("workspace:ready", "/ready.json", &[], 10)
+            .unwrap();
+        let (legacy, _) = store
+            .restore_plan("legacy", "/legacy.json", &[], 10)
+            .unwrap();
+        let mut target = RestoreTarget {
+            index: 0,
+            stage: "unknown".into(),
+            boot: Some("boot".into()),
+            attempt: 0,
+            start_key: Some("start-key".into()),
+            pane_id: Some("%1".into()),
+            run: None,
+            detail: None,
+        };
+        store.restore_set(pending, "builder", &target, 10).unwrap();
+        store.restore_set(legacy, "builder", &target, 10).unwrap();
+        target.stage = "ready".into();
+        store.restore_set(ready, "builder", &target, 10).unwrap();
+        let now = RESTORE_KEEP_MS + 100;
+        store
+            .restore_plan("trigger", "/trigger.json", &[], now)
+            .unwrap();
+        assert_eq!(
+            store.workspace_recovery_snapshots().unwrap(),
+            ["/pending.json"]
+        );
+        assert_eq!(store.restore_targets(pending).unwrap().len(), 1);
+        assert!(store.restore_targets(ready).unwrap().is_empty());
+        assert!(store.restore_targets(legacy).unwrap().is_empty());
+        target.stage = "dismissed".into();
+        store.restore_set(pending, "builder", &target, now).unwrap();
+        assert!(store.workspace_recovery_snapshots().unwrap().is_empty());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_placement_claim_and_outcome_are_atomic_and_boot_fenced() {
+        let dir = temp();
+        let path = dir.join("ops.sqlite3");
+        let mut first = Store::open_path(&path).unwrap();
+        let mut second = Store::open_path(&path).unwrap();
+        let (plan, _) = first
+            .restore_plan("workspace:claim", "/snapshot.json", &[], 10)
+            .unwrap();
+        let mut winner = RestoreTarget {
+            index: 0,
+            stage: "pending".into(),
+            boot: Some("old".into()),
+            attempt: 0,
+            start_key: Some("boot:old/start/slot".into()),
+            pane_id: Some("%1".into()),
+            run: None,
+            detail: Some(json!({"generation":"1", "restore_slot":"slot"}).to_string()),
+        };
+        let mut loser = winner.clone();
+        loser.pane_id = Some("%2".into());
+        first
+            .workspace_restore_set(plan, "builder", &winner, false, 11)
+            .unwrap();
+        assert!(
+            second
+                .workspace_restore_set(plan, "builder", &loser, false, 12)
+                .is_err()
+        );
+        assert!(
+            second
+                .workspace_restore_set(plan, "builder", &loser, true, 13)
+                .is_err()
+        );
+        winner.stage = "process_started".into();
+        first
+            .workspace_restore_set(plan, "builder", &winner, true, 14)
+            .unwrap();
+        assert_eq!(first.restore_targets(plan).unwrap()[&0], winner);
+        loser.boot = Some("new".into());
+        loser.start_key = Some("boot:new/start/slot".into());
+        second
+            .workspace_restore_set(plan, "builder", &loser, false, 15)
+            .unwrap();
+        assert!(
+            first
+                .workspace_restore_set(plan, "builder", &winner, true, 16)
+                .is_err()
+        );
+        assert_eq!(second.restore_targets(plan).unwrap()[&0], loser);
+        drop(first);
+        drop(second);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn queued_request<'a>(id: &'a str, digest: &'a str) -> NewOperation<'a> {

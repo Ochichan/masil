@@ -37,7 +37,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live-server reattach implemented; cold restoration remains. |
 | M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Settings/provenance foundation; startup and recovery work remains. |
 | M-03 | 복원 범위·제외 대상 설정 | W01 | in progress | Settings/provenance foundation; startup and recovery work remains. |
-| M-04 | 복원 결과와 실패 항목만 재시도 | W03 | pending | — |
+| M-04 | 복원 결과와 실패 항목만 재시도 | W03 | in progress | Durable reserved-pane retry and pinned recovery records; UI and startup integration remain. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | pending | — |
 | M-07 | 통합 Go To | W04 | pending | — |
@@ -98,3 +98,24 @@ Public regressions run with `make test-ci`. Rust changes also run the relevant i
 An implicit interactive `masil` invocation reattaches the session with the most recent attach time, without creating panes or restarting agents. Restore `off`, invalid/empty policies, `-f`, control clients, explicit commands, layer-off/core-only servers and a custom `default-client-command` preserve native behavior. `layout` and `agents` both reuse already-running sessions.
 
 Five public startup tests cover these boundaries and switching the last attached session. The combined public gate passes 23 tests. Cold-server restoration and first-run automatic saving remain in progress.
+
+## Reserved-pane recovery checkpoint
+
+The core launch protocol now supports `mode: pane`. It requires a pane-local restore reservation, the expected server boot and PTY generation, and an inert empty pane without a process. It checks again immediately before spawning. Existing window/split launches and native respawn behavior remain unchanged.
+
+Session snapshots retain provider/name/native session reference, original launch arguments and the observed boot/run/generation. Original launch arguments are held for inspection, never replayed during workspace resume: they may contain a one-shot prompt or print mode. The provider's native resume command opens the saved conversation.
+
+Low-level recovery entry points are available for the startup orchestrator and targeted retries:
+
+```text
+masil-agent session --socket SOCKET slots SNAPSHOT
+masil-agent session --socket SOCKET resume-slot SNAPSHOT INDEX PANE GENERATION
+```
+
+`slots` returns each native slot's reservation identity. `resume-slot` only launches into an already reserved empty pane. It does not create layout panes. Repeating an admitted request reads its durable receipt. A renamed live native conversation is reused instead of starting another process. Invalid placement input is rejected before recording a claim. Competing placement claims and late outcomes are fenced in a SQLite transaction.
+
+An unresolved workspace journal pins its original snapshot across automatic retention and server restarts. Recovery admission and snapshot pruning share a private storage lock, so pruning cannot race the first pin. A busy autosaver defers pruning; a busy resume reports retry-before-effect.
+
+Cold-server startup, automatic layout reservation, close/shutdown cause handling and default first-run autosave remain to be connected. This checkpoint does not complete M-01–M-05.
+
+Reserved-pane checkpoint verification: `make test-ci` passed 34 tests. Rust session tests passed 27, operation-store tests 47, core-action tests 83, and the launch-filtered tests 17. The filtered sets overlap and are not a distinct-test total. Independent review findings about renamed live conversations, pin/prune races, competing placement claims and malformed placement admission were corrected and covered by regressions.
