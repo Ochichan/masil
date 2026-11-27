@@ -1248,7 +1248,11 @@ fn endpoint_status_line(statuses: &[EndpointStatus], language: Language) -> (Str
 enum Work {
     Poll(Result<FleetSnapshot, String>),
     Action(ActionMessage),
-    Panes(Result<(Vec<crate::managed::find::PaneTarget>, bool), String>),
+    Navigation(
+        u64,
+        Result<(Vec<crate::managed::find::NavigationTarget>, bool), String>,
+    ),
+    NavigationCatalog(u64, super::workspace_navigator::Catalog),
     Inbox(Result<crate::managed::inbox::InboxView, String>),
     /// A queue window's list, after a change when there was one.
     Queue(QueueMessage),
@@ -1375,6 +1379,25 @@ fn selected_identity(app: &App, agents: &HashMap<String, Agent>) -> Option<Strin
         .as_ref()
         .and_then(|id| agents.get(id))
         .map(agent_identity)
+}
+
+fn append_navigation_projects(
+    palette: &mut Palette,
+    rows: &mut Option<Vec<crate::managed::find::NavigationTarget>>,
+    catalog: &mut Option<super::workspace_navigator::Catalog>,
+    language: Language,
+) {
+    if rows.is_some() && catalog.is_some() {
+        let rows = rows.take().unwrap();
+        let catalog = catalog.take().unwrap();
+        palette.append_items(super::workspace_navigator::project_items(
+            &catalog, &rows, language,
+        ));
+    }
+}
+
+fn palette_agent_identity(agent: &Agent) -> String {
+    format!("{}:{}", agent.pane_id, agent_identity(agent))
 }
 
 fn agent_identity(agent: &Agent) -> String {
@@ -1534,6 +1557,8 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
     let mut queueing: Option<QueueWindow> = None;
     let mut changing: Option<super::changes::ChangesWindow> = None;
     let mut palette: Option<Palette> = None;
+    let mut navigation_rows = None;
+    let mut navigation_catalog = None;
     let mut plugin_view: Option<PluginViewOverlay> = None;
     let mut plugin_fp = crate::plugin::manifest::catalog_fingerprint();
     let mut plugin_catalog = crate::plugin::manifest::load_catalog().ok();
@@ -1768,8 +1793,13 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                 palette_items(&app, &agents, plugin_catalog.as_ref()),
                                 context,
                             ));
+                            let request_id = palette.as_ref().unwrap().request_id;
+                            navigation_rows = None;
+                            navigation_catalog = None;
                             let fleet = fleet.clone();
-                            tasks.spawn(async move { Work::Panes(fleet.local.pane_targets().await) });
+                            tasks.spawn(async move { Work::Navigation(request_id, fleet.local.navigation_targets().await) });
+                            let language = app.language;
+                            tasks.spawn_blocking(move || Work::NavigationCatalog(request_id, super::workspace_navigator::load(language)));
                             app.dirty = true;
                         } else if let Some(active) = &mut changing {
                             use super::changes::ChangesOutcome;
@@ -2003,9 +2033,22 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                 Err(_) => {}
                             }
                         }
-                        Ok(Work::Panes(result)) => {
-                            if let Some(active) = &mut palette {
-                                active.set_panes(result);
+                        Ok(Work::Navigation(request_id, result)) => {
+                            if let Some(active) = &mut palette
+                                && active.request_id == request_id {
+                                navigation_rows = Some(result.as_ref().map(|(rows, _)| rows.clone()).unwrap_or_default());
+                                active.set_navigation(result);
+                                append_navigation_projects(active, &mut navigation_rows, &mut navigation_catalog, app.language);
+                                app.dirty = true;
+                            }
+                        }
+                        Ok(Work::NavigationCatalog(request_id, catalog)) => {
+                            if let Some(active) = &mut palette
+                                && active.request_id == request_id {
+                                active.append_items(catalog.hosts.clone());
+                                if let Some(notice) = &catalog.notice { app.notify(notice.clone()); }
+                                navigation_catalog = Some(catalog);
+                                append_navigation_projects(active, &mut navigation_rows, &mut navigation_catalog, app.language);
                                 app.dirty = true;
                             }
                         }
@@ -2220,6 +2263,10 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             last_projection = Some(stable_projection);
                         }
                         client_view.rows_shown(&mut app, local_ready);
+                        if let Some(active) = &mut palette {
+                            active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref())
+                                .into_iter().filter(|item| item.kind == palette::Kind::Agent).collect());
+                        }
                         current_epoch = epoch;
                         if !app.connected || app.connection_message.is_some() { app.set_connection(true, None); }
                     }
@@ -2328,7 +2375,6 @@ fn palette_items(
                 hint: menu_shortcut(action).to_owned(),
                 target: palette::Target::Action(action),
                 enabled: app.action_enabled(action),
-                pane: None,
             })
             .collect();
     }
@@ -2341,9 +2387,16 @@ fn palette_items(
             label: crate::managed::find::agent_label(agent),
             detail: crate::managed::find::agent_detail(agent),
             hint: agent.state.clone(),
-            target: palette::Target::Agent(agent.id.clone()),
+            target: palette::Target::Agent {
+                id: agent.id.clone(),
+                identity: palette_agent_identity(agent),
+                endpoint_key: if agent.endpoint_id.is_empty() || agent.endpoint_id == "local" {
+                    "local".into()
+                } else {
+                    agent.endpoint_key.clone()
+                },
+            },
             enabled: !agent.stale,
-            pane: agent.endpoint_id.is_empty().then(|| agent.pane_id.clone()),
         })
         .collect();
     let inbox_actions = if app.managed {
@@ -2363,7 +2416,6 @@ fn palette_items(
                 hint: menu_shortcut(action).to_owned(),
                 target: palette::Target::Action(action),
                 enabled: app.action_enabled(action),
-                pane: None,
             }),
     );
     if let Some(cat) = catalog {
@@ -2384,7 +2436,6 @@ fn palette_items(
                         refresh_secs: panel.refresh_secs,
                     },
                     enabled: true,
-                    pane: None,
                 });
             }
             for cmd in &m.commands {
@@ -2402,7 +2453,6 @@ fn palette_items(
                         argument_hint: cmd.argument_hint.clone(),
                     },
                     enabled: true,
-                    pane: None,
                 });
             }
         }
@@ -2422,7 +2472,6 @@ fn palette_items(
                     name: t.name,
                 },
                 enabled: true,
-                pane: None,
             });
         }
         if cat.active_theme.is_some() {
@@ -2436,7 +2485,6 @@ fn palette_items(
                     name: "default".into(),
                 },
                 enabled: true,
-                pane: None,
             });
         }
     }
@@ -2457,7 +2505,6 @@ fn palette_items(
         hint: "briefing".into(),
         target: palette::Target::OpenBriefing,
         enabled: true,
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Action,
@@ -2478,7 +2525,6 @@ fn palette_items(
             duration: Some("25m".into()),
         },
         enabled: true,
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Action,
@@ -2499,7 +2545,6 @@ fn palette_items(
             duration: Some("60m".into()),
         },
         enabled: true,
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Action,
@@ -2518,7 +2563,6 @@ fn palette_items(
         hint: "focus off".into(),
         target: palette::Target::FocusToggle { duration: None },
         enabled: true,
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Action,
@@ -2537,7 +2581,6 @@ fn palette_items(
         hint: "policy".into(),
         target: palette::Target::OpenPolicyFirewall,
         enabled: true,
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Action,
@@ -2556,7 +2599,6 @@ fn palette_items(
         hint: "arena".into(),
         target: palette::Target::OpenArena,
         enabled: true,
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Action,
@@ -2575,7 +2617,6 @@ fn palette_items(
         hint: "dvr".into(),
         target: palette::Target::OpenDvr,
         enabled: app.selected_id.is_some(),
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Plugin,
@@ -2594,7 +2635,6 @@ fn palette_items(
         hint: "creator".into(),
         target: palette::Target::CreatePluginWithAi,
         enabled: true,
-        pane: None,
     });
     items.push(palette::Item {
         kind: palette::Kind::Plugin,
@@ -2603,7 +2643,6 @@ fn palette_items(
         hint: "reload".into(),
         target: palette::Target::ReloadPlugins,
         enabled: true,
-        pane: None,
     });
     items
 }
@@ -2752,8 +2791,12 @@ fn activate_palette(
 ) -> Vec<Effect> {
     let language = app.language;
     match target {
-        palette::Target::Agent(id) => {
-            if !agents.contains_key(&id) || !app.select_id(&id) {
+        palette::Target::Agent { id, identity, .. } => {
+            if !agents
+                .get(&id)
+                .is_some_and(|agent| palette_agent_identity(agent) == identity)
+                || !app.select_id(&id)
+            {
                 app.notify(message(
                     language,
                     format!("{id} is no longer listed"),
@@ -2773,7 +2816,16 @@ fn activate_palette(
                 }
             }
         }
-        palette::Target::Pane(pane) => {
+        palette::Target::Navigation(target) => {
+            let pane = &target.pane;
+            let exact = crate::native_ui::ExactNavigationTarget {
+                core_boot_id: pane.boot.clone(),
+                pane_id: pane.pane_id.clone(),
+                pty_generation: pane.generation.clone(),
+                session_id: target.session_id.clone(),
+                window_id: target.window_id.clone(),
+                window_link_id: target.window_link_id.clone(),
+            };
             let origin = owned_pane.map(str::to_owned);
             let boot = expected_boot.to_owned();
             tasks.spawn(async move {
@@ -2781,25 +2833,20 @@ fn activate_palette(
                 let result = fleet
                     .local
                     .native
-                    .navigate(
-                        &pane.boot,
-                        &pane.pane_id,
-                        &pane.generation,
-                        origin.as_deref(),
-                        &socket,
-                    )
+                    .navigate_exact(&exact, origin.as_deref(), &socket)
                     .await
                     .map(|_| {
                         ActionResult::Receipt(message(
                             language,
-                            format!("Selected pane {}", pane.pane_id),
-                            format!("pane {} 선택 완료", pane.pane_id),
+                            format!("Selected pane {}", exact.pane_id),
+                            format!("pane {} 선택 완료", exact.pane_id),
                         ))
                     });
                 action_message(boot, None, result)
             });
             Vec::new()
         }
+        palette::Target::Host { .. } => Vec::new(),
         palette::Target::Action(action) => app.effect_for(action).into_iter().collect(),
         palette::Target::PluginPanel {
             plugin_id,

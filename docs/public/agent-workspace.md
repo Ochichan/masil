@@ -40,7 +40,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | delivered | Read-only report, confirmed binding, failed-only retry, guarded named-client navigation and native menu; public gate 84 and PTY flow passed. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | delivered | Read-only preview, source and command counts, byte-digest confirmation, paged native menu; public gate 89 and narrow Korean PTY passed. |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | delivered | Saved-reference/opt-in history public gate 103; focus boot correction validated by 24 Rust tests and three native navigation flows. |
-| M-07 | 통합 Go To | W04 | in progress | Exact window membership core and local inventory under implementation; palette integration remains. |
+| M-07 | 통합 Go To | W04 | delivered | Exact membership, host scope, read-only project/worktree aliases, stable async palette; final public gate 111, palette 14 and coordinator 86 passed. |
 | M-08 | 최근 작업·뒤로/앞으로 | W04 | pending | — |
 | M-09 | 프로젝트·worktree 묶음과 고정 | W04 | pending | — |
 | M-10 | 사용자·기기별 보기 유지 | W04 | pending | — |
@@ -225,3 +225,18 @@ The core focus target can now include `session_id`, `window_id` and `window_link
 Client view revisions now distinguish two links to the same window within one session. A queued focus cannot overwrite a later manual link selection while presenting the old revision. Moves transfer stable link identities before publishing the destination view, including each grouped peer's identity. Same-session moves and reindexing therefore preserve an unchanged view revision. A cross-session move refuses the old locator while that membership is absent; moving the preserved link back is valid. Unlinking and relinking creates a different link identity.
 
 Validation: `make test-ci` passed all 108 public tests on the integrated core and agent. The isolated core suite passed 24 tests, including five new membership cases; relevant grouped/move closure regressions passed. Review's transient move-revision finding was corrected by transferring IDs before selection, with pre-move revision checks for both the source client and a grouped peer. The ledger slot size is unchanged. The Rust navigation inventory and palette still need to use the new exact-membership target; this checkpoint does not complete M-07.
+
+
+## Unified Go To integration
+
+The desk's `:` palette searches agents, session/window memberships, panes, working directories, known projects/worktrees and configured hosts. Local membership loading and local registry reads run independently of endpoint polling. Late endpoint agents append without changing the identity or relative order of existing matches while typing. Every palette opening has a request ID, so an earlier opening's response cannot fill a later one. Asynchronous additions cancel a pending mouse press before the row positions change.
+
+Agent selections retain the listed pane, server boot, PTY generation, run and endpoint configuration identity. Local navigation retains the exact session/window/link identity and resolves a moved link to its current index before guarded focus. Host selection scopes the palette to that exact endpoint key; Escape or Backspace on an empty query returns to all results. Selecting a local host also shows local membership aliases. A stale selection cannot silently become a same-name replacement run.
+
+`masil-agent agent --socket SOCKET locate [QUERY] [--limit N]` exposes the local membership inventory. It preserves separate links to the same pane, validates stable IDs and active flags, supports the existing Korean matcher and reports truncation. The native source is bounded to 2048 accepted memberships, and the CLI returns at most 200 matches.
+
+Known worktrees are read from the existing private registry through a read-only connection with a 200 ms busy timeout and a 512-row limit. Absent registries stay absent; no database creation or schema migration occurs. Project/worktree aliases focus only a currently listed live pane under the registered path. Entries without one explain that there is no live pane; this chooser does not launch work. Creating or reopening inactive worktrees belongs to M-27.
+
+The core focus path guards membership through sidebar zoom restoration. A compatibility native path refuses exact focus from a zoomed owned sidebar before invoking resize hooks, because those hooks can change the membership before a queued switch. Ordinary guarded native focus remains available when no zoom restoration is needed.
+
+Validation: the final release passed all 111 public tests. The UI/native suite passed 170 tests (two existing ignored cases), followed by the final 14-test palette slice covering the added mouse and ranking regressions. Navigation/registry tests passed 12, inventory tests passed eight, and coordinator-action tests passed 86. New real-terminal cases cover linked membership inventory, move/rename identity preservation, session-active-window focus, and refusal before a compatibility zoom hook. Review findings about queued zoom hooks and asynchronous mouse-row replacement were corrected. Typing before inventory completion is covered by a relevance-order regression, with exact labels winning equal-score matches. M-07 is delivered; M-08 and later workspace features remain separate work.

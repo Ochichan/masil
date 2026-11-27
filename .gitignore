@@ -82,6 +82,7 @@ core/etc/
 !/tests/test_session_storage.py
 !/tests/test_workspace_startup.py
 !/tests/test_workspace_closures.py
+!/tests/test_workspace_navigation.py
 /core/regress/
 /core/fuzz/
 /scripts/test_*.py

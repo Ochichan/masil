@@ -38,6 +38,9 @@ pub(crate) type GuardedGroup = (String, String, Vec<Vec<String>>, String);
 
 const CLIENT_FORMAT: &str = "#{client_name}\t#{client_readonly}\t#{client_control_mode}\t#{pane_id}\t#{window_id}\t#{masil_client_id}\t#{masil_client_view_revision}";
 const TARGET_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_width}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}";
+const EXACT_TARGET_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_width}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}\t#{session_id}\t#{masil_workspace_link_id}";
+const WINDOW_MEMBERSHIP_FORMAT: &str =
+    "#{session_id}\t#{window_id}\t#{masil_workspace_link_id}\t#{window_index}";
 const OWNED_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}\t#{@masil-sidebar-owned}\t#{@masil-sidebar-core-boot}\t#{@masil-sidebar-manager}\t#{@masil-sidebar-pty-generation}";
 
 #[derive(Clone, Debug)]
@@ -79,6 +82,19 @@ pub struct Navigation {
     pub output: Option<String>,
 }
 
+/// Exact pane membership captured by a caller from one native inventory.
+/// The window link survives renames and reindexing, unlike a display name or
+/// window index; all six fields are revalidated before focus.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExactNavigationTarget {
+    pub(crate) core_boot_id: String,
+    pub(crate) pane_id: String,
+    pub(crate) pty_generation: String,
+    pub(crate) session_id: String,
+    pub(crate) window_id: String,
+    pub(crate) window_link_id: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct ProcessOutput {
     pub(crate) stdout: Vec<u8>,
@@ -108,6 +124,13 @@ struct TargetInfo {
 }
 
 #[derive(Debug)]
+struct ExactTargetInfo {
+    target: TargetInfo,
+    session_id: String,
+    window_link_id: String,
+}
+
+#[derive(Debug)]
 struct OwnedInfo {
     window_id: String,
     generation: String,
@@ -129,6 +152,21 @@ struct TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl ExactNavigationTarget {
+    fn validate(&self) -> Result<(), String> {
+        require_boot(&self.core_boot_id)?;
+        require_pane(&self.pane_id)?;
+        require_generation(&self.pty_generation)?;
+        if !valid_session_id(&self.session_id)
+            || !valid_window_id(&self.window_id)
+            || !valid_window_link_id(&self.window_link_id)
+        {
+            return Err("invalid exact native navigation membership".into());
+        }
+        Ok(())
     }
 }
 
@@ -367,6 +405,45 @@ impl Context {
         originating_owned_ui_pane: Option<&str>,
         manager_socket: &Path,
     ) -> Result<Navigation, String> {
+        self.navigate_inner(
+            expected_core_boot_id,
+            pane_id,
+            expected_pty_generation,
+            None,
+            originating_owned_ui_pane,
+            manager_socket,
+        )
+        .await
+    }
+
+    pub(crate) async fn navigate_exact(
+        &self,
+        target: &ExactNavigationTarget,
+        originating_owned_ui_pane: Option<&str>,
+        manager_socket: &Path,
+    ) -> Result<Navigation, String> {
+        target.validate()?;
+        self.navigate_inner(
+            &target.core_boot_id,
+            &target.pane_id,
+            &target.pty_generation,
+            Some(target),
+            originating_owned_ui_pane,
+            manager_socket,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn navigate_inner(
+        &self,
+        expected_core_boot_id: &str,
+        pane_id: &str,
+        expected_pty_generation: &str,
+        exact: Option<&ExactNavigationTarget>,
+        originating_owned_ui_pane: Option<&str>,
+        manager_socket: &Path,
+    ) -> Result<Navigation, String> {
         require_boot(expected_core_boot_id)?;
         require_pane(pane_id)?;
         require_generation(expected_pty_generation)?;
@@ -385,7 +462,20 @@ impl Context {
                 .map_err(focus_error)?;
         }
         let client = self.resolve_client().await?;
-        let target = self.target_info(pane_id).await?;
+        let (target_selector, target) = if let Some(exact) = exact {
+            let selector = self.exact_selector(exact).await?;
+            let observed = self.exact_target_info(&selector).await?;
+            if observed.session_id != exact.session_id
+                || observed.target.window_id != exact.window_id
+                || observed.window_link_id != exact.window_link_id
+                || observed.target.pane_id != exact.pane_id
+            {
+                return Err("native pane membership is stale".into());
+            }
+            (selector, observed.target)
+        } else {
+            (pane_id.to_owned(), self.target_info(pane_id).await?)
+        };
         if target.boot != expected_core_boot_id || target.generation != expected_pty_generation {
             return Err("native pane identity is stale".into());
         }
@@ -399,11 +489,16 @@ impl Context {
                     (pane_id, expected_pty_generation),
                     originating_owned_ui_pane,
                     (expected_core_boot_id, manager_socket),
+                    exact,
                 )
                 .await;
         }
+        let identity_guard = exact.map_or_else(
+            || core_guard(expected_core_boot_id, expected_pty_generation),
+            exact_membership_guard,
+        );
         let target_guard = and(
-            core_guard(expected_core_boot_id, expected_pty_generation),
+            identity_guard,
             and(
                 client_scope_guard(&client.name),
                 "#{==:0,#{pane_dead}}".into(),
@@ -415,7 +510,7 @@ impl Context {
             "-c".into(),
             client.name.clone(),
             "-t".into(),
-            pane_id.into(),
+            target_selector.clone(),
         ];
 
         let (commands, expected) = if let Some(origin) = originating_owned_ui_pane {
@@ -428,6 +523,11 @@ impl Context {
                 .await?;
             if owned.window_zoomed && !owned.pane_zoomed {
                 return Err("refusing to restore a zoom owned by another pane".into());
+            }
+            if owned.pane_zoomed && exact.is_some() {
+                // Unzoom runs after-resize-pane hooks before the queued focus.
+                // Only the core action can guard membership across that effect.
+                return Err("exact navigation from a zoomed sidebar requires core focus".into());
             }
             if owned.pane_zoomed {
                 let origin_guard = and(
@@ -498,7 +598,7 @@ impl Context {
             write!(
                 script,
                 "if-shell -F -t {} {} {{\n{}\n}} {{ display-message -p {}; }}\n",
-                tmux_quote(pane_id),
+                tmux_quote(&target_selector),
                 tmux_quote(&target_guard),
                 branch,
                 tmux_quote(REJECTED)
@@ -506,7 +606,7 @@ impl Context {
             .unwrap();
             self.source_script(script).await?
         } else {
-            self.guarded_script(pane_id, &target_guard, &commands, REJECTED)
+            self.guarded_script(&target_selector, &target_guard, &commands, REJECTED)
                 .await?
         };
         match output_line(&output)? {
@@ -531,6 +631,7 @@ impl Context {
         (pane_id, generation): (&str, &str),
         origin: Option<&str>,
         (expected_boot, manager_socket): (&str, &Path),
+        exact: Option<&ExactNavigationTarget>,
     ) -> Result<Navigation, String> {
         let mut params = json!({
             "operation": "focus",
@@ -541,6 +642,11 @@ impl Context {
             "pane_id": pane_id,
             "pty_generation": generation,
         });
+        if let Some(exact) = exact {
+            params["session_id"] = json!(&exact.session_id);
+            params["window_id"] = json!(&exact.window_id);
+            params["window_link_id"] = json!(&exact.window_link_id);
+        }
         if client.id.is_empty() || client.view_revision.is_empty() {
             return Err("native client is detached, read-only, or ineligible".into());
         }
@@ -836,6 +942,39 @@ impl Context {
             )
             .await?;
         parse_target(output_line(&output)?)
+    }
+
+    async fn exact_selector(&self, target: &ExactNavigationTarget) -> Result<String, String> {
+        let output = self
+            .tmux(
+                [
+                    OsString::from("list-windows"),
+                    OsString::from("-t"),
+                    OsString::from(&target.session_id),
+                    OsString::from("-F"),
+                    OsString::from(WINDOW_MEMBERSHIP_FORMAT),
+                ],
+                None,
+            )
+            .await?;
+        exact_selector_from_listing(target, utf8_stdout(&output)?)
+    }
+
+    async fn exact_target_info(&self, selector: &str) -> Result<ExactTargetInfo, String> {
+        let output = self
+            .tmux(
+                [
+                    OsString::from("display-message"),
+                    OsString::from("-p"),
+                    OsString::from("-t"),
+                    OsString::from(selector),
+                    OsString::from("-F"),
+                    OsString::from(EXACT_TARGET_FORMAT),
+                ],
+                None,
+            )
+            .await?;
+        parse_exact_target(output_line(&output)?)
     }
 
     async fn owned_info(
@@ -1365,6 +1504,25 @@ fn and(left: String, right: String) -> String {
     format!("#{{&&:{left},{right}}}")
 }
 
+fn exact_membership_guard(target: &ExactNavigationTarget) -> String {
+    and(
+        core_guard(&target.core_boot_id, &target.pty_generation),
+        and(
+            format!("#{{==:{},#{{pane_id}}}}", target.pane_id),
+            and(
+                format!("#{{==:{},#{{session_id}}}}", target.session_id),
+                and(
+                    format!("#{{==:{},#{{window_id}}}}", target.window_id),
+                    format!(
+                        "#{{==:{},#{{masil_workspace_link_id}}}}",
+                        target.window_link_id
+                    ),
+                ),
+            ),
+        ),
+    )
+}
+
 fn core_guard(boot: &str, generation: &str) -> String {
     and(
         format!("#{{==:{boot},#{{masil_core_boot_id}}}}"),
@@ -1467,6 +1625,47 @@ fn parse_target(line: &str) -> Result<TargetInfo, String> {
         active_clients,
         dead: fields[9] == "1",
     })
+}
+
+fn parse_exact_target(line: &str) -> Result<ExactTargetInfo, String> {
+    let fields: Vec<_> = line.split('\t').collect();
+    if fields.len() != 12 || !valid_session_id(fields[10]) || !valid_window_link_id(fields[11]) {
+        return Err("native exact target identity is invalid".into());
+    }
+    let target = parse_target(&fields[..10].join("\t"))?;
+    Ok(ExactTargetInfo {
+        target,
+        session_id: fields[10].into(),
+        window_link_id: fields[11].into(),
+    })
+}
+
+fn exact_selector_from_listing(
+    target: &ExactNavigationTarget,
+    listing: &str,
+) -> Result<String, String> {
+    let mut matched = None;
+    for line in listing.lines().filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 4
+            || !valid_session_id(fields[0])
+            || !valid_window_id(fields[1])
+            || !valid_window_link_id(fields[2])
+            || !valid_window_index(fields[3])
+        {
+            return Err("native window membership listing is invalid".into());
+        }
+        if fields[0] == target.session_id
+            && fields[1] == target.window_id
+            && fields[2] == target.window_link_id
+        {
+            if matched.replace(fields[3]).is_some() {
+                return Err("native window membership is ambiguous".into());
+            }
+        }
+    }
+    let index = matched.ok_or("native window membership is stale")?;
+    Ok(format!("{}:{index}.{}", target.session_id, target.pane_id))
 }
 
 fn parse_owned(line: &str, boot: &str, manager_marker: &str) -> Result<OwnedInfo, String> {
@@ -1633,6 +1832,29 @@ fn valid_window_id(value: &str) -> bool {
     valid_prefixed_decimal(value, '@')
 }
 
+fn valid_session_id(value: &str) -> bool {
+    valid_prefixed_decimal(value, '$')
+}
+
+fn valid_window_link_id(value: &str) -> bool {
+    value
+        .strip_prefix('l')
+        .filter(|number| {
+            !number.is_empty()
+                && number.len() <= 20
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .and_then(|number| number.parse::<u64>().ok())
+        .is_some_and(|number| number != 0)
+}
+
+fn valid_window_index(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 10
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u32>().is_ok()
+}
+
 fn valid_prefixed_decimal(value: &str, prefix: char) -> bool {
     let Some(number) = value.strip_prefix(prefix) else {
         return false;
@@ -1711,6 +1933,9 @@ mod tests {
             "expected_core_boot_id": BOOT,
             "client_id": "old:1",
             "expected_view_revision": "4",
+            "session_id": "$2",
+            "window_id": "@8",
+            "window_link_id": "l13",
         });
         let fresh = ClientInfo {
             name: "/dev/ttys001".into(),
@@ -1724,6 +1949,9 @@ mod tests {
         assert_eq!(params["expected_core_boot_id"], BOOT);
         assert_eq!(params["client_id"], "new:1");
         assert_eq!(params["expected_view_revision"], "1");
+        assert_eq!(params["session_id"], "$2");
+        assert_eq!(params["window_id"], "@8");
+        assert_eq!(params["window_link_id"], "l13");
     }
 
     #[test]
@@ -1773,6 +2001,84 @@ mod tests {
         assert!(guard.contains("#{==:42,#{masil_pty_generation}}"));
         assert!(guard.contains("#{<=:#{window_active_clients},1}"));
         assert!(guard.contains("#{==:,#{window_modal_pane}}"));
+    }
+
+    fn exact_target() -> ExactNavigationTarget {
+        ExactNavigationTarget {
+            core_boot_id: BOOT.into(),
+            pane_id: "%7".into(),
+            pty_generation: "42".into(),
+            session_id: "$3".into(),
+            window_id: "@8".into(),
+            window_link_id: "l13".into(),
+        }
+    }
+
+    #[test]
+    fn exact_selector_uses_current_index_and_rejects_relinked_membership() {
+        let target = exact_target();
+        let listing = "$3\t@2\tl9\t1\n$3\t@8\tl13\t27\n";
+        assert_eq!(
+            exact_selector_from_listing(&target, listing).unwrap(),
+            "$3:27.%7"
+        );
+        let moved = "$3\t@8\tl13\t4\n";
+        assert_eq!(
+            exact_selector_from_listing(&target, moved).unwrap(),
+            "$3:4.%7"
+        );
+        assert!(exact_selector_from_listing(&target, "$3\t@8\tl14\t27\n").is_err());
+    }
+
+    #[test]
+    fn exact_target_and_native_guard_bind_every_membership_id() {
+        let target = exact_target();
+        target.validate().unwrap();
+        let parsed =
+            parse_exact_target(&format!("{BOOT}\t42\t%7\t@8\t120\t0\t0\t\t1\t0\t$3\tl13")).unwrap();
+        assert_eq!(parsed.target.pane_id, "%7");
+        assert_eq!(parsed.target.window_id, "@8");
+        assert_eq!(parsed.session_id, "$3");
+        assert_eq!(parsed.window_link_id, "l13");
+
+        let guard = exact_membership_guard(&target);
+        for field in [BOOT, "42", "%7", "$3", "@8", "l13"] {
+            assert!(guard.contains(field), "{field}");
+        }
+        assert!(guard.contains("#{masil_workspace_link_id}"));
+        // Pane-only navigation retains the original native guard exactly.
+        assert_eq!(
+            core_guard(BOOT, "42"),
+            and(
+                format!("#{{==:{BOOT},#{{masil_core_boot_id}}}}"),
+                and(
+                    "#{==:42,#{masil_pty_generation}}".into(),
+                    and(
+                        "#{<=:#{window_active_clients},1}".into(),
+                        "#{==:,#{window_modal_pane}}".into(),
+                    ),
+                ),
+            )
+        );
+    }
+
+    #[test]
+    fn exact_target_rejects_membership_overflow_and_zero_link() {
+        for (field, value) in [
+            ("session", "$4294967296"),
+            ("window", "@4294967296"),
+            ("link", "l0"),
+            ("link", "l18446744073709551616"),
+        ] {
+            let mut target = exact_target();
+            match field {
+                "session" => target.session_id = value.into(),
+                "window" => target.window_id = value.into(),
+                "link" => target.window_link_id = value.into(),
+                _ => unreachable!(),
+            }
+            assert!(target.validate().is_err(), "{field}: {value}");
+        }
     }
 
     #[test]

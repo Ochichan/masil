@@ -1228,6 +1228,7 @@ async fn execute(mut manager: Manager, command: &str, args: &[String]) -> Result
             return print_record(&manager, &outcome, false).await;
         }
         "find" => print(&manager.find(args).await?)?,
+        "locate" => print(&manager.locate(args).await?)?,
         "endpoints" | "endpoint" => print(&super::links::command(&manager, args).await?)?,
         "worktree" if !args.is_empty() => {
             let (verb, rest) = (args[0].clone(), args[1..].to_vec());
@@ -2677,6 +2678,11 @@ async fn wait_closed_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_help_lists_locate() {
+        assert!(commands::help().contains("locate [QUERY] [--limit N]"));
+    }
 
     #[test]
     fn answer_once_rejects_a_message() {

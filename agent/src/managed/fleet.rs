@@ -234,6 +234,16 @@ impl Fleet {
         self.local_view = view.map(Arc::from);
         self
     }
+    pub(crate) fn navigation_endpoints() -> Result<Vec<(Endpoint, String)>, String> {
+        Ok(endpoints::load()?
+            .into_iter()
+            .filter(|endpoint| endpoint.enabled)
+            .map(|endpoint| {
+                let identity = key(&endpoint);
+                (endpoint, identity)
+            })
+            .collect())
+    }
     pub fn endpoint_ids(&self) -> Result<Vec<String>, String> {
         let mut ids = vec!["local".into()];
         ids.extend(

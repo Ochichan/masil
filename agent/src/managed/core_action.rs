@@ -154,15 +154,22 @@ pub(crate) struct Preconditions {
     pub(crate) expected_output_generation: Option<u64>,
     pub(crate) expected_title: Option<String>,
     pub(crate) expected_progress: Option<String>,
+    pub(crate) focus_membership: Option<FocusMembership>,
 }
 
 impl Preconditions {
-    fn target(&self) -> Value {
-        json!({
+    fn target(&self, include_focus_membership: bool) -> Value {
+        let mut target = json!({
             "core_boot_id": self.core_boot_id,
             "pane_id": self.pane_id,
             "pty_generation": self.pty_generation,
-        })
+        });
+        if include_focus_membership && let Some(membership) = &self.focus_membership {
+            target["session_id"] = json!(&membership.session_id);
+            target["window_id"] = json!(&membership.window_id);
+            target["window_link_id"] = json!(&membership.window_link_id);
+        }
+        target
     }
 
     fn value(&self) -> Value {
@@ -189,6 +196,13 @@ impl Preconditions {
         }
         value
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FocusMembership {
+    pub(crate) session_id: String,
+    pub(crate) window_id: String,
+    pub(crate) window_link_id: String,
 }
 
 /// One guarded effect sent through the coordinator connection.
@@ -416,9 +430,12 @@ const MAX_REQUEST_ID: &str = "core-action-18446744073709551615";
 fn guarded_action_fields(request: &GuardedAction) -> Value {
     let (target, preconditions) = match &request.launch_target {
         Some(target) => (target.target(), json!({})),
-        None if request.focus => (request.preconditions.target(), json!({"pane_dead": false})),
+        None if request.focus => (
+            request.preconditions.target(true),
+            json!({"pane_dead": false}),
+        ),
         None => (
-            request.preconditions.target(),
+            request.preconditions.target(false),
             request.preconditions.value(),
         ),
     };
@@ -2877,6 +2894,7 @@ impl CoordinatorActions {
                 expected_output_generation: None,
                 expected_title: None,
                 expected_progress: None,
+                focus_membership: action.membership.clone(),
             },
             launch_target: None,
             focus: true,
@@ -3962,6 +3980,7 @@ impl CoordinatorActions {
             expected_output_generation: None,
             expected_title: None,
             expected_progress: None,
+            focus_membership: None,
         };
         let mut guarded = GuardedAction {
             operation_key: key.clone(),
@@ -5926,6 +5945,7 @@ struct FocusAction {
     shared: bool,
     pane: String,
     generation: String,
+    membership: Option<FocusMembership>,
     /// The window, the pane that owns its zoom, and that pane's PTY
     /// generation, restored in the same core turn as the selection.
     restore_zoom: Option<(String, String, String)>,
@@ -6058,6 +6078,9 @@ impl ControlAction {
                 "scope",
                 "pane_id",
                 "pty_generation",
+                "session_id",
+                "window_id",
+                "window_link_id",
                 "restore_zoom",
             ],
             _ => return Err("invalid_action: unknown core action".into()),
@@ -6281,6 +6304,30 @@ fn parse_focus_action(object: &serde_json::Map<String, Value>) -> Result<FocusAc
     if !launch_id(&pane, '%') {
         return Err("invalid_action: pane_id is invalid".into());
     }
+    let membership = match (
+        object.get("session_id"),
+        object.get("window_id"),
+        object.get("window_link_id"),
+    ) {
+        (None, None, None) => None,
+        (Some(_), Some(_), Some(_)) => {
+            let session_id = launch_text(object, "session_id", 2, 11)?;
+            let window_id = launch_text(object, "window_id", 2, 11)?;
+            let window_link_id = launch_text(object, "window_link_id", 2, 21)?;
+            if !launch_id(&session_id, '$')
+                || !launch_id(&window_id, '@')
+                || !valid_window_link_id(&window_link_id)
+            {
+                return Err("invalid_action: focus membership is invalid".into());
+            }
+            Some(FocusMembership {
+                session_id,
+                window_id,
+                window_link_id,
+            })
+        }
+        _ => return Err("invalid_action: focus membership must include all three IDs".into()),
+    };
     let restore_zoom = match object.get("restore_zoom") {
         None | Some(Value::Null) => None,
         Some(Value::Object(zoom))
@@ -6306,8 +6353,21 @@ fn parse_focus_action(object: &serde_json::Map<String, Value>) -> Result<FocusAc
         shared,
         pane,
         generation: launch_decimal(object, "pty_generation")?,
+        membership,
         restore_zoom,
     })
+}
+
+fn valid_window_link_id(value: &str) -> bool {
+    value
+        .strip_prefix('l')
+        .filter(|number| {
+            !number.is_empty()
+                && number.len() <= 20
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .and_then(|number| number.parse::<u64>().ok())
+        .is_some_and(|number| number != 0)
 }
 
 fn launch_id(value: &str, sigil: char) -> bool {
@@ -6741,6 +6801,7 @@ fn preconditions(agent: &Agent, tracked_digest: Option<String>) -> Preconditions
         expected_output_generation: None,
         expected_title: None,
         expected_progress: None,
+        focus_membership: None,
     }
 }
 
@@ -7711,6 +7772,7 @@ mod tests {
                 expected_output_generation: None,
                 expected_title: None,
                 expected_progress: None,
+                focus_membership: None,
             },
             launch_target: Some(LaunchTarget::Pane {
                 core_boot_id: "boot".into(),
@@ -8280,6 +8342,14 @@ mod tests {
         })
     }
 
+    fn exact_focus_params() -> Value {
+        let mut params = focus_params();
+        params["session_id"] = json!("$3");
+        params["window_id"] = json!("@9");
+        params["window_link_id"] = json!("l18446744073709551615");
+        params
+    }
+
     #[test]
     fn reconnect_delay_doubles_from_five_seconds_to_a_sixty_second_cap() {
         let seconds: Vec<u64> = (1..=8).map(|n| reconnect_delay(n).as_secs()).collect();
@@ -8338,6 +8408,7 @@ mod tests {
         assert_eq!(wire["expected_view_revision"], "12");
         assert_eq!(wire["restore_zoom"]["window_id"], "@4");
         assert_eq!(wire["restore_zoom"]["pty_generation"], "3");
+        assert!(wire.get("session_id").is_none());
         let mut shared = focus_params();
         shared["scope"] = json!("shared");
         shared.as_object_mut().unwrap().remove("restore_zoom");
@@ -8399,11 +8470,44 @@ mod tests {
             params.as_object_mut().unwrap().remove(field);
             assert!(ControlAction::parse(&params).is_err(), "{field}");
         }
+
+        let ControlAction::Focus(exact) = ControlAction::parse(&exact_focus_params()).unwrap()
+        else {
+            panic!("not an exact focus action");
+        };
+        assert_eq!(
+            exact.membership,
+            Some(FocusMembership {
+                session_id: "$3".into(),
+                window_id: "@9".into(),
+                window_link_id: "l18446744073709551615".into(),
+            })
+        );
+        assert!(exact.wire().get("session_id").is_none());
+        for field in ["session_id", "window_id", "window_link_id"] {
+            let mut incomplete = exact_focus_params();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(ControlAction::parse(&incomplete).is_err(), "{field}");
+        }
+        for (field, value) in [
+            ("session_id", json!("@3")),
+            ("session_id", json!("$4294967296")),
+            ("window_id", json!("$9")),
+            ("window_id", json!("@4294967296")),
+            ("window_link_id", json!("@1")),
+            ("window_link_id", json!("l0")),
+            ("window_link_id", json!("l18446744073709551616")),
+        ] {
+            let mut invalid = exact_focus_params();
+            invalid[field] = value;
+            assert!(ControlAction::parse(&invalid).is_err(), "{field}");
+        }
     }
 
     #[test]
     fn focus_request_takes_only_the_target_and_dead_pane_preconditions() {
-        let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
+        let ControlAction::Focus(action) = ControlAction::parse(&exact_focus_params()).unwrap()
+        else {
             panic!("not a focus action");
         };
         let request = GuardedAction {
@@ -8427,6 +8531,7 @@ mod tests {
                 expected_output_generation: None,
                 expected_title: None,
                 expected_progress: None,
+                focus_membership: action.membership.clone(),
             },
             launch_target: None,
             focus: true,
@@ -8437,10 +8542,16 @@ mod tests {
         assert_eq!(
             fields["target"],
             json!({"core_boot_id": "01234567-89ab-4def-8123-456789abcdef",
-                "pane_id": "%7", "pty_generation": "2"})
+                "pane_id": "%7", "pty_generation": "2", "session_id": "$3",
+                "window_id": "@9", "window_link_id": "l18446744073709551615"})
         );
         assert_eq!(fields["preconditions"], json!({"pane_dead": false}));
         validate_guarded_action(&request).unwrap();
+
+        let mut nonfocus = request;
+        nonfocus.focus = false;
+        let fields = guarded_action_fields(&nonfocus);
+        assert!(fields["target"].get("session_id").is_none());
     }
 
     #[tokio::test]

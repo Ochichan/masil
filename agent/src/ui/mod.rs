@@ -24,6 +24,7 @@ pub(crate) mod remote_onboarding;
 pub(crate) mod settings;
 mod terminal;
 mod view;
+mod workspace_navigator;
 
 use futures_util::StreamExt;
 use model::{App, Effect, Language, Theme};

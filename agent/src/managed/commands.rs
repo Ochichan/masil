@@ -49,6 +49,11 @@ pub(crate) const VERBS: &[Verb] = &[
         remote: true,
     },
     Verb {
+        name: "locate",
+        usage: "masil-agent agent [--socket MASIL_SOCKET] locate [QUERY] [--limit N]",
+        remote: false,
+    },
+    Verb {
         name: "find",
         usage: "masil-agent agent [--socket MASIL_SOCKET] find QUERY [--limit N]",
         remote: true,

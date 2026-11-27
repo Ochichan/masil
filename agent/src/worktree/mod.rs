@@ -35,6 +35,37 @@ const JOB_LIST: usize = 50;
 /// Output lines a failed job's error shows.
 const ERROR_LINES: usize = 5;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NavigationWorktree {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) repo_root: PathBuf,
+    pub(crate) branch: String,
+    pub(crate) state: String,
+}
+
+/// Known active worktrees, newest first, for read-only native navigation.
+/// This never creates or migrates the registry and never scans repositories.
+pub(crate) fn navigation_catalog() -> Result<(Vec<NavigationWorktree>, bool), String> {
+    let Some((rows, truncated)) = Registry::navigation_worktrees()? else {
+        return Ok((Vec::new(), false));
+    };
+    Ok((
+        rows.into_iter()
+            .map(|row| NavigationWorktree {
+                id: row.id,
+                name: row.name,
+                path: PathBuf::from(row.path),
+                repo_root: PathBuf::from(row.repo_root),
+                branch: row.branch,
+                state: row.state,
+            })
+            .collect(),
+        truncated,
+    ))
+}
+
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     match args.first().map(String::as_str) {
         None | Some("--help" | "help") => {

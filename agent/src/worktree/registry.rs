@@ -5,7 +5,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ const RETAIN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// At most this many jobs run at once, across the user.
 pub(super) const MAX_RUNNING: usize = 2;
 const LOCK_WAIT: Duration = Duration::from_secs(60);
+const NAVIGATION_LIMIT: usize = 512;
+const READ_BUSY: Duration = Duration::from_millis(200);
 
 /// States in which a worktree holds its name and path.
 const ACTIVE: &str = "('reserved','creating','ready','removing','deleting')";
@@ -362,6 +364,126 @@ impl Registry {
     /// Creates no directory and no file.
     pub(super) fn open_existing() -> Result<Option<Self>, String> {
         Self::open_existing_in(&crate::managed::state_base()?.join("masil/worktrees"))
+    }
+
+    /// Active worktrees for navigation, without creating, migrating, or
+    /// writing the user-wide registry. `None` means no registry exists.
+    pub(super) fn navigation_worktrees() -> Result<Option<(Vec<Worktree>, bool)>, String> {
+        let Ok(base) = crate::managed::state_base() else {
+            return Ok(None);
+        };
+        Self::navigation_worktrees_in(&base.join("masil/worktrees"))
+    }
+
+    fn navigation_worktrees_in(dir: &Path) -> Result<Option<(Vec<Worktree>, bool)>, String> {
+        let directory = match fs::symlink_metadata(dir) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o077 == 0 =>
+            {
+                let canonical = dir.canonicalize().map_err(|error| {
+                    format!("registry_unavailable: worktree registry directory: {error}")
+                })?;
+                let canonical_metadata = fs::symlink_metadata(&canonical).map_err(|error| {
+                    format!("registry_unavailable: worktree registry directory: {error}")
+                })?;
+                if !canonical_metadata.is_dir()
+                    || canonical_metadata.uid() != unsafe { libc::geteuid() }
+                    || canonical_metadata.mode() & 0o077 != 0
+                {
+                    return Err(
+                        "registry_unavailable: worktree registry directory must be private and owned"
+                            .into(),
+                    );
+                }
+                canonical
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(_) => {
+                return Err(
+                    "registry_unavailable: worktree registry directory must be private and owned"
+                        .into(),
+                );
+            }
+            Err(error) => return Err(format!("registry_unavailable: worktree registry: {error}")),
+        };
+        let path = directory.join("registry.sqlite3");
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("registry_unavailable: worktree registry: {error}")),
+        };
+        crate::managed::validate_private_metadata(&metadata, "worktree registry")
+            .map_err(|error| format!("registry_unavailable: {error}"))?;
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql)?;
+        conn.busy_timeout(READ_BUSY).map_err(sql)?;
+        conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+            .map_err(sql)?;
+        Self::validate_navigation_reader(&conn)?;
+
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT {WORKTREE_COLUMNS} FROM worktrees
+                 WHERE state IN {ACTIVE} ORDER BY id DESC LIMIT ?1"
+            ))
+            .map_err(sql)?;
+        let rows = statement
+            .query_map([NAVIGATION_LIMIT as i64 + 1], worktree_row)
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        let truncated = rows.len() > NAVIGATION_LIMIT;
+        Ok(Some((
+            rows.into_iter().take(NAVIGATION_LIMIT).collect(),
+            truncated,
+        )))
+    }
+
+    fn validate_navigation_reader(conn: &Connection) -> Result<(), String> {
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(sql)?;
+        if user_version < SCHEMA_VERSION {
+            return Err(format!(
+                "registry_unavailable: worktree registry schema {user_version} is not initialized"
+            ));
+        }
+        let schema: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        schema
+            .parse::<i64>()
+            .ok()
+            .filter(|schema| *schema >= SCHEMA_VERSION && *schema <= user_version)
+            .ok_or("registry_unavailable: worktree registry schema metadata is invalid")?;
+        let minimum: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'min_reader'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        let minimum = minimum
+            .parse::<i64>()
+            .map_err(|_| "registry_unavailable: worktree registry reader metadata is invalid")?;
+        if minimum > READER_GENERATION {
+            return Err(format!(
+                "registry_newer: the worktree registry needs masil-agent reader generation \
+                 {minimum}; this one is {READER_GENERATION}"
+            ));
+        }
+        Ok(())
     }
 
     fn open_existing_in(dir: &Path) -> Result<Option<Self>, String> {
@@ -1405,6 +1527,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     fn registry() -> Registry {
         let dir =
@@ -1428,6 +1551,152 @@ mod tests {
         drop(made);
         let found = Registry::open_existing_in(&dir).unwrap().unwrap();
         assert_eq!(found.registry_id().unwrap(), id);
+    }
+
+    #[test]
+    fn navigation_reader_creates_nothing_and_returns_active_metadata() {
+        let dir =
+            std::env::temp_dir().join(format!("masil-wt-nav-{}", crate::managed::nonce().unwrap()));
+        assert!(Registry::navigation_worktrees_in(&dir).unwrap().is_none());
+        assert!(!dir.exists());
+
+        let registry_dir = crate::managed::private_directory(&dir).unwrap();
+        assert!(Registry::navigation_worktrees_in(&dir).unwrap().is_none());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let registry = Registry::open_in(registry_dir).unwrap();
+        for (name, state, created) in [
+            ("older", "ready", 10),
+            ("gone", "removed", 20),
+            ("newer", "creating", 30),
+        ] {
+            registry
+                .conn
+                .execute(
+                    "INSERT INTO worktrees(repo_common_dir, repo_key, repo_root, name, branch,
+                       path, state, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        "/repo/.git",
+                        "repo-key",
+                        "/repo",
+                        name,
+                        format!("branch-{name}"),
+                        format!("/worktrees/{name}"),
+                        state,
+                        created,
+                    ],
+                )
+                .unwrap();
+        }
+        drop(registry);
+
+        let (rows, truncated) = Registry::navigation_worktrees_in(&dir).unwrap().unwrap();
+        assert!(!truncated);
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+        assert_eq!(rows[0].repo_root, "/repo");
+        assert_eq!(rows[0].path, "/worktrees/newer");
+        assert_eq!(rows[0].branch, "branch-newer");
+        assert_eq!(rows[0].state, "creating");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn navigation_reader_refuses_a_symlinked_registry_directory() {
+        let base =
+            std::env::temp_dir().join(format!("masil-wt-nav-{}", crate::managed::nonce().unwrap()));
+        fs::create_dir(&base).unwrap();
+        let real = base.join("real");
+        crate::managed::private_directory(&real).unwrap();
+        let linked = base.join("linked");
+        symlink(&real, &linked).unwrap();
+
+        let error = Registry::navigation_worktrees_in(&linked).unwrap_err();
+        assert!(
+            error.contains("directory must be private and owned"),
+            "{error}"
+        );
+        assert!(!linked.join("registry.sqlite3").exists());
+        let _ = fs::remove_file(linked);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn navigation_reader_caps_rows_and_refuses_newer_readers() {
+        let dir =
+            std::env::temp_dir().join(format!("masil-wt-nav-{}", crate::managed::nonce().unwrap()));
+        let registry_dir = crate::managed::private_directory(&dir).unwrap();
+        let mut registry = Registry::open_in(registry_dir).unwrap();
+        let tx = registry
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        for index in 0..=NAVIGATION_LIMIT {
+            tx.execute(
+                "INSERT INTO worktrees(repo_common_dir, repo_key, repo_root, name, branch,
+                   path, state, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ready', ?7)",
+                params![
+                    "/repo/.git",
+                    "repo-key",
+                    "/repo",
+                    format!("worktree-{index:03}"),
+                    format!("branch-{index:03}"),
+                    format!("/worktrees/{index:03}"),
+                    index as i64,
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(registry);
+        let (rows, truncated) = Registry::navigation_worktrees_in(&dir).unwrap().unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), NAVIGATION_LIMIT);
+        assert_eq!(rows[0].name, "worktree-512");
+
+        let registry = Registry::open_in(dir.canonicalize().unwrap()).unwrap();
+        registry
+            .conn
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE name = 'min_reader'",
+                [READER_GENERATION + 1],
+            )
+            .unwrap();
+        drop(registry);
+        assert!(
+            Registry::navigation_worktrees_in(&dir)
+                .unwrap_err()
+                .starts_with("registry_newer:")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn navigation_reader_refuses_an_uninitialized_schema_without_migrating_it() {
+        let dir =
+            std::env::temp_dir().join(format!("masil-wt-nav-{}", crate::managed::nonce().unwrap()));
+        let registry_dir = crate::managed::private_directory(&dir).unwrap();
+        let registry = Registry::open_in(registry_dir).unwrap();
+        registry
+            .conn
+            .execute_batch("PRAGMA user_version=0")
+            .unwrap();
+        drop(registry);
+
+        let error = Registry::navigation_worktrees_in(&dir).unwrap_err();
+        assert!(error.contains("schema 0 is not initialized"), "{error}");
+        let conn = Connection::open_with_flags(
+            dir.canonicalize().unwrap().join("registry.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0);
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn queued(registry: &mut Registry, resource: &str) -> i64 {
