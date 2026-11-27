@@ -1800,6 +1800,50 @@ impl Store {
         }))).map_err(sql)?.collect::<Result<_,_>>().map_err(sql)
     }
 
+    /// A report reads targets and launch records from one SQLite snapshot.
+    /// It neither creates a store nor admits/reconciles any effect.
+    pub(crate) fn workspace_report_readonly(
+        socket: &Path,
+        instance: &str,
+    ) -> Result<Vec<Value>, String> {
+        let Some(store) = Self::readonly(socket)? else {
+            return if instance.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Err("store_replaced: workspace operation receipts are unavailable".into())
+            };
+        };
+        if instance.is_empty() || store.instance()?.to_string() != instance {
+            return Err("store_replaced: workspace operation store identity changed".into());
+        }
+        store.workspace_report_rows()
+    }
+
+    fn workspace_report_rows(&self) -> Result<Vec<Value>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT p.snapshot_sha256,p.snapshot_path,t.target,t.name,t.stage,t.boot,
+                    t.pane_id,t.run,t.detail,t.start_key,o.state,o.ticket,o.action,o.boot
+             FROM restore_plans p JOIN restore_targets t ON t.plan_id=p.id
+             LEFT JOIN operations o ON o.key=t.start_key
+             WHERE p.snapshot_sha256 LIKE 'workspace:%' AND t.stage!='dismissed'
+             ORDER BY p.updated_ms DESC,t.target",
+            )
+            .map_err(sql)?;
+        statement.query_map([], |r| Ok(json!({
+            "snapshot_sha":r.get::<_,String>(0)?, "path":r.get::<_,String>(1)?,
+            "index":r.get::<_,i64>(2)?, "name":r.get::<_,String>(3)?,
+            "stage":r.get::<_,String>(4)?, "boot":r.get::<_,Option<String>>(5)?,
+            "pane_id":r.get::<_,Option<String>>(6)?, "run":r.get::<_,Option<String>>(7)?,
+            "detail":r.get::<_,Option<String>>(8)?, "start_key":r.get::<_,Option<String>>(9)?,
+            "operation_state":r.get::<_,Option<String>>(10)?,
+            "operation_run":r.get::<_,Option<String>>(11)?,
+            "operation_action":r.get::<_,Option<String>>(12)?,
+            "operation_boot":r.get::<_,Option<String>>(13)?,
+        }))).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)
+    }
+
     /// The targets of a plan that got anywhere, by snapshot index.
     pub fn restore_targets(
         &self,
@@ -6718,6 +6762,51 @@ mod tests {
             Admission::Dispatch(ticket) => ticket,
             other => panic!("expected dispatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn workspace_report_reads_current_launch_state_without_settling_it() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let mut launch = request("digest");
+        launch.namespace = "boot:b1";
+        launch.action = "start";
+        launch.target = "builder";
+        launch.run = None;
+        let ticket = dispatch(store.admit(&launch, json!({}), 1).unwrap());
+        store.finish(&ticket, UNKNOWN, "test", None, 2).unwrap();
+        let (plan, _) = store
+            .restore_plan("workspace:abc", "/snapshot.json", &[], 3)
+            .unwrap();
+        let mut target = RestoreTarget {
+            index: 0,
+            stage: "pending".into(),
+            boot: Some("b1".into()),
+            attempt: 0,
+            start_key: Some(ticket.key.clone()),
+            pane_id: Some("%1".into()),
+            run: None,
+            detail: None,
+        };
+        store.restore_set(plan, "builder", &target, 3).unwrap();
+        target.index = 1;
+        target.stage = "ready".into();
+        target.start_key = None;
+        store.restore_set(plan, "other", &target, 4).unwrap();
+        let before = serde_json::to_value(store.get(&ticket.key).unwrap().unwrap()).unwrap();
+        let rows = store.workspace_report_rows().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["stage"], "pending");
+        assert_eq!(rows[0]["operation_state"], UNKNOWN);
+        assert_eq!(rows[0]["operation_run"], ticket.ticket);
+        assert_eq!(rows[1]["stage"], "ready");
+        assert!(rows[1]["operation_state"].is_null());
+        assert_eq!(
+            serde_json::to_value(store.get(&ticket.key).unwrap().unwrap()).unwrap(),
+            before
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

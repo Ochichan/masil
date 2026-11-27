@@ -259,6 +259,193 @@ class ManagedRestore(_ManagedAgents):
         self.assertEqual(replay['run'], first['run'])
         self.assertEqual(len(self.cli('list')['agents']), 1)
 
+    def test_recovery_report_retries_only_failed_target_and_verifies_native_binding(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        executable = self.fixture / 'codex'
+        permissions = executable.stat().st_mode
+        try:
+            executable.chmod(0o600)
+            failed = self.session_cli('resume-slot', saved, str(slot['index']), pane, generation, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            target = self.session_cli('report')['targets'][0]
+            self.assertEqual(target['status'], 'failed', target)
+            self.assertTrue(target['can_retry'], target)
+            # A new autosave does not replace this target's original identity.
+            self.session_cli('save', '--auto')
+            again = self.session_cli('report')['targets'][0]
+            self.assertEqual((again['digest'], again['index']), (target['digest'], target['index']))
+        finally:
+            executable.chmod(permissions)
+        args = ('retry-recovery', target['digest'], str(target['index']), target['boot'])
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        resumed = self.session_cli(*args)
+        self.assertEqual(resumed['stage'], 'process_started')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'idle', 4)
+        target = self.session_cli('report')['targets'][0]
+        self.assertEqual(target['status'], 'unconfirmed', target)
+        self.assertFalse(target['can_retry'], target)
+        refused = self.session_cli(*args, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.report_session('builder', 'workspace-native-session')
+        target = self.session_cli('report')['targets'][0]
+        self.assertEqual(target['status'], 'ready', target)
+        self.assertTrue(target['can_open'], target)
+        self.assertFalse(target['can_retry'], target)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_recovery_report_never_retries_an_unknown_launch(self):
+        import sqlite3
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '["builder"]')
+        self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '[]')
+        target = self.session_cli('report')['targets'][0]
+        operation = f"workspace.{target['digest'][:32]}.{target['index']}"
+        namespace = 'boot:' + target['boot']
+        key = namespace + '/start/' + operation
+        database_path = next((self.server.path / '.local/state/masil/operations').glob('*.sqlite3'))
+        with sqlite3.connect(database_path) as database:
+            database.execute('''INSERT INTO operations
+                (key,namespace,action,client_id,explicit,target,run,boot,digest,payload_bytes,
+                 state,ticket,attempts,lease_until_ms,owner_pid,created_ms,updated_ms,store_seq)
+                 VALUES (?,?, 'start',?,1,'builder',NULL,?,?,0,'outcome_unknown',
+                         'unobserved-ticket',1,0,0,1,1,0)''',
+                (key, namespace, operation, target['boot'], 'a' * 64))
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        for _ in range(2):
+            target = self.session_cli('report')['targets'][0]
+            self.assertEqual(target['status'], 'unknown', target)
+            self.assertFalse(target['can_retry'], target)
+            result = self.session_cli('retry-recovery', target['digest'], str(target['index']),
+                                      target['boot'], check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('retry_refused', result.stderr)
+        self.assertEqual(self.cli('list')['agents'], [])
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+        with sqlite3.connect(database_path) as database:
+            self.assertEqual(database.execute('SELECT state FROM operations WHERE key=?', (key,)).fetchone()[0],
+                             'outcome_unknown')
+
+    def test_recovery_retry_does_not_restart_another_verified_target(self):
+        project = self.server.path / 'temporarily-missing'
+        project.mkdir()
+        self.cli('start', 'builder', 'codex', '--cwd', str(project))
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'idle', 4)
+        self.report_session('builder', 'builder-session')
+        self.start('other')
+        self.report_session('other', 'other-session')
+        self.session_cli('save', '--auto')
+        self.restart_empty_server()
+        project.rmdir()
+        result = self.session_cli('startup')
+        self.assertEqual((result['resumed'], result['failed']), (1, 1), result)
+        wait_for(lambda: self.cli('get', 'other')['state'] == 'idle', 4)
+        other = self.report_session('other', 'other-session')
+        rows = {row['name']: row for row in self.session_cli('report')['targets']}
+        self.assertEqual(rows['other']['status'], 'ready', rows)
+        self.assertEqual(rows['builder']['reason'], 'missing_working_directory', rows)
+        self.assertTrue(rows['builder']['can_retry'], rows)
+        project.mkdir()
+        selected = rows['builder']
+        self.assertEqual(self.session_cli('retry-recovery', selected['digest'], str(selected['index']),
+                                          selected['boot'])['stage'], 'process_started')
+        self.assertEqual(self.cli('get', 'other')['run'], other['run'])
+        selected = rows['other']
+        refused = self.session_cli('retry-recovery', selected['digest'], str(selected['index']),
+                                   selected['boot'], check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.cli('get', 'other')['run'], other['run'])
+
+    def test_recovery_report_refuses_stale_selection_and_changed_snapshot(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '["builder"]')
+        self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        target = self.session_cli('report')['targets'][0]
+        self.assertEqual(target['status'], 'held', target)
+        wrong_boot = '0' * 36
+        rejected = self.session_cli('retry-recovery', target['digest'], str(target['index']),
+                                    wrong_boot, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('identity_mismatch', rejected.stderr)
+        path = self.server.path / '.local/share/masil/sessions' / (saved + '.json')
+        document = json.loads(path.read_text())
+        document['created_at_ms'] += 1
+        path.write_text(json.dumps(document))
+        target = self.session_cli('report')['targets'][0]
+        self.assertEqual((target['status'], target['reason']), ('missing', 'snapshot_changed'))
+        self.assertFalse(target['can_retry'])
+        self.assertEqual(self.cli('list')['agents'], [])
+
+    def test_recovery_report_opens_agent_for_the_named_client(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'idle', 4)
+        self.server.run('new-session', '-d', '-s', 'other', '/bin/sh')
+        self.server.run('select-pane', '-t', 'main:0.0')
+        clients = [start_client(self.server, '-f', '/dev/null', 'attach-session', '-t', name)
+                   for name in ['main', 'other']]
+        try:
+            wait_for(lambda: len(client_sessions(self.server).splitlines()) == 2)
+            def positions():
+                return dict(line.split('\t', 1) for line in self.server.text(
+                    'list-clients', '-F', '#{client_name}\t#{client_session}\t#{pane_id}').splitlines())
+            before = positions()
+            main_client = next(name for name, value in before.items() if value.startswith('main\t'))
+            other_client = next(name for name, value in before.items() if value.startswith('other\t'))
+            target = self.session_cli('report')['targets'][0]
+            self.assertTrue(target['can_open'], target)
+            result = self.session_cli('--client', main_client, 'visit-recovery', target['digest'],
+                                      str(target['index']), target['boot'], check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            wait_for(lambda: positions()[main_client] == 'main\t' + pane)
+            self.assertEqual(positions()[other_client], before[other_client])
+        finally:
+            for master, child in clients:
+                stop_client(master, child)
+
+    def test_recovery_detail_menu_displays_disabled_labels_and_routes_retry_and_open(self):
+        import select
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '["builder"]')
+        self.session_cli('resume-slot', saved, str(slot['index']), pane, generation)
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '[]')
+        self.server.run('set-environment', '-g', 'PATH', self.env['PATH'])
+        master, child = start_client(self.server, '-f', '/dev/null', 'attach-session', '-t', 'main')
+        try:
+            wait_for(lambda: bool(client_sessions(self.server)))
+            client = self.server.text('list-clients', '-F', '#{client_name}').strip()
+            target = self.session_cli('report')['targets'][0]
+            output = bytearray()
+            def visible(text):
+                while select.select([master], [], [], 0)[0]:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+                return text.encode() in output
+            self.session_cli('--client', client, 'report-item', target['digest'], str(target['index']),
+                             target['boot'], check=False)
+            wait_for(lambda: visible('Agent restore details'))
+            wait_for(lambda: visible('Retry restore'))
+            output.clear()
+            os.write(master, b't')
+            wait_for(lambda: any(agent['name'] == 'builder' and agent['process'] == 'running'
+                                for agent in self.cli('list')['agents']), 5)
+            wait_for(lambda: visible('not confirmed'))
+            if not visible('Open agent'):
+                output.clear()
+                os.write(master, b'r')
+                wait_for(lambda: visible('Open agent'))
+            os.write(master, b'o')
+            wait_for(lambda: self.server.text('list-clients', '-F', '#{pane_id}').strip() == pane)
+        finally:
+            stop_client(master, child)
+
     def test_startup_chooses_newer_manual_snapshot_over_old_autosave(self):
         automatic = self.session_cli('save', '--auto')['snapshot']
         self.server.run('new-window', '-d', '-n', 'newer-work', '/bin/sh')

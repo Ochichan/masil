@@ -24,6 +24,8 @@ mod lifecycle;
 mod native;
 pub(crate) mod policy;
 mod recovery;
+mod report;
+mod report_menu;
 mod source;
 mod startup;
 use native::NativeResume;
@@ -35,7 +37,7 @@ const KEEP: usize = 20;
 /// Snapshots listed in the restore menu.
 const MENU_ITEMS: usize = 12;
 const MENU_BORDER_ROWS: usize = 2;
-const MENU_BASE_ROWS: usize = 2; // Save and its separator.
+const MENU_BASE_ROWS: usize = 3; // Save, recovery report and separator.
 const MENU_PAGING_ROWS: usize = 3; // Separator plus newer and older links.
 const MENU_BORDER_COLUMNS: usize = 4;
 const MENU_HOTKEY_COLUMNS: usize = 4; // Space plus "(1)".
@@ -145,7 +147,8 @@ struct Options {
 fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
      save [--auto]|list|policy|startup|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
-     preview [NAME]|restore [NAME]|menu [PAGE]|autosave [--boot]"
+     preview [NAME]|restore [NAME]|menu [PAGE]|report|report-menu [PAGE]|\
+     retry-recovery DIGEST INDEX BOOT|autosave [--boot]"
         .into()
 }
 
@@ -192,6 +195,55 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["report"] => Ok((0, Some(report::read(server, &options.socket)?.to_string()))),
+        ["report-menu"] | ["report-menu", _] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("report-menu requires --client")?;
+            let page = match words.get(1) {
+                None => 0,
+                Some(value) => value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or("invalid report page")?,
+            };
+            report_menu::menu(server, &options.socket, client, korean, page)?;
+            Ok((0, None))
+        }
+        ["report-item", digest, index, boot] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("report-item requires --client")?;
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore index")?;
+            report_menu::item(server, &options.socket, client, korean, digest, index, boot)?;
+            Ok((0, None))
+        }
+        ["retry-recovery", digest, index, boot] => {
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore index")?;
+            let outcome = report::retry(server, &options.socket, digest, index, boot)?;
+            if let Some(client) = options.client.as_deref() {
+                report_menu::item(server, &options.socket, client, korean, digest, index, boot)?;
+            }
+            Ok((0, Some(outcome.to_string())))
+        }
+        ["visit-recovery", digest, index, boot] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("visit-recovery requires --client")?;
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore index")?;
+            report::visit(server, &options.socket, client, digest, index, boot)?;
+            Ok((0, None))
+        }
         ["startup"] => Ok((0, Some(startup::run(server, &options.socket)?.to_string()))),
         ["slots", name] => Ok((0, Some(recovery::slots(name, &options.socket)?.to_string()))),
         ["resume-slot", name, index, pane, generation] => {
@@ -2158,7 +2210,7 @@ fn menu(
     })?;
     let title = text("Restore sessions", "세션 불러오기");
     let minimum_width = UnicodeWidthStr::width(title) + MENU_BORDER_COLUMNS;
-    if geometry.width < minimum_width || geometry.height < 5 {
+    if geometry.width < minimum_width || geometry.height < MENU_BORDER_ROWS + MENU_BASE_ROWS + 1 {
         return Err(text(
             "Terminal is too small for the restore menu",
             "세션 불러오기 메뉴를 열기에는 터미널이 너무 작습니다",
@@ -2213,6 +2265,9 @@ fn menu(
     args.push(text("Save now", "지금 저장").into());
     args.push("C-s".into());
     args.push(run_self(socket, client, &["save"])?);
+    args.push(text("Restore report", "복원 결과").into());
+    args.push("r".into());
+    args.push(run_self(socket, client, &["report-menu"])?);
     args.push(String::new());
     let label_width = geometry
         .width
@@ -2724,7 +2779,7 @@ mod tests {
     #[test]
     fn restore_menu_pages_fit_and_keep_every_snapshot_reachable() {
         assert_eq!(
-            menu_page(8, 12, 0),
+            menu_page(8, 13, 0),
             Ok(MenuPage {
                 start: 0,
                 end: 8,
@@ -2733,7 +2788,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 12, 0),
+            menu_page(13, 13, 0),
             Ok(MenuPage {
                 start: 0,
                 end: 5,
@@ -2742,7 +2797,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 12, 1),
+            menu_page(13, 13, 1),
             Ok(MenuPage {
                 start: 5,
                 end: 10,
@@ -2751,7 +2806,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 12, 2),
+            menu_page(13, 13, 2),
             Ok(MenuPage {
                 start: 10,
                 end: 13,
@@ -2759,7 +2814,7 @@ mod tests {
                 older: false,
             })
         );
-        assert_eq!(menu_page(13, 12, 3), Err(MenuPageError::OutOfRange));
+        assert_eq!(menu_page(13, 13, 3), Err(MenuPageError::OutOfRange));
         assert_eq!(menu_page(4, 7, 0), Err(MenuPageError::TooShort));
     }
 

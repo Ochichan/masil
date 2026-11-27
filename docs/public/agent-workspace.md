@@ -34,10 +34,10 @@ This work implements the approved 44-feature workspace plan. The native terminal
 
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
-| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration and explicit-close exclusion connected; recovery UI and interrupted-layout completion remain. |
+| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration, explicit-close exclusion and recovery UI connected; interrupted-layout completion remains. |
 | M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default saving and teardown fences connected; capacity controls and discovery-limit handling remain. |
 | M-03 | 복원 범위·제외 대상 설정 | W01 | delivered | Off/layout/agents, project/name exclusions, TUI/CLI persistence; public gate 77, session tests 31, settings tests 35, real PTY save/cancel. |
-| M-04 | 복원 결과와 실패 항목만 재시도 | W03 | in progress | Durable reserved-pane retry, startup report and retained failed references; recovery UI remains. |
+| M-04 | 복원 결과와 실패 항목만 재시도 | W03 | delivered | Read-only report, confirmed binding, failed-only retry, guarded named-client navigation and native menu; public gate 84 and PTY flow passed. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | pending | — |
 | M-07 | 통합 Go To | W04 | pending | — |
@@ -161,3 +161,17 @@ Exclusions apply on the next startup or native restore retry and never stop a ru
 Independent review identified quoting expansion past the settings limit, wheel scrolling undone by redraw, and wide-character mouse coordinates after horizontal scrolling. Regression tests cover all three corrections. Session Rust tests pass 31 cases; settings tests pass 35. Five integration cases cover retained references, project boundaries, invalid configuration, live-run preservation and quoted persistence. A real PTY check covers mouse opening/cancellation, Korean bracketed paste and keyboard saving.
 
 Final release validation: `make test-ci` passed all 77 public tests. The rebuilt binary also passed the real PTY settings flow. M-03 is delivered; the remaining feature ledger entries retain their existing status.
+
+## Recovery report checkpoint
+
+The Restore sessions menu now opens an Agent restore report with per-target details, refresh, guarded agent navigation and individual retries. English and Korean menus support keyboard shortcuts and mouse selection, with bounded paging. The CLI exposes `masil-agent session report` and `retry-recovery DIGEST INDEX BOOT` for the same state checks.
+
+The report reads recovery targets and their current launch records together from the existing operation store, verifying the server's recorded store instance. Missing receipts are not silently replaced or adopted. Reading or refreshing never submits a launch. It distinguishes a provider-reported conversation from a merely requested session and never infers task completion from an idle screen. Unknown outcomes remain non-retryable; pre-admission failures and recorded no-effect refusals are retryable only while their original reserved pane and generation still match.
+
+A retry re-reads state and then checks the selected snapshot digest and boot inside the existing recovery lock before using durable launch admission. A changed snapshot or server is refused. Working directories and native references remain tied to the original pinned snapshot even after an autosave. Navigation rechecks the observed run and uses the existing native boot/generation guard with the requesting client explicitly selected.
+
+The multiple-client regression exposed a pre-existing native navigation issue: `display-message -p -c` did not evaluate its format in the named client's context. Native client resolution now selects the exact row from `list-clients`, preserving the selected client's pane, ID and view revision and refusing readonly or ambiguous clients.
+
+This checkpoint retains recovery records conservatively. Interrupted-layout rebuilding and snapshot retention capacity remain separate unfinished work in M-01/M-02.
+
+Validation: `make test-ci` passed 84 public tests on the final release build. Rust session tests passed 37, operation-store tests 50 and native UI tests 11. Existing sidebar focus and short restore-menu paging regressions passed. Real PTYs verified keyboard and mouse detail/retry/refresh/open flows and Korean report rendering. Review corrections require a provider-reported binding, preserve explicit client selection, and terminate menu option parsing before disabled labels. Native client resolution shipped separately as `c7e3016`.

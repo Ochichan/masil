@@ -211,6 +211,19 @@ pub(super) fn resume_slot(
     pane_id: &str,
     generation: &str,
 ) -> Result<Value, String> {
+    resume_slot_checked(server, socket, name, index, pane_id, generation, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resume_slot_checked(
+    server: &Server,
+    socket: &str,
+    name: &str,
+    index: usize,
+    pane_id: &str,
+    generation: &str,
+    expected: Option<(&str, &str)>,
+) -> Result<Value, String> {
     if policy::restore_mode(policy_value(server, policy::RESTORE_KEY)?.as_deref())?
         != policy::RestoreMode::Agents
     {
@@ -219,6 +232,9 @@ pub(super) fn resume_slot(
     let storage_guard =
         storage_lock(socket)?.ok_or("workspace storage is busy; retry before launching")?;
     let (path, snapshot, digest) = snapshot(name, socket)?;
+    if expected.is_some_and(|(expected_digest, _)| digest != expected_digest) {
+        return Err("identity_mismatch: the selected workspace snapshot changed".into());
+    }
     let pane = snapshot
         .sessions
         .iter()
@@ -239,6 +255,9 @@ pub(super) fn resume_slot(
     placement.validate()?;
     let boot = masil(server, &["display-message", "-p", "#{masil_core_boot_id}"])?;
     let boot = boot.trim();
+    if expected.is_some_and(|(_, expected_boot)| boot != expected_boot) {
+        return Err("identity_mismatch: the workspace server restarted after selection".into());
+    }
     let operation = operation_id(&digest, index);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -74,6 +74,13 @@ enum ReceiptState {
 }
 
 impl Manager {
+    pub(crate) async fn workspace_report_records(&self) -> Result<Vec<Value>, String> {
+        let instance = self
+            .command(&["show-options", "-gqv", super::STORE_OPTION])
+            .await?;
+        super::operations::Store::workspace_report_readonly(&self.native.socket, instance.trim())
+    }
+
     pub(crate) async fn workspace_recovery_entries(&self) -> Result<Vec<Value>, String> {
         if super::operation_store_status(&self.native.socket)?.is_none() {
             return Ok(Vec::new());

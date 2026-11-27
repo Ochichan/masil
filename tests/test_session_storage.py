@@ -120,6 +120,22 @@ class SessionStorage(unittest.TestCase):
             self.assertEqual(policy['exclude_projects'], [])
             self.assertEqual(policy['exclude_agents'], [])
 
+    def test_empty_recovery_report_does_not_create_or_adopt_an_operation_store(self):
+        with Server(MASIL) as server:
+            directory = server.path / '.local/state/masil/operations'
+            before = set(directory.glob('*'))
+            report = self.command(server, server.path, 'report')
+            self.assertEqual(report['targets'], [])
+            self.assertFalse(report['layout_pending'])
+            self.assertEqual(set(directory.glob('*')), before)
+            self.assertEqual(server.text('show-options', '-gqv', '@masil-operation-store'), '')
+            server.run('set-option', '-g', '@masil-operation-store', '12345')
+            lost = self.command(server, server.path, 'report', check=False)
+            self.assertNotEqual(lost.returncode, 0)
+            self.assertIn('store_replaced', lost.stderr)
+            self.assertEqual(set(directory.glob('*')), before)
+            self.assertEqual(server.text('show-options', '-gqv', '@masil-operation-store').strip(), '12345')
+
     def command(self, server, home, *args, check=True):
         env = dict(server.env, HOME=str(home))
         result = subprocess.run(
