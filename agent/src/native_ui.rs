@@ -39,6 +39,7 @@ pub(crate) type GuardedGroup = (String, String, Vec<Vec<String>>, String);
 const CLIENT_FORMAT: &str = "#{client_name}\t#{client_readonly}\t#{client_control_mode}\t#{pane_id}\t#{window_id}\t#{masil_client_id}\t#{masil_client_view_revision}";
 const TARGET_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_width}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}";
 const EXACT_TARGET_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_width}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}\t#{session_id}\t#{masil_workspace_link_id}";
+const CURRENT_NAVIGATION_FORMAT: &str = "#{client_name}\t#{client_readonly}\t#{client_control_mode}\t#{masil_client_id}\t#{masil_client_view_revision}\t#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{session_id}\t#{window_id}\t#{masil_workspace_link_id}\t#{pane_dead}";
 const WINDOW_MEMBERSHIP_FORMAT: &str =
     "#{session_id}\t#{window_id}\t#{masil_workspace_link_id}\t#{window_index}";
 const OWNED_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}\t#{@masil-sidebar-owned}\t#{@masil-sidebar-core-boot}\t#{@masil-sidebar-manager}\t#{@masil-sidebar-pty-generation}";
@@ -105,6 +106,7 @@ pub(crate) struct ProcessOutput {
 struct ClientInfo {
     name: String,
     pane_id: String,
+    window_id: String,
     /// The bridge client id and view revision; empty without a core bridge.
     id: String,
     view_revision: String,
@@ -171,6 +173,37 @@ impl ExactNavigationTarget {
 }
 
 impl Context {
+    /// Capture the requesting client's current pane in its exact linked-window
+    /// membership. This is read-only and is suitable for a later guarded Back
+    /// navigation; it never guesses a session from a pane id.
+    pub(crate) async fn current_navigation_target(&self) -> Result<ExactNavigationTarget, String> {
+        let client = self.resolve_client().await?;
+        // list-clients binds each format to that client's current winlink.
+        // display-message -c only selects a display client and may instead
+        // use the helper's default session for pane/window formats.
+        let output = self
+            .tmux(
+                [
+                    OsString::from("list-clients"),
+                    OsString::from("-F"),
+                    OsString::from(CURRENT_NAVIGATION_FORMAT),
+                ],
+                None,
+            )
+            .await?;
+        let text = utf8_stdout(&output)?;
+        let mut rows = text
+            .lines()
+            .filter(|line| line.split('\t').next() == Some(client.name.as_str()));
+        let row = rows
+            .next()
+            .ok_or("native client detached before navigation capture")?;
+        if rows.next().is_some() {
+            return Err("native client identity is ambiguous".into());
+        }
+        current_navigation_from_line(row, &client)
+    }
+
     pub async fn sidebar(
         &self,
         manager_socket: &Path,
@@ -1733,9 +1766,38 @@ fn client_from_listing(text: &str, requested: Option<&str>) -> Result<ClientInfo
     Ok(ClientInfo {
         name: fields[0].to_owned(),
         pane_id: fields[3].to_owned(),
+        window_id: fields[4].to_owned(),
         id: fields[5].to_owned(),
         view_revision: fields[6].to_owned(),
     })
+}
+
+fn current_navigation_from_line(
+    line: &str,
+    client: &ClientInfo,
+) -> Result<ExactNavigationTarget, String> {
+    let fields: Vec<_> = line.split('\t').collect();
+    if fields.len() != 12 || fields[1] != "0" || fields[2] != "0" || fields[11] != "0" {
+        return Err("native client current navigation identity is invalid".into());
+    }
+    if fields[0] != client.name
+        || fields[3] != client.id
+        || fields[4] != client.view_revision
+        || fields[7] != client.pane_id
+        || fields[9] != client.window_id
+    {
+        return Err("native client view changed before navigation capture".into());
+    }
+    let target = ExactNavigationTarget {
+        core_boot_id: fields[5].into(),
+        pty_generation: fields[6].into(),
+        pane_id: fields[7].into(),
+        session_id: fields[8].into(),
+        window_id: fields[9].into(),
+        window_link_id: fields[10].into(),
+    };
+    target.validate()?;
+    Ok(target)
 }
 
 fn output_line(output: &ProcessOutput) -> Result<&str, String> {
@@ -1940,6 +2002,7 @@ mod tests {
         let fresh = ClientInfo {
             name: "/dev/ttys001".into(),
             pane_id: "%7".into(),
+            window_id: "@8".into(),
             id: "new:1".into(),
             view_revision: "1".into(),
         };
@@ -2078,6 +2141,62 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(target.validate().is_err(), "{field}: {value}");
+        }
+    }
+
+    #[test]
+    fn current_navigation_capture_preserves_the_clients_exact_membership() {
+        let client = client_from_listing(
+            "/dev/ttys001\t0\t0\t%7\t@8\tclient-one\t12\n",
+            Some("/dev/ttys001"),
+        )
+        .unwrap();
+        let line = format!("/dev/ttys001\t0\t0\tclient-one\t12\t{BOOT}\t42\t%7\t$3\t@8\tl13\t0");
+
+        assert_eq!(
+            current_navigation_from_line(&line, &client).unwrap(),
+            exact_target()
+        );
+    }
+
+    #[test]
+    fn current_navigation_capture_rejects_a_changed_client_view() {
+        let client = client_from_listing(
+            "/dev/ttys001\t0\t0\t%7\t@8\tclient-one\t12\n",
+            Some("/dev/ttys001"),
+        )
+        .unwrap();
+        let valid = format!("/dev/ttys001\t0\t0\tclient-one\t12\t{BOOT}\t42\t%7\t$3\t@8\tl13\t0");
+        for (from, to) in [
+            ("/dev/ttys001", "/dev/ttys002"),
+            ("client-one", "client-two"),
+            ("\t12\t", "\t13\t"),
+            ("\t%7\t", "\t%9\t"),
+            ("\t@8\t", "\t@9\t"),
+        ] {
+            let changed = valid.replacen(from, to, 1);
+            assert_eq!(
+                current_navigation_from_line(&changed, &client).unwrap_err(),
+                "native client view changed before navigation capture"
+            );
+        }
+    }
+
+    #[test]
+    fn current_navigation_capture_validates_boot_link_and_client_eligibility() {
+        let client = client_from_listing(
+            "/dev/ttys001\t0\t0\t%7\t@8\tclient-one\t12\n",
+            Some("/dev/ttys001"),
+        )
+        .unwrap();
+        let valid = format!("/dev/ttys001\t0\t0\tclient-one\t12\t{BOOT}\t42\t%7\t$3\t@8\tl13\t0");
+        for invalid in [
+            valid.replace(BOOT, "missing-boot"),
+            valid.replace("\tl13\t", "\tl0\t"),
+            valid.replacen("\t0\t0\t", "\t1\t0\t", 1),
+            valid.strip_suffix('0').unwrap().to_owned() + "1",
+        ] {
+            assert!(current_navigation_from_line(&invalid, &client).is_err());
         }
     }
 

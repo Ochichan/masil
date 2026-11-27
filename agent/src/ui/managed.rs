@@ -1522,6 +1522,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
         app.notify(notice);
     }
     client_view.restore_filter(&mut app);
+    let navigation = super::navigation_history::Navigation::open(&manager, options.compact).await;
     let fleet = Arc::new(Fleet::new(manager)?.with_local_view(local_view));
     let mut fleet_updates = fleet.take_updates();
     // An inbox in another state directory is not the one the server writes.
@@ -1697,6 +1698,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     palette = None;
                                     effects.extend(activate_palette(
                                         target,
+                                        &navigation,
                                         &mut app,
                                         &agents,
                                         fleet.clone(),
@@ -1710,6 +1712,19 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     ));
                                     last_pref_theme = app.theme;
                                 }
+                            }
+                        } else if matches!(&event, Event::Key(key) if key.kind != crossterm::event::KeyEventKind::Release && key.modifiers == KeyModifiers::ALT && matches!(key.code, KeyCode::Left | KeyCode::Right))
+                            && dialog.is_none() && answering.is_none() && queueing.is_none()
+                            && changing.is_none() && plugin_view.is_none() && app.overlay.is_none()
+                            && app.focus != super::model::Focus::Search {
+                            if navigation.snapshot().is_some() && tasks.len() < 8 {
+                                let backward = matches!(&event, Event::Key(key) if key.code == KeyCode::Left);
+                                let selection = if backward { super::navigation_history::Selection::Back }
+                                    else { super::navigation_history::Selection::Forward };
+                                spawn_history_navigation(&navigation, selection, &agents, fleet.clone(), &mut tasks,
+                                    owned_pane.as_deref(), &current_epoch, app.language);
+                            } else {
+                                app.notify(message(app.language, "History is unavailable or busy".into(), "이력을 읽을 수 없거나 처리 중입니다".into()));
                             }
                         } else if let Some(active) = &mut plugin_view {
                             match active.handle(event) {
@@ -1790,7 +1805,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             let context = selected_agent(&app, &agents).map(crate::managed::find::agent_label);
                             palette = Some(Palette::new(
                                 app.language,
-                                palette_items(&app, &agents, plugin_catalog.as_ref()),
+                                palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation),
                                 context,
                             ));
                             let request_id = palette.as_ref().unwrap().request_id;
@@ -2264,7 +2279,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         }
                         client_view.rows_shown(&mut app, local_ready);
                         if let Some(active) = &mut palette {
-                            active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref())
+                            active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation)
                                 .into_iter().filter(|item| item.kind == palette::Kind::Agent).collect());
                         }
                         current_epoch = epoch;
@@ -2322,7 +2337,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                     app.notify(message(app.language, "An action is pending; try again shortly".into(), "작업을 처리하고 있습니다. 잠시 후 다시 시도하세요".into()));
                     continue;
                 }
-                dispatch_effect(effect, &mut dialog, &mut app, &agents, fleet.clone(), &mut tasks, owned_pane.as_deref(), &current_epoch, last_poll_ms);
+                dispatch_effect(effect, &navigation, &mut dialog, &mut app, &agents, fleet.clone(), &mut tasks, owned_pane.as_deref(), &current_epoch, last_poll_ms);
                 app.dirty = true;
             }
             client_view.tick(&mut app, Instant::now());
@@ -2363,6 +2378,7 @@ fn palette_items(
     app: &App,
     agents: &HashMap<String, Agent>,
     catalog: Option<&crate::plugin::manifest::PluginCatalog>,
+    navigation: &super::navigation_history::Navigation,
 ) -> Vec<palette::Item> {
     // The inbox view selects events, not agents: only its own actions.
     if app.managed && app.inbox.open {
@@ -2644,6 +2660,7 @@ fn palette_items(
         target: palette::Target::ReloadPlugins,
         enabled: true,
     });
+    items.extend(navigation.items(app.language));
     items
 }
 
@@ -2774,10 +2791,54 @@ fn spawn_plugin_command(
     });
 }
 
+async fn record_navigation(
+    operation: super::navigation_history::Operation,
+    from: Option<crate::managed::navigation_history::Visit>,
+    visit: crate::managed::navigation_history::Visit,
+    receipt: String,
+    language: Language,
+) -> ActionResult {
+    ActionResult::Receipt(match operation.record(from, visit).await {
+        Ok(()) => receipt,
+        Err(error) => format!(
+            "{receipt} · {}",
+            message(
+                language,
+                format!("History was not saved: {error}"),
+                format!("방문 이력을 저장하지 못했습니다: {error}")
+            )
+        ),
+    })
+}
+
+fn spawn_history_navigation(
+    navigation: &super::navigation_history::Navigation,
+    selection: super::navigation_history::Selection,
+    agents: &HashMap<String, Agent>,
+    fleet: Arc<Fleet>,
+    tasks: &mut JoinSet<Work>,
+    origin: Option<&str>,
+    epoch: &str,
+    language: Language,
+) {
+    let navigation = navigation.clone();
+    let agents = agents.values().cloned().collect::<Vec<_>>();
+    let origin = origin.map(str::to_owned);
+    let epoch = epoch.to_owned();
+    tasks.spawn(async move {
+        let result = navigation
+            .navigate(&fleet, &agents, selection, origin.as_deref(), language)
+            .await
+            .map(ActionResult::Receipt);
+        action_message(epoch, None, result)
+    });
+}
+
 /// Run a palette entry through the same guarded paths as keys and clicks.
 #[allow(clippy::too_many_arguments)]
 fn activate_palette(
     target: palette::Target,
+    navigation: &super::navigation_history::Navigation,
     app: &mut App,
     agents: &HashMap<String, Agent>,
     fleet: Arc<Fleet>,
@@ -2790,6 +2851,7 @@ fn activate_palette(
     plugin_fp: &mut String,
 ) -> Vec<Effect> {
     let language = app.language;
+    let navigation = navigation.clone();
     match target {
         palette::Target::Agent { id, identity, .. } => {
             if !agents
@@ -2830,20 +2892,68 @@ fn activate_palette(
             let boot = expected_boot.to_owned();
             tasks.spawn(async move {
                 let socket = fleet.local.native.socket.clone();
+                let operation = navigation.begin().await;
+                let from = super::navigation_history::current_visit(&fleet.local.native).await;
+                let visit = super::navigation_history::native_visit(&exact, &target.pane.label());
                 let result = fleet
                     .local
                     .native
                     .navigate_exact(&exact, origin.as_deref(), &socket)
-                    .await
-                    .map(|_| {
-                        ActionResult::Receipt(message(
+                    .await;
+                let result = match result {
+                    Ok(_) => Ok(record_navigation(
+                        operation,
+                        from,
+                        visit,
+                        message(
                             language,
                             format!("Selected pane {}", exact.pane_id),
                             format!("pane {} 선택 완료", exact.pane_id),
-                        ))
-                    });
+                        ),
+                        language,
+                    )
+                    .await),
+                    Err(error) => Err(error),
+                };
                 action_message(boot, None, result)
             });
+            Vec::new()
+        }
+        target @ (palette::Target::HistoryBack
+        | palette::Target::HistoryForward
+        | palette::Target::HistoryEntry { .. }) => {
+            let selection = match target {
+                palette::Target::HistoryBack => super::navigation_history::Selection::Back,
+                palette::Target::HistoryForward => super::navigation_history::Selection::Forward,
+                palette::Target::HistoryEntry {
+                    revision,
+                    index,
+                    locator,
+                } => super::navigation_history::Selection::Entry {
+                    revision,
+                    index,
+                    locator,
+                },
+                _ => unreachable!(),
+            };
+            if navigation.snapshot().is_some() && tasks.len() < 8 {
+                spawn_history_navigation(
+                    &navigation,
+                    selection,
+                    agents,
+                    fleet,
+                    tasks,
+                    owned_pane,
+                    expected_boot,
+                    language,
+                );
+            } else {
+                app.notify(message(
+                    language,
+                    "History is unavailable or busy".into(),
+                    "이력을 읽을 수 없거나 처리 중입니다".into(),
+                ));
+            }
             Vec::new()
         }
         palette::Target::Host { .. } => Vec::new(),
@@ -3081,6 +3191,7 @@ fn selected_agent<'a>(app: &App, agents: &'a HashMap<String, Agent>) -> Option<&
 #[allow(clippy::too_many_arguments)]
 fn dispatch_effect(
     effect: Effect,
+    navigation: &super::navigation_history::Navigation,
     dialog: &mut Option<Dialog>,
     app: &mut App,
     agents: &HashMap<String, Agent>,
@@ -3091,6 +3202,7 @@ fn dispatch_effect(
     last_poll_ms: u64,
 ) {
     let language = app.language;
+    let navigation = navigation.clone();
     match effect {
         Effect::NewAgent => {
             let endpoints = fleet.endpoint_ids().and_then(|ids| {
@@ -3206,12 +3318,12 @@ fn dispatch_effect(
                                     .to_owned()
                             })?,
                     };
+                    let operation = navigation.begin().await;
+                    let from = super::navigation_history::current_visit(&fleet.local.native).await;
                     fleet.focus_from(&agent, origin.as_deref()).await?;
-                    Ok(ActionResult::Receipt(message(
-                        language,
-                        format!("Selected pane {}", agent.pane_id),
-                        format!("pane {} 선택 완료", agent.pane_id),
-                    )))
+                    Ok(record_navigation(operation, from, super::navigation_history::agent_visit(&agent), message(
+                        language, format!("Selected pane {}", agent.pane_id),
+                        format!("pane {} 선택 완료", agent.pane_id)), language).await)
                 }
                 .await;
                 action_message(boot, None, result)
@@ -3347,13 +3459,23 @@ fn dispatch_effect(
                 let boot = expected_boot.to_owned();
                 let target = TargetIdentity::for_agent(&agent);
                 tasks.spawn(async move {
-                    let result = fleet.focus_from(&agent, origin.as_deref()).await.map(|()| {
-                        ActionResult::Receipt(message(
+                    let operation = navigation.begin().await;
+                    let from = super::navigation_history::current_visit(&fleet.local.native).await;
+                    let result = match fleet.focus_from(&agent, origin.as_deref()).await {
+                        Ok(()) => Ok(record_navigation(
+                            operation,
+                            from,
+                            super::navigation_history::agent_visit(&agent),
+                            message(
+                                language,
+                                format!("Selected pane {}", agent.pane_id),
+                                format!("pane {} 선택 완료", agent.pane_id),
+                            ),
                             language,
-                            format!("Selected pane {}", agent.pane_id),
-                            format!("pane {} 선택 완료", agent.pane_id),
-                        ))
-                    });
+                        )
+                        .await),
+                        Err(error) => Err(error),
+                    };
                     action_message(boot, Some(target), result)
                 });
             }

@@ -16,6 +16,7 @@ mod input;
 mod managed;
 pub(crate) mod model;
 mod network;
+mod navigation_history;
 mod palette;
 pub(crate) mod plugin_view;
 mod preferences;

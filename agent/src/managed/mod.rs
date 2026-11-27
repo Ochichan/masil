@@ -14,6 +14,7 @@ pub(crate) mod fleet;
 pub(crate) mod inbox;
 mod integration;
 pub(crate) mod links;
+pub(crate) mod navigation_history;
 mod notifications;
 mod observe;
 mod operations;
@@ -47,7 +48,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) use store::validate_private_metadata;
-pub(crate) use view::{CLIENT_FLAG, save_client_ui};
+pub(crate) use view::{
+    CLIENT_FLAG, load_navigation_history, save_client_ui, save_navigation_history,
+};
 
 const META: &str = "@masil-managed-agent";
 const TRACKED: &str = "@masil-managed-observation";

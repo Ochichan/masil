@@ -369,6 +369,7 @@ CREATE TABLE view_preferences (
 const VIEW_PREFERENCES_MAX: i64 = 64;
 /// A client row unused this long is dropped.
 const VIEW_PREFERENCES_KEEP_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+const VIEW_UI_MAX: usize = 4_096;
 
 /// One client's stored view preferences.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,6 +383,7 @@ pub struct ViewPreference {
 #[derive(Clone, Debug)]
 pub enum ViewChange {
     View(Option<String>),
+    #[cfg(test)]
     Ui(String),
 }
 
@@ -2994,6 +2996,7 @@ impl Store {
                  ON CONFLICT (profile) DO UPDATE SET view = excluded.view, updated_ms = excluded.updated_ms",
                 params![profile, view, now as i64],
             ),
+            #[cfg(test)]
             ViewChange::Ui(ui) => tx.execute(
                 "INSERT INTO view_preferences (profile, view, ui, updated_ms) VALUES (?1, NULL, ?2, ?3)
                  ON CONFLICT (profile) DO UPDATE SET ui = excluded.ui, updated_ms = excluded.updated_ms",
@@ -3001,6 +3004,60 @@ impl Store {
             ),
         }
         .map_err(sql)?;
+        Self::retain_view_preferences(&tx, now)?;
+        tx.commit().map_err(sql)
+    }
+
+    /// Transactionally merges selected keys into the latest per-client UI
+    /// object. The callback runs after the row is reread under the write
+    /// transaction, so independent namespaces cannot overwrite one another.
+    pub(super) fn merge_view_ui<F>(
+        &mut self,
+        profile: &str,
+        now: u64,
+        merge: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&mut serde_json::Map<String, Value>) -> Result<(), String>,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT ui FROM view_preferences WHERE profile = ?1",
+                [profile],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        let mut ui = match stored {
+            Some(stored) => serde_json::from_str::<Value>(&stored)
+                .map_err(|error| format!("invalid client UI state: {error}"))?
+                .as_object()
+                .cloned()
+                .ok_or("invalid client UI state: expected an object")?,
+            None => serde_json::Map::new(),
+        };
+        merge(&mut ui)?;
+        let encoded = serde_json::to_string(&ui)
+            .map_err(|error| format!("invalid client UI state: {error}"))?;
+        if encoded.len() > VIEW_UI_MAX {
+            return Err(format!("agent UI state exceeds {VIEW_UI_MAX} bytes"));
+        }
+        tx.execute(
+            "INSERT INTO view_preferences (profile, view, ui, updated_ms) VALUES (?1, NULL, ?2, ?3)
+             ON CONFLICT (profile) DO UPDATE SET ui = excluded.ui, updated_ms = excluded.updated_ms",
+            params![profile, encoded, now as i64],
+        )
+        .map_err(sql)?;
+        Self::retain_view_preferences(&tx, now)?;
+        tx.commit().map_err(sql)
+    }
+
+    fn retain_view_preferences(tx: &rusqlite::Transaction<'_>, now: u64) -> Result<(), String> {
         tx.execute(
             "DELETE FROM view_preferences WHERE updated_ms < ?1",
             [now.saturating_sub(VIEW_PREFERENCES_KEEP_MS) as i64],
@@ -3012,7 +3069,7 @@ impl Store {
             [VIEW_PREFERENCES_MAX],
         )
         .map_err(sql)?;
-        tx.commit().map_err(sql)
+        Ok(())
     }
 
     // Resident extensions (P9).

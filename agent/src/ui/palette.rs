@@ -40,6 +40,7 @@ pub(super) enum Kind {
     Host,
     Project,
     Worktree,
+    Recent,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +55,13 @@ pub(super) enum Target {
         key: String,
     },
     Navigation(Box<NavigationTarget>),
+    HistoryBack,
+    HistoryForward,
+    HistoryEntry {
+        revision: u64,
+        index: usize,
+        locator: crate::managed::navigation_history::Locator,
+    },
     Action(Action),
     PluginPanel {
         plugin_id: String,
@@ -737,6 +745,7 @@ impl Palette {
             Kind::Host => word(self.language, "Host", "호스트"),
             Kind::Project => word(self.language, "Project", "프로젝트"),
             Kind::Worktree => word(self.language, "Worktree", "워크트리"),
+            Kind::Recent => word(self.language, "Recent", "최근"),
         }
     }
 
@@ -945,6 +954,7 @@ impl Palette {
             Kind::Host,
             Kind::Project,
             Kind::Worktree,
+            Kind::Recent,
             Kind::Action,
             Kind::Panel,
             Kind::Plugin,

@@ -41,7 +41,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | delivered | Read-only preview, source and command counts, byte-digest confirmation, paged native menu; public gate 89 and narrow Korean PTY passed. |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | delivered | Saved-reference/opt-in history public gate 103; focus boot correction validated by 24 Rust tests and three native navigation flows. |
 | M-07 | 통합 Go To | W04 | delivered | Exact membership, host scope, read-only project/worktree aliases, stable async palette; final public gate 111, palette 14 and coordinator 86 passed. |
-| M-08 | 최근 작업·뒤로/앞으로 | W04 | pending | — |
+| M-08 | 최근 작업·뒤로/앞으로 | W04 | delivered | Profile-scoped Back/Forward/MRU, atomic namespace merge and stale-run skipping; public gate 113 and final release focused eight passed. |
 | M-09 | 프로젝트·worktree 묶음과 고정 | W04 | pending | — |
 | M-10 | 사용자·기기별 보기 유지 | W04 | pending | — |
 | M-11 | 응답 필요한 에이전트로 바로 이동 | W07 | pending | — |
@@ -240,3 +240,16 @@ Known worktrees are read from the existing private registry through a read-only 
 The core focus path guards membership through sidebar zoom restoration. A compatibility native path refuses exact focus from a zoomed owned sidebar before invoking resize hooks, because those hooks can change the membership before a queued switch. Ordinary guarded native focus remains available when no zoom restoration is needed.
 
 Validation: the final release passed all 111 public tests. The UI/native suite passed 170 tests (two existing ignored cases), followed by the final 14-test palette slice covering the added mouse and ranking regressions. Navigation/registry tests passed 12, inventory tests passed eight, and coordinator-action tests passed 86. New real-terminal cases cover linked membership inventory, move/rename identity preservation, session-active-window focus, and refusal before a compatibility zoom hook. Review findings about queued zoom hooks and asynchronous mouse-row replacement were corrected. Typing before inventory completion is covered by a relevance-order regression, with exact labels winning equal-score matches. M-07 is delivered; M-08 and later workspace features remain separate work.
+
+
+## Navigation history integration
+
+The desk records confirmed navigation to a native membership or managed agent. `Alt-Left` and `Alt-Right` traverse Back and Forward; the Go To palette exposes the same actions and Recent entries for keyboard or mouse use. The first visit captures the requesting client's actual current membership through `list-clients`, including duplicate window links. History actions never start a provider, submit a prompt or replay input.
+
+The timeline holds at most 32 entries and 3072 serialized bytes. A separate bounded index order tracks actual recent use, so Back/Forward updates Recents without destroying the forward branch. A new destination after Back removes the unused forward branch. Native locators retain boot/session/window/link/pane/generation; agent locators retain endpoint identity, boot/pane/generation/run. Missing native memberships and local runs that no longer match a fresh inventory are skipped before dispatch. Once focus is attempted, a refused or unknown result stops traversal rather than trying another effect.
+
+Stable terminal profiles keep the history in the existing operation store's UI JSON. Compact sidebars and terminals without a stable profile keep only the current desk's memory. Desk fields and navigation history merge in an immediate transaction that rereads the latest row, preserves unrelated keys and the separate saved-view column, and enforces the existing 4096-byte total limit. Corrupt state and revision conflicts refuse writes without replacing it.
+
+A navigation operation holds the desk's history guard from before focus through its confirmed receipt and save. It reads the expected durable revision before focus; another desk's intervening save causes a visible save failure without repeating the navigation. Failed persistence does not turn a completed focus into a retry. A subsequent operation reloads the durable revision. Recents are snapshotted when the palette opens, so background saves do not move the selected row.
+
+Validation: the public gate passed 113 tests. The navigation filter passed 24 Rust tests, preference tests passed 11, and the UI/native suite passed 176 (two existing ignored cases). A subsequent saved-scroll correction passed all nine client-view unit tests: restored scrolling now waits for populated viewport measurement instead of using the empty frame's one-row height. The final warning-free release passed five native navigation/history cases and three existing client-view PTY cases. They cover reconnection, Back/Forward, closed-work skipping, a replacement process in the same PTY, filter/selection restoration, exit-time saving and unstable profiles. A receipt-wait race in the replacement-process test was corrected to wait for its exact destination; that case then passed five consecutive development runs. M-08 is delivered.

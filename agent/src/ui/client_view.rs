@@ -273,7 +273,10 @@ impl ClientView {
             return;
         };
         app.list_scroll = restored.scroll;
-        app.reveal_selection();
+        // The empty opening frame may have measured a one-row page. Let
+        // draw_list measure the populated viewport before revealing the
+        // restored selection, or a saved zero scroll jumps to that row.
+        app.list_page = 0;
         app.dirty = true;
         self.seen = UiState::of(app);
         self.touched = false;
@@ -398,6 +401,18 @@ impl ClientView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_scroll_waits_for_populated_viewport_measurement() {
+        let mut view = view();
+        view.restored = Some(state(Filter::Attention, Some("second"), 0));
+        let mut app = App::new(false, Language::English, super::super::model::Theme::Dark);
+        app.list_page = 1; // Empty frame before the first agent snapshot.
+        app.list_scroll = 1;
+        view.rows_shown(&mut app, true);
+        assert_eq!(app.list_scroll, 0);
+        assert_eq!(app.list_page, 0);
+    }
 
     fn state(filter: Filter, selected: Option<&str>, scroll: usize) -> UiState {
         UiState {
