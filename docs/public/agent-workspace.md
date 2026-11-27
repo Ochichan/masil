@@ -1,0 +1,86 @@
+# Agent Workspace implementation
+
+This work implements the approved 44-feature workspace plan. The native terminal and provider UI remain the execution surface. Changes ship in tested, reviewable commits. This ledger records delivered behavior, not merely available helper functions.
+
+## Product contracts
+
+- Last-work restoration defaults on, with a persistent settings opt-out and a layout-only mode. Explicit commands, control clients, `-f`, and core-only installations retain their native behavior.
+- A live server is reattached; a cold server restores supported native conversations through one durable launch authority. Unknown outcomes are reconciled before retry.
+- Failed restore targets retain native references across autosaves. Shutdown and hibernation do not mean permanent task deletion.
+- Composer drafts and queued prompts never send automatically on restore.
+- Remote connectivity remains opt-in. Reconnection does not start remote daemons or steal focus/input ownership.
+- Dictation and hibernation default off. Unsupported capabilities explain their limitations.
+
+## Delivery sequence
+
+- [ ] W00 기준 동작·공개 회귀 테스트
+- [ ] W01 상태 소유권·식별자·설정 계약
+- [ ] W02 자동 저장·저장본 관리
+- [ ] W03 자동 복원·부분 실패 복구
+- [ ] W04 통합 탐색·개인 작업 화면
+- [ ] W05 초안·큐·프리셋
+- [ ] W06 시작·배치·worktree 준비
+- [ ] W07 상태·요청함·알림·복귀 요약
+- [ ] W08 첨부·복사·검색·입력 편의
+- [ ] W09 변경 검토·피드백·파일 복구
+- [ ] W10 작업 관계·실패 반복 억제
+- [ ] W11 호스트·재접속·모바일·다중 client
+- [ ] W12 설정·테마·음성·절전
+- [ ] W13 통합 검증·호환성·배포
+
+## Feature acceptance ledger
+
+`pending` means not yet delivered; existing implementation is reused where it satisfies the approved acceptance conditions.
+
+| ID | Feature | Package | Status | Validation / commit |
+|---|---|---|---|---|
+| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | pending | — |
+| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | pending | — |
+| M-03 | 복원 범위·제외 대상 설정 | W01 | pending | — |
+| M-04 | 복원 결과와 실패 항목만 재시도 | W03 | pending | — |
+| M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
+| M-06 | 에이전트 대화 이력 찾아 재개 | W04 | pending | — |
+| M-07 | 통합 Go To | W04 | pending | — |
+| M-08 | 최근 작업·뒤로/앞으로 | W04 | pending | — |
+| M-09 | 프로젝트·worktree 묶음과 고정 | W04 | pending | — |
+| M-10 | 사용자·기기별 보기 유지 | W04 | pending | — |
+| M-11 | 응답 필요한 에이전트로 바로 이동 | W07 | pending | — |
+| M-12 | 작업 위치가 보이는 제목줄 | W04 | pending | — |
+| M-13 | 작성 중 프롬프트 자동 보존 | W05 | pending | — |
+| M-14 | 편집 가능한 후속 프롬프트 대기열 | W05 | pending | — |
+| M-15 | 자주 쓰는 지시·명령 프리셋 | W05 | pending | — |
+| M-16 | 파일·이미지 첨부와 원격 경로 처리 | W08 | pending | — |
+| M-17 | 최근 출력·선택 영역을 문맥으로 복사 | W08 | pending | — |
+| M-18 | 스크롤백 검색·외부 편집기 열기 | W08 | pending | — |
+| M-19 | 상태 근거와 마지막 갱신 표시 | W07 | pending | — |
+| M-20 | 통합 인박스의 읽음·다시 확인 | W07 | pending | — |
+| M-21 | 조용한 알림과 정확한 작업 이동 | W07 | pending | — |
+| M-22 | 자리 비운 동안의 변경 요약 | W07 | pending | — |
+| M-23 | 지원하지 않는 동작의 이유·해결 안내 | W07 | pending | — |
+| M-24 | 에이전트 첫 설정·진단 안내 | W06 | pending | — |
+| M-25 | 이름 있는 에이전트 실행 프리셋 | W06 | pending | — |
+| M-26 | 프로젝트 작업 배치 템플릿 | W06 | pending | — |
+| M-27 | worktree 생성·기존 작업 열기 | W06 | pending | — |
+| M-28 | 프로젝트 초기화·공유 파일 규칙 | W06 | pending | — |
+| M-29 | 사용하지 않는 작업 정리 미리보기 | W06 | pending | — |
+| M-30 | 터미널 안 변경 파일·diff 확인 | W09 | pending | — |
+| M-31 | 파일·줄을 지정한 검토 피드백 | W09 | pending | — |
+| M-32 | 작업 전 체크포인트·파일별 복원 | W09 | pending | — |
+| M-33 | 부모·검토자·작업 의존 관계 | W10 | pending | — |
+| M-34 | 반복 실패 재시도 차단 | W10 | pending | — |
+| M-35 | 저장한 호스트를 한 목록에서 보기 | W11 | pending | — |
+| M-36 | 호스트별 독립 재접속·상태 복구 | W11 | pending | — |
+| M-37 | 폰 알림에서 해당 에이전트로 | W11 | pending | — |
+| M-38 | 여러 client의 보기·입력 충돌 조정 | W11 | pending | — |
+| M-39 | 검색되는 설정·바로 반영 | W12 | pending | — |
+| M-40 | 읽기 쉬운 상태·자동 테마·정보 밀도 | W12 | pending | — |
+| M-41 | 한국어 IME·prefix 입력 보정 | W08 | pending | — |
+| M-42 | 검색되는 키 도움말·마우스 동등 조작 | W08 | pending | — |
+| M-43 | 음성으로 초안 작성 | W12 | pending | — |
+| M-44 | 유휴 에이전트 선택적 휴면 | W12 | pending | — |
+
+## Verification
+
+Baseline commit: `4a07fabdc17616874c79eaf6e2d5eb0734e74cc5`.
+
+Public regressions run with `make test-ci`. Rust changes also run the relevant inline tests. Mobile changes run `npm --prefix mobile run typecheck` and `npm --prefix mobile test`; wire/relay changes run `make test-relay`. Full local tests require the baseline/benchmark environment described by the Makefile.
