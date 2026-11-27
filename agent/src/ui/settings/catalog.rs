@@ -1,6 +1,7 @@
 //! Settings shown by `masil-agent settings`. Each entry saves one `@masil-*`
 //! choice that the built-in UI layer (core/masil-ui-layer.conf) reads.
 
+use crate::session::policy::{self, ExclusionKind};
 use crate::ui::model::Language;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +73,7 @@ impl Choice {
 pub(crate) enum Kind {
     Choices(&'static [Choice]),
     Number { min: u32, max: u32, step: u32 },
+    ExclusionList(ExclusionKind),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +114,7 @@ impl Setting {
             Kind::Number { min, max, step } => value
                 .parse::<u32>()
                 .is_ok_and(|number| (min..=max).contains(&number) && (number - min) % step == 0),
+            Kind::ExclusionList(kind) => policy::exclusion_list(Some(value), kind).is_ok(),
         }
     }
 }
@@ -344,6 +347,30 @@ pub(crate) const SETTINGS: &[Setting] = &[
         ko: "다음 시작 때 복원",
         help_en: "At the next masil start, restore nothing, only the saved layout, or the layout and supported agent conversations.",
         help_ko: "다음에 masil을 시작할 때 아무것도 복원하지 않거나, 저장한 레이아웃만 복원하거나, 레이아웃과 지원하는 에이전트 대화를 함께 복원합니다.",
+    },
+    Setting {
+        key: policy::EXCLUDE_PROJECTS_KEY,
+        default: "[]",
+        kind: Kind::ExclusionList(ExclusionKind::Projects),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Projects excluded from agent restore",
+        ko: "에이전트 복원에서 제외할 프로젝트",
+        help_en: "From the next start or restore retry, native agents in these absolute directories and their descendants are not resumed. Running agents are not stopped; layout and ordinary shells remain.",
+        help_ko: "다음 시작 또는 복원 재시도부터 이 절대 경로와 하위 경로의 네이티브 에이전트를 다시 시작하지 않습니다. 실행 중인 에이전트는 종료하지 않으며 레이아웃과 일반 셸은 그대로 둡니다.",
+    },
+    Setting {
+        key: policy::EXCLUDE_AGENTS_KEY,
+        default: "[]",
+        kind: Kind::ExclusionList(ExclusionKind::Agents),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Agent names excluded from restore",
+        ko: "복원에서 제외할 에이전트 이름",
+        help_en: "From the next start or restore retry, native agents with these exact names are not resumed. Running agents are not stopped; layout and ordinary shells remain.",
+        help_ko: "다음 시작 또는 복원 재시도부터 이름이 정확히 일치하는 네이티브 에이전트를 다시 시작하지 않습니다. 실행 중인 에이전트는 종료하지 않으며 레이아웃과 일반 셸은 그대로 둡니다.",
     },
     Setting {
         key: "@masil-session-autosave",

@@ -94,6 +94,32 @@ class SessionStorage(unittest.TestCase):
             server.run('set-option', '-g', '@masil-session-autosave', 'on')
             self.assertEqual(self.command(server, home, 'save', '--auto')['stage'], 'saved')
 
+    def test_restore_exclusion_settings_persist_literal_json_and_clear_explicitly(self):
+        with ProductServer(MASIL) as server:
+            entries = [str(server.path / '프로젝트 "quoted" and \'single\' ; #{session_name} $HOME')]
+            key = '@masil-restore-exclude-projects'
+            def settings(value):
+                return subprocess.run(
+                    [str(AGENT), 'settings', '--socket', str(server.socket), '--set', key, value],
+                    env=server.env, text=True, capture_output=True, timeout=10)
+            result = settings(json.dumps(entries, ensure_ascii=False))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.command(server, server.path, 'policy')['exclude_projects'], entries)
+            for invalid in ['', '["relative"]', '["~/project"]', 'null']:
+                result = settings(invalid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.command(server, server.path, 'policy')['exclude_projects'], entries)
+            server.run('set-option', '-g', '@masil-session-autosave', 'off')
+            server.run('kill-server')
+            server.run('new-session', '-d', '-s', 'restarted', '/bin/sh')
+            self.assertEqual(self.command(server, server.path, 'policy')['exclude_projects'], entries)
+            self.assertEqual(settings('[]').returncode, 0)
+            server.run('kill-server')
+            server.run('new-session', '-d', '-s', 'cleared', '/bin/sh')
+            policy = self.command(server, server.path, 'policy')
+            self.assertEqual(policy['exclude_projects'], [])
+            self.assertEqual(policy['exclude_agents'], [])
+
     def command(self, server, home, *args, check=True):
         env = dict(server.env, HOME=str(home))
         result = subprocess.run(

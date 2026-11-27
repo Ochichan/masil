@@ -230,6 +230,7 @@ pub(super) fn resume_slot(
         .native
         .as_ref()
         .ok_or("this slot has no structured native session; restore its layout only")?;
+    policy::Exclusions::read(server)?;
     let placement = RestorePlacement {
         pane_id: pane_id.to_owned(),
         pty_generation: generation.to_owned(),
@@ -258,6 +259,12 @@ pub(super) fn resume_slot(
             )
             .await?;
         drop(storage_guard);
+        // Re-read immediately before native admission. A policy hold is not a
+        // failed launch and must not overwrite an existing receipt/run. The
+        // pending claim still pins the original reference for future recovery.
+        if let Some(reason) = policy::Exclusions::read(server)?.reason(&pane.cwd, &native.name) {
+            return Ok(json!({"stage":"excluded","reason":reason,"index":index}));
+        }
         let result = manager
             .start_restored_in_pane(
                 &native.name,

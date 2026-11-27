@@ -92,6 +92,9 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
     {
         return Ok(json!({"stage":"disabled"}));
     }
+    // Reject invalid explicit exclusions before creating any layout or claims.
+    // Each launch reads them again, so edits during startup also take effect.
+    policy::Exclusions::read(server)?;
     let storage_guard =
         recovery::storage_lock(socket)?.ok_or("workspace storage is busy; startup has not run")?;
     let boot = masil(server, &["display-message", "-p", "#{masil_core_boot_id}"])?;
@@ -187,6 +190,7 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
     drop(storage_guard);
     let mut failed = report.errors.len();
     let mut resumed = 0;
+    let mut excluded = Vec::new();
     for (index, pane, generation) in &report.reservations {
         if mode != policy::RestoreMode::Agents {
             continue;
@@ -199,6 +203,9 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
                 ) =>
             {
                 resumed += 1
+            }
+            Ok(outcome) if outcome["stage"] == "excluded" => {
+                excluded.push(json!({"index":index,"reason":outcome["reason"]}));
             }
             Ok(outcome) => {
                 failed += 1;
@@ -237,10 +244,12 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
     });
     let result = match id {
         Some(id) => json!({"stage":"restored","session_id":id.trim(),"snapshot":name,
-            "resumed":resumed,"failed":failed,"layout_complete":layout_complete}),
+            "resumed":resumed,"failed":failed,"excluded":excluded.len(),
+            "layout_complete":layout_complete}),
         None => json!({"stage":"failed","snapshot":name,"failed":failed}),
     };
     let mut detail = result.clone();
+    detail["excluded_slots"] = json!(excluded.iter().take(32).collect::<Vec<_>>());
     detail["errors"] = json!(
         report
             .errors

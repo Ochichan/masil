@@ -198,7 +198,7 @@ impl Saved {
         }
     }
 
-    fn set_quoted(&mut self, key: &str, value: &str) {
+    pub(crate) fn set_quoted(&mut self, key: &str, value: &str) {
         self.set(key, &crate::native_ui::tmux_quote(value));
     }
 
@@ -404,6 +404,14 @@ pub(crate) fn load(path: &Path) -> Result<Saved, String> {
 
 /// Writes settings.conf privately through a temporary file and rename.
 pub(crate) fn save(path: &Path, saved: &Saved) -> Result<(), String> {
+    // Quoting can expand a valid JSON list substantially. Never publish a
+    // file that our own reader will refuse, including unrelated user lines.
+    let rendered = saved.render();
+    if rendered.len() as u64 > MAX_BYTES {
+        return Err(
+            "settings exceed the 64 KiB file limit; shorten the lists to persist changes".into(),
+        );
+    }
     let directory = path.parent().ok_or("settings path has no directory")?;
     fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     if let Ok(metadata) = fs::symlink_metadata(path)
@@ -420,7 +428,7 @@ pub(crate) fn save(path: &Path, saved: &Saved) -> Result<(), String> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)
             .map_err(|error| error.to_string())?;
-        file.write_all(saved.render().as_bytes())
+        file.write_all(rendered.as_bytes())
             .map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
@@ -591,6 +599,33 @@ mod tests {
             format!(
                 "{HEADER}\n# mine\nset -g @masil-session-restore off\nset -g @masil-theme light\nbind x kill-pane\nset -g @masil-session-autosave off\n"
             )
+        );
+    }
+
+    #[test]
+    fn exclusion_json_is_tmux_quoted_and_round_trips_exactly() {
+        let key = "@masil-restore-exclude-projects";
+        let value = r#"["/tmp/a b","/tmp/project's files","/tmp/[quoted], path"]"#;
+        let mut saved = Saved::parse("# mine\nset -g @masil-internal-marker on\n");
+        saved.set_quoted(key, value);
+        let rendered = saved.render();
+        assert!(rendered.contains("set -g @masil-internal-marker on\n"));
+        assert!(
+            saved
+                .get(key)
+                .is_some_and(|stored| stored.starts_with('\'') && stored.ends_with('\''))
+        );
+        assert_eq!(
+            Saved::parse(&rendered).get_value(key).as_deref(),
+            Some(value)
+        );
+
+        saved.set_quoted(key, "[]");
+        assert_eq!(saved.get_value(key).as_deref(), Some("[]"));
+        assert!(
+            saved
+                .render()
+                .contains("set -g @masil-restore-exclude-projects '[]'\n")
         );
     }
 
@@ -1024,5 +1059,34 @@ mod tests {
         assert!(load(&link).is_err());
         assert!(save(&link, &saved).is_err());
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn expanded_exclusions_cannot_publish_an_unreadable_settings_file() {
+        let directory =
+            std::env::temp_dir().join(format!("masil-settings-size-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let value = serde_json::to_string(&vec![format!("/{}", "'".repeat(3000)); 3]).unwrap();
+        let mut saved = Saved::parse("# user note\nset -g @masil-theme dark\n");
+        saved.set_quoted("@masil-restore-exclude-projects", &value);
+        save(&path, &saved).unwrap();
+        let previous = fs::read(&path).unwrap();
+        saved.set_quoted("@masil-restore-exclude-agents", &value);
+        assert!(saved.render().len() as u64 > MAX_BYTES);
+        assert!(save(&path, &saved).unwrap_err().contains("64 KiB"));
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        let mut readable = load(&path).unwrap();
+        readable.set_quoted("@masil-restore-exclude-projects", "[]");
+        save(&path, &readable).unwrap();
+        assert_eq!(
+            load(&path)
+                .unwrap()
+                .get_value("@masil-restore-exclude-projects")
+                .as_deref(),
+            Some("[]")
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("# user note"));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

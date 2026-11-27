@@ -20,11 +20,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use server::{Outcome, Server};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// How long after an Enter or click on Reset the next one does not count
 /// yet. It is longer than the delay before a held key starts to repeat, and
@@ -40,6 +41,7 @@ enum Hit {
     Row(usize),
     Value(usize, String),
     Step(usize, i64),
+    EditList(usize),
     /// The Reset row's button.
     Reset(usize),
     PluginTheme(usize, String),
@@ -48,6 +50,9 @@ enum Hit {
     PluginReload(usize),
     ScrollTrack,
     ScrollThumb,
+    EditorText,
+    EditorSave,
+    EditorCancel,
     Close,
 }
 
@@ -67,6 +72,17 @@ enum Row {
     PluginPanels,
     PluginItem(usize),
     PluginReload,
+}
+
+struct ListEditor {
+    setting: &'static Setting,
+    text: String,
+    cursor: usize,
+    scroll: usize,
+    horizontal: usize,
+    follow_cursor: bool,
+    text_rect: Rect,
+    error: Option<String>,
 }
 
 struct App {
@@ -95,6 +111,7 @@ struct App {
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    editor: Option<ListEditor>,
     dirty: bool,
     quit: bool,
 }
@@ -131,6 +148,7 @@ impl App {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            editor: None,
             dirty: true,
             quit: false,
         };
@@ -237,6 +255,17 @@ impl App {
                 Tone::Good,
                 format!("{} {what}", text(language, "Applied:", "적용됨:")),
             ),
+            Outcome::SavedForNextStart => (
+                Tone::Good,
+                format!(
+                    "{} {what}",
+                    text(
+                        language,
+                        "Saved for the next start or restore retry:",
+                        "다음 시작 또는 복원 재시도를 위해 저장함:"
+                    )
+                ),
+            ),
             Outcome::Hidden(scope) => (
                 Tone::Warn,
                 match (language, scope) {
@@ -302,9 +331,155 @@ impl App {
                     choice.label(self.language).to_owned()
                 }),
             Kind::Number { .. } => value.clone(),
+            Kind::ExclusionList(kind) => crate::session::policy::exclusion_list(Some(&value), kind)
+                .map(|entries| match self.language {
+                    Language::English => format!("{} entries", entries.len()),
+                    Language::Korean => format!("{}개 항목", entries.len()),
+                })
+                .unwrap_or(value.clone()),
         };
         let what = format!("{} → {label}", setting.label(self.language));
         self.receipt(outcome, what);
+    }
+
+    fn open_list_editor(&mut self, setting: &'static Setting) {
+        let Kind::ExclusionList(kind) = setting.kind else {
+            return;
+        };
+        let value = self
+            .values
+            .get(setting.key)
+            .map_or(setting.default, String::as_str);
+        let (text, error) = match crate::session::policy::exclusion_list(Some(value), kind) {
+            Ok(entries) => (entries.join("\n"), None),
+            Err(error) => (
+                String::new(),
+                Some(match self.language {
+                    Language::English => {
+                        format!("The saved value is invalid. Replace it and Save. {error}")
+                    }
+                    Language::Korean => {
+                        format!("저장된 값이 올바르지 않습니다. 새로 입력하고 저장하세요. {error}")
+                    }
+                }),
+            ),
+        };
+        let cursor = text.len();
+        self.editor = Some(ListEditor {
+            setting,
+            text,
+            cursor,
+            scroll: 0,
+            horizontal: 0,
+            follow_cursor: true,
+            text_rect: Rect::default(),
+            error,
+        });
+        self.hover = None;
+        self.pressed = None;
+    }
+
+    fn save_list_editor(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let setting = editor.setting;
+        let Kind::ExclusionList(kind) = setting.kind else {
+            return;
+        };
+        let value = match exclusion_json(&editor.text, kind) {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.error = Some(error);
+                }
+                return;
+            }
+        };
+        if !setting.accepts(&value) {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.error = Some("invalid exclusion list".to_owned());
+            }
+            return;
+        }
+        self.editor = None;
+        self.choose(setting, value);
+    }
+
+    fn editor_insert(&mut self, value: &str) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let value = value.replace("\r\n", "\n").replace('\r', "\n");
+        editor.text.insert_str(editor.cursor, &value);
+        editor.cursor += value.len();
+        editor.error = None;
+        editor.follow_cursor = true;
+    }
+
+    fn editor_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.editor = None;
+            self.pressed = None;
+            return;
+        }
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.save_list_editor();
+            return;
+        }
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        editor.follow_cursor = true;
+        match key.code {
+            KeyCode::Enter => {
+                editor.text.insert(editor.cursor, '\n');
+                editor.cursor += 1;
+                editor.error = None;
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+            {
+                editor.text.insert(editor.cursor, character);
+                editor.cursor += character.len_utf8();
+                editor.error = None;
+            }
+            KeyCode::Backspace => {
+                if let Some(previous) = previous_boundary(&editor.text, editor.cursor) {
+                    editor.text.replace_range(previous..editor.cursor, "");
+                    editor.cursor = previous;
+                    editor.error = None;
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(next) = next_boundary(&editor.text, editor.cursor) {
+                    editor.text.replace_range(editor.cursor..next, "");
+                    editor.error = None;
+                }
+            }
+            KeyCode::Left => {
+                if let Some(previous) = previous_boundary(&editor.text, editor.cursor) {
+                    editor.cursor = previous;
+                }
+            }
+            KeyCode::Right => {
+                if let Some(next) = next_boundary(&editor.text, editor.cursor) {
+                    editor.cursor = next;
+                }
+            }
+            KeyCode::Home => editor.cursor = line_start(&editor.text, editor.cursor),
+            KeyCode::End => editor.cursor = line_end(&editor.text, editor.cursor),
+            KeyCode::Up => editor.cursor = vertical_cursor(&editor.text, editor.cursor, -1),
+            KeyCode::Down => editor.cursor = vertical_cursor(&editor.text, editor.cursor, 1),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                editor.text.clear();
+                editor.cursor = 0;
+                editor.error = None;
+            }
+            _ => {}
+        }
     }
 
     fn choose_plugin_theme(&mut self, theme_id: &str) {
@@ -463,9 +638,17 @@ impl App {
         match event {
             Event::Key(key) => {
                 if key.kind != KeyEventKind::Release {
-                    self.key(key, now);
+                    if self.editor.is_some() {
+                        self.editor_key(key);
+                    } else {
+                        self.key(key, now);
+                    }
                     self.dirty = true;
                 }
+            }
+            Event::Paste(value) if self.editor.is_some() => {
+                self.editor_insert(&value);
+                self.dirty = true;
             }
             Event::Mouse(mouse) => self.mouse(mouse, now),
             Event::Resize(..) => {
@@ -507,6 +690,7 @@ impl App {
                             .clamp(i64::from(min), i64::from(max))
                             .to_string()
                     }
+                    Kind::ExclusionList(_) => return,
                 };
                 if next != current {
                     self.choose(setting, next);
@@ -621,7 +805,15 @@ impl App {
                     self.shift(row, delta);
                 }
             }
+            Hit::EditList(index) => {
+                self.row = index;
+                self.focus = Focus::Rows;
+                if let Some(Row::Setting(setting)) = rows.get(index).copied() {
+                    self.open_list_editor(setting);
+                }
+            }
             Hit::ScrollTrack | Hit::ScrollThumb => {}
+            Hit::EditorText | Hit::EditorSave | Hit::EditorCancel => {}
             Hit::Close => self.quit = true,
         }
     }
@@ -704,6 +896,11 @@ impl App {
                             self.open_plugin_panel(&pid, &pan_id, &title);
                         }
                     }
+                    Some(Row::Setting(setting))
+                        if matches!(setting.kind, Kind::ExclusionList(_)) =>
+                    {
+                        self.open_list_editor(setting);
+                    }
                     _ => {}
                 },
             },
@@ -745,6 +942,10 @@ impl App {
     }
 
     fn mouse(&mut self, mouse: MouseEvent, now: Instant) {
+        if self.editor.is_some() {
+            self.editor_mouse(mouse);
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Moved => {
                 self.dragging_scroll = false;
@@ -830,6 +1031,58 @@ impl App {
             MouseEventKind::ScrollUp => {
                 self.scroll = self.scroll.saturating_sub(2);
                 self.reset_armed = None;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn editor_mouse(&mut self, mouse: MouseEvent) {
+        let hit = self.hit_at(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                if self.hover != hit {
+                    self.hover = hit;
+                    self.dirty = true;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = hit.clone();
+                if hit == Some(Hit::EditorText)
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    let row = mouse.row.saturating_sub(editor.text_rect.y) as usize + editor.scroll;
+                    let column = mouse.column.saturating_sub(editor.text_rect.x) as usize
+                        + editor.horizontal;
+                    editor.cursor = cursor_for_point(&editor.text, row, column);
+                    editor.error = None;
+                    editor.follow_cursor = true;
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let pressed = self.pressed.take();
+                if pressed == hit {
+                    match hit {
+                        Some(Hit::EditorSave) => self.save_list_editor(),
+                        Some(Hit::EditorCancel) => self.editor = None,
+                        _ => {}
+                    }
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::ScrollDown => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.scroll = editor.scroll.saturating_add(2);
+                    editor.follow_cursor = false;
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::ScrollUp => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.scroll = editor.scroll.saturating_sub(2);
+                    editor.follow_cursor = false;
+                }
                 self.dirty = true;
             }
             _ => {}
@@ -1060,6 +1313,157 @@ impl App {
             )
         };
         self.draw_rows(frame, panel, palette);
+        if self.editor.is_some() {
+            self.draw_list_editor(frame, area, palette);
+        }
+    }
+
+    fn draw_list_editor(&mut self, frame: &mut Frame, area: Rect, palette: Palette) {
+        let margin = u16::from(area.width >= 36 && area.height >= 14) * 2;
+        let width = area.width.saturating_sub(margin * 2).min(92).max(1);
+        let height = area.height.saturating_sub(margin * 2).min(24).max(1);
+        let dialog = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(Clear, dialog);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(palette.accent))
+                .style(Style::default().bg(palette.panel)),
+            dialog,
+        );
+        let inner = inset(dialog, 1);
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let title = editor.setting.label(self.language).to_owned();
+        let instruction = text(
+            self.language,
+            "One entry per line. Enter adds a line. Ctrl+S saves; Esc cancels.",
+            "한 줄에 하나씩 입력합니다. Enter는 줄 추가, Ctrl+S는 저장, Esc는 취소입니다.",
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(&title, inner.width as usize)).style(
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize(instruction, inner.width as usize))
+                .style(palette.muted_style()),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+
+        let controls_y = inner.bottom().saturating_sub(1);
+        let error_y = controls_y.saturating_sub(2);
+        let text_top = inner.y + 2;
+        let text_height = error_y.saturating_sub(text_top).max(1);
+        let text_box = Rect::new(inner.x, text_top, inner.width, text_height);
+        let text_inner = inset(text_box, 1);
+        editor.text_rect = text_inner;
+        let (cursor_line, cursor_column) = cursor_line_column(&editor.text, editor.cursor);
+        if editor.follow_cursor {
+            if cursor_line < editor.scroll {
+                editor.scroll = cursor_line;
+            } else if cursor_line >= editor.scroll + text_inner.height as usize {
+                editor.scroll = cursor_line + 1 - text_inner.height as usize;
+            }
+        }
+        let lines = editor.text.split('\n').collect::<Vec<_>>();
+        let max_scroll = lines.len().saturating_sub(text_inner.height as usize);
+        editor.scroll = editor.scroll.min(max_scroll);
+        if cursor_column < editor.horizontal {
+            editor.horizontal = cursor_column;
+        } else if cursor_column >= editor.horizontal + text_inner.width as usize {
+            editor.horizontal = cursor_column + 1 - text_inner.width as usize;
+        }
+        let visible = lines
+            .iter()
+            .skip(editor.scroll)
+            .take(text_inner.height as usize)
+            .map(|line| {
+                clip(
+                    &skip_cells(line, editor.horizontal),
+                    text_inner.width as usize,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        frame.render_widget(
+            Paragraph::new(visible)
+                .style(Style::default().fg(palette.text))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(palette.track))
+                        .style(Style::default().bg(palette.canvas)),
+                ),
+            text_box,
+        );
+        if cursor_line >= editor.scroll && cursor_line < editor.scroll + text_inner.height as usize
+        {
+            let x = text_inner.x
+                + (cursor_column.saturating_sub(editor.horizontal) as u16)
+                    .min(text_inner.width.saturating_sub(1));
+            let y = text_inner.y + (cursor_line - editor.scroll) as u16;
+            frame.set_cursor_position((x, y));
+        }
+
+        if let Some(error) = &editor.error {
+            let message = wrap_rows(error, inner.width as usize, 2).join("\n");
+            frame.render_widget(
+                Paragraph::new(message).style(Style::default().fg(palette.warning)),
+                Rect::new(inner.x, error_y, inner.width, 2),
+            );
+        } else {
+            let note = match editor.setting.kind {
+                Kind::ExclusionList(crate::session::policy::ExclusionKind::Projects) => text(
+                    self.language,
+                    "Absolute directories only. Descendants match too. ~ is not expanded.",
+                    "절대 경로만 입력하세요. 하위 경로도 제외하며 ~는 확장하지 않습니다.",
+                ),
+                Kind::ExclusionList(crate::session::policy::ExclusionKind::Agents) => text(
+                    self.language,
+                    "Agent names must match exactly.",
+                    "에이전트 이름이 정확히 일치해야 합니다.",
+                ),
+                _ => "",
+            };
+            frame.render_widget(
+                Paragraph::new(ellipsize(note, inner.width as usize)).style(palette.muted_style()),
+                Rect::new(inner.x, error_y, inner.width, 1),
+            );
+        }
+
+        self.push_hit(text_inner, dialog, Hit::EditorText);
+        let save = text(self.language, "Save", "저장");
+        let cancel = text(self.language, "Cancel", "취소");
+        let save_width = self.chip(
+            frame,
+            inner.x,
+            controls_y,
+            save,
+            Hit::EditorSave,
+            false,
+            inner,
+            palette,
+        );
+        self.chip(
+            frame,
+            inner.x + save_width + 1,
+            controls_y,
+            cancel,
+            Hit::EditorCancel,
+            false,
+            inner,
+            palette,
+        );
     }
 
     fn block(&self, title: &str, focused: bool, palette: Palette) -> Block<'static> {
@@ -1429,25 +1833,42 @@ impl App {
     fn row_chips(&self, row: Row, index: usize) -> Vec<(String, Hit, bool)> {
         let language = self.language;
         match row {
-            Row::Setting(setting) => {
-                let Kind::Choices(choices) = setting.kind else {
-                    return Vec::new();
-                };
-                let current = self
-                    .values
-                    .get(setting.key)
-                    .map_or(setting.default, String::as_str);
-                choices
-                    .iter()
-                    .map(|choice| {
-                        (
-                            choice.label(language).to_owned(),
-                            Hit::Value(index, choice.value.to_owned()),
-                            choice.value == current,
-                        )
-                    })
-                    .collect()
-            }
+            Row::Setting(setting) => match setting.kind {
+                Kind::Choices(choices) => {
+                    let current = self
+                        .values
+                        .get(setting.key)
+                        .map_or(setting.default, String::as_str);
+                    choices
+                        .iter()
+                        .map(|choice| {
+                            (
+                                choice.label(language).to_owned(),
+                                Hit::Value(index, choice.value.to_owned()),
+                                choice.value == current,
+                            )
+                        })
+                        .collect()
+                }
+                Kind::ExclusionList(kind) => {
+                    let current = self
+                        .values
+                        .get(setting.key)
+                        .map_or(setting.default, String::as_str);
+                    let count = crate::session::policy::exclusion_list(Some(current), kind)
+                        .map(|entries| entries.len());
+                    let label = match (language, count) {
+                        (Language::English, Ok(0)) => "Edit empty list".to_owned(),
+                        (Language::English, Ok(count)) => format!("Edit {count} entries"),
+                        (Language::Korean, Ok(0)) => "빈 목록 편집".to_owned(),
+                        (Language::Korean, Ok(count)) => format!("{count}개 항목 편집"),
+                        (Language::English, Err(_)) => "Repair invalid list".to_owned(),
+                        (Language::Korean, Err(_)) => "잘못된 목록 고치기".to_owned(),
+                    };
+                    vec![(label, Hit::EditList(index), false)]
+                }
+                Kind::Number { .. } => Vec::new(),
+            },
             Row::Layer => [("on", "On", "켜기"), ("off", "Off", "끄기")]
                 .into_iter()
                 .map(|(value, en, ko)| {
@@ -1618,6 +2039,112 @@ impl App {
             }
         }
     }
+}
+
+fn previous_boundary(text: &str, cursor: usize) -> Option<usize> {
+    text[..cursor]
+        .grapheme_indices(true)
+        .next_back()
+        .map(|(index, _)| index)
+}
+
+fn exclusion_json(
+    text: &str,
+    kind: crate::session::policy::ExclusionKind,
+) -> Result<String, String> {
+    let entries = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').map(str::to_owned).collect()
+    };
+    let value = serde_json::to_string(&entries).expect("strings always serialize");
+    crate::session::policy::exclusion_list(Some(&value), kind)?;
+    Ok(value)
+}
+
+fn next_boundary(text: &str, cursor: usize) -> Option<usize> {
+    text[cursor..]
+        .graphemes(true)
+        .next()
+        .map(|grapheme| cursor + grapheme.len())
+}
+
+fn line_start(text: &str, cursor: usize) -> usize {
+    text[..cursor].rfind('\n').map_or(0, |index| index + 1)
+}
+
+fn line_end(text: &str, cursor: usize) -> usize {
+    text[cursor..]
+        .find('\n')
+        .map_or(text.len(), |index| cursor + index)
+}
+
+fn byte_at_character(text: &str, characters: usize) -> usize {
+    text.grapheme_indices(true)
+        .nth(characters)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+fn vertical_cursor(text: &str, cursor: usize, direction: i8) -> usize {
+    let start = line_start(text, cursor);
+    let character = text[start..cursor].graphemes(true).count();
+    if direction < 0 {
+        if start == 0 {
+            return cursor;
+        }
+        let end = start - 1;
+        let previous = line_start(text, end);
+        previous + byte_at_character(&text[previous..end], character)
+    } else {
+        let end = line_end(text, cursor);
+        if end == text.len() {
+            return cursor;
+        }
+        let next = end + 1;
+        let next_end = line_end(text, next);
+        next + byte_at_character(&text[next..next_end], character)
+    }
+}
+
+fn cursor_line_column(text: &str, cursor: usize) -> (usize, usize) {
+    let start = line_start(text, cursor);
+    (
+        text[..start].bytes().filter(|byte| *byte == b'\n').count(),
+        cell_width(&text[start..cursor]),
+    )
+}
+
+fn cursor_for_point(text: &str, row: usize, column: usize) -> usize {
+    let mut start = 0;
+    let Some(line) = text.split('\n').nth(row) else {
+        return text.len();
+    };
+    for prior in text.split('\n').take(row) {
+        start += prior.len() + 1;
+    }
+    let mut width = 0;
+    for (index, grapheme) in line.grapheme_indices(true) {
+        let next = width + cell_width(grapheme);
+        if next > column {
+            return start + index;
+        }
+        width = next;
+    }
+    start + line.len()
+}
+
+/// Keep the viewport's absolute cell origin. If it cuts a wide grapheme,
+/// pad its remaining cells instead of shifting the next character left.
+/// Mouse coordinates and cursor positions then use the same origin on every row.
+fn skip_cells(text: &str, cells: usize) -> String {
+    let mut width = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if width >= cells {
+            return format!("{}{}", " ".repeat(width - cells), &text[index..]);
+        }
+        width += cell_width(grapheme);
+    }
+    String::new()
 }
 
 /// What a row shows: the value in effect and, when it is not what the saved
@@ -1885,7 +2412,164 @@ mod tests {
                 other => panic!("unexpected workspace row: {other:?}"),
             })
             .collect::<Vec<_>>();
-        assert_eq!(keys, ["@masil-session-restore", "@masil-session-autosave"]);
+        assert_eq!(
+            keys,
+            [
+                "@masil-session-restore",
+                "@masil-restore-exclude-projects",
+                "@masil-restore-exclude-agents",
+                "@masil-session-autosave"
+            ]
+        );
+    }
+
+    #[test]
+    fn exclusion_editor_accepts_unicode_paste_and_validates_each_line() {
+        let projects = catalog::setting("@masil-restore-exclude-projects").unwrap();
+        let mut app = screen();
+        app.open_list_editor(projects);
+        app.event(
+            Event::Paste("/tmp/한 글\r\n/tmp/project's files".to_owned()),
+            Instant::now(),
+        );
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.text, "/tmp/한 글\n/tmp/project's files");
+        assert_eq!(editor.cursor, editor.text.len());
+        assert_eq!(
+            exclusion_json(
+                &editor.text,
+                crate::session::policy::ExclusionKind::Projects
+            )
+            .unwrap(),
+            r#"["/tmp/한 글","/tmp/project's files"]"#
+        );
+
+        app.editor.as_mut().unwrap().text = "relative".to_owned();
+        app.editor.as_mut().unwrap().cursor = "relative".len();
+        app.editor_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(
+            app.editor
+                .as_ref()
+                .and_then(|editor| editor.error.as_ref())
+                .is_some_and(|error| error.contains("absolute"))
+        );
+        app.editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.editor.is_none());
+        assert_eq!(
+            exclusion_json("", crate::session::policy::ExclusionKind::Projects).unwrap(),
+            "[]"
+        );
+    }
+
+    #[test]
+    fn exclusion_editor_moves_and_deletes_on_unicode_boundaries() {
+        let agents = catalog::setting("@masil-restore-exclude-agents").unwrap();
+        let mut app = screen();
+        app.open_list_editor(agents);
+        app.editor_insert("alpha\n한글");
+        app.editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.editor.as_ref().unwrap().cursor, "alpha\n한".len());
+        app.editor_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.editor.as_ref().unwrap().text, "alpha\n글");
+        app.editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.editor.as_ref().unwrap().cursor, 0);
+        app.editor_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.editor.as_ref().unwrap().cursor, "alpha".len());
+        app.editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.editor.as_ref().unwrap().cursor, "alpha\n글".len());
+    }
+
+    #[test]
+    fn exclusion_editor_draws_at_minimum_size_and_mouse_cancel_works() {
+        let projects = catalog::setting("@masil-restore-exclude-projects").unwrap();
+        let mut app = screen();
+        let long = format!("/tmp/{}", "한".repeat(100));
+        app.values
+            .insert(projects.key, serde_json::to_string(&vec![long]).unwrap());
+        app.open_list_editor(projects);
+        let drawn = drawn(&mut app, 30, 10);
+        assert!(drawn.contains("Save"), "{drawn}");
+        let editor = app.editor.as_ref().unwrap();
+        assert!(editor.horizontal > 0);
+        assert!(editor.text_rect.width > 0 && editor.text_rect.height > 0);
+        let (cancel, _) = app
+            .hits
+            .iter()
+            .find(|(_, hit)| *hit == Hit::EditorCancel)
+            .cloned()
+            .unwrap();
+        let mouse = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: cancel.x,
+                row: cancel.y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.event(
+            mouse(MouseEventKind::Down(MouseButton::Left)),
+            Instant::now(),
+        );
+        app.event(mouse(MouseEventKind::Up(MouseButton::Left)), Instant::now());
+        assert!(app.editor.is_none());
+    }
+
+    #[test]
+    fn exclusion_editor_wheel_scroll_is_not_undone_by_drawing() {
+        let agents = catalog::setting("@masil-restore-exclude-agents").unwrap();
+        let mut app = screen();
+        let names = (0..20)
+            .map(|index| format!("agent-{index}"))
+            .collect::<Vec<_>>();
+        app.values
+            .insert(agents.key, serde_json::to_string(&names).unwrap());
+        app.open_list_editor(agents);
+        drawn(&mut app, 50, 14);
+        let at_cursor = app.editor.as_ref().unwrap().scroll;
+        assert!(at_cursor > 2);
+        app.event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Instant::now(),
+        );
+        let scrolled = app.editor.as_ref().unwrap().scroll;
+        assert_eq!(scrolled, at_cursor - 2);
+        drawn(&mut app, 50, 14);
+        assert_eq!(app.editor.as_ref().unwrap().scroll, scrolled);
+    }
+
+    #[test]
+    fn exclusion_editor_horizontal_crop_and_mouse_use_identical_unicode_cells() {
+        assert_eq!(skip_cells("a한글", 2), " 글");
+        assert_eq!(skip_cells("ae\u{301}한글", 3), " 글");
+        let mut app = screen();
+        app.open_list_editor(catalog::setting("@masil-restore-exclude-projects").unwrap());
+        let line = format!("/tmp/{}", "한".repeat(100));
+        app.editor_insert(&line);
+        drawn(&mut app, 30, 10);
+        let editor = app.editor.as_ref().unwrap();
+        let crop = skip_cells(&line, editor.horizontal);
+        let padding = crop.len() - crop.trim_start_matches(' ').len();
+        let expected = cursor_for_point(&line, 0, editor.horizontal + padding);
+        let x = editor.text_rect.x + padding as u16;
+        let y = editor.text_rect.y;
+        app.event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Instant::now(),
+        );
+        assert_eq!(app.editor.as_ref().unwrap().cursor, expected);
+        assert_eq!(&line[expected..], crop.trim_start_matches(' '));
+        assert_eq!(previous_boundary("e\u{301}", 3), Some(0));
+        assert_eq!(next_boundary("e\u{301}", 0), Some(3));
     }
 
     #[test]
@@ -1935,6 +2619,10 @@ mod tests {
         assert_eq!(known[0].0.sections, ["keys"]);
         assert!(known[0].0.accepts(known[0].1) && !known[1].0.accepts(known[1].1));
         assert!(!known[0].0.accepts("yes"));
+        let exclusions = catalog::setting("@masil-restore-exclude-projects").unwrap();
+        assert!(exclusions.accepts(r#"["/tmp/a b","/tmp/project's files"]"#));
+        assert!(!exclusions.accepts(r#"["relative"]"#));
+        assert!(!exclusions.accepts("not JSON"));
     }
 
     /// A screen over a server that does not exist; nothing is read from it.
@@ -1961,6 +2649,7 @@ mod tests {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            editor: None,
             dirty: true,
             quit: false,
         }

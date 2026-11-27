@@ -36,7 +36,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 |---|---|---|---|---|
 | M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration and explicit-close exclusion connected; recovery UI and interrupted-layout completion remain. |
 | M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default saving and teardown fences connected; capacity controls and discovery-limit handling remain. |
-| M-03 | 복원 범위·제외 대상 설정 | W01 | in progress | Off/layout/agents settings applied at startup; target exclusions remain. |
+| M-03 | 복원 범위·제외 대상 설정 | W01 | delivered | Off/layout/agents, project/name exclusions, TUI/CLI persistence; public gate 77, session tests 31, settings tests 35, real PTY save/cancel. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | in progress | Durable reserved-pane retry, startup report and retained failed references; recovery UI remains. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | pending | — |
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | pending | — |
@@ -143,3 +143,21 @@ Every automatically created restore pane writes its source binding from the crea
 Closure tests cover final-session exit, multiple helper batches, shared/grouped links, movement in both directions, moved/swapped link identity, relinking, malformed batches, boot reuse, and a SIGTERM-ignoring helper with a descendant. The public gate passes 71 tests; Rust session tests pass 28 and operation-store tests pass 49. Native compatibility tests also pass. This checkpoint leaves recovery UI, exclusions, retention limits and the remaining 44-feature acceptance work open.
 
 After the final snapshot-link validation change, the rebuilt release passed 11 focused storage/closure tests, including native resume after an earlier shell slot is deleted and guarded agent closure before another snapshot. The latter regression is also included in the public gate. A separate 45-second fault test verified that timeout kills the isolated helper process group before retry.
+
+## Restore exclusions checkpoint
+
+Workspace settings now include project and agent-name exclusion lists. The TUI edits one entry per line with explicit Save/Cancel, keyboard navigation, mouse editing, and Unicode paste. CLI values are JSON string arrays:
+
+```sh
+masil-agent settings --set @masil-restore-exclude-projects '["/absolute/project"]'
+masil-agent settings --set @masil-restore-exclude-agents '["builder"]'
+masil-agent session policy
+```
+
+Projects match the directory and its descendants by path components, including symlink aliases and missing subdirectories. Similar sibling names do not match. Agent names match literally and case-sensitively. `[]` clears a list; `~` is not expanded. Lists allow up to 64 nonempty entries, 4096 bytes per entry and 32768 bytes of JSON. The complete quoted settings file must also remain within its 64 KiB read limit; a refused save preserves the previous readable file and reports that the runtime change was not persisted.
+
+Exclusions apply on the next startup or native restore retry and never stop a running task. Excluded native slots retain their inert panes and original conversation references through autosaves and subsequent restarts. Ordinary shell layout remains. Startup rejects malformed explicit exclusions before creating layout, and each native resume reads them again before launch. Reports count exclusions separately from failures and include bounded slot/reason details. Existing durable receipts are retained when a policy holds a retry.
+
+Independent review identified quoting expansion past the settings limit, wheel scrolling undone by redraw, and wide-character mouse coordinates after horizontal scrolling. Regression tests cover all three corrections. Session Rust tests pass 31 cases; settings tests pass 35. Five integration cases cover retained references, project boundaries, invalid configuration, live-run preservation and quoted persistence. A real PTY check covers mouse opening/cancellation, Korean bracketed paste and keyboard saving.
+
+Final release validation: `make test-ci` passed all 77 public tests. The rebuilt binary also passed the real PTY settings flow. M-03 is delivered; the remaining feature ledger entries retain their existing status.

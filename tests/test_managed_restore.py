@@ -177,6 +177,88 @@ class ManagedRestore(_ManagedAgents):
         self.assertEqual(result['failed'], 0, result)
         self.assertEqual(self.cli('get', 'builder')['cwd'], str(project.resolve()))
 
+    def test_excluded_agent_keeps_native_reference_across_save_and_restart(self):
+        self.start('builder')
+        self.report_session('builder', 'excluded-native-session')
+        self.session_cli('save', '--auto')
+        self.restart_empty_server()
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '["builder"]')
+        result = self.session_cli('startup')
+        self.assertEqual((result['resumed'], result['failed'], result['excluded']), (0, 0, 1))
+        self.assertEqual(self.cli('list')['agents'], [])
+        saved = self.session_cli('save', '--auto')['snapshot']
+        self.assertEqual(self.session_cli('slots', saved)['slots'][0]['native_session_ref'],
+                         'excluded-native-session')
+        self.restart_empty_server()
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '["builder"]')
+        again = self.session_cli('startup')
+        self.assertEqual(again['excluded'], 1, again)
+        self.assertEqual(again['resumed'], 0, again)
+        self.session_cli('save', '--auto')
+        self.restart_empty_server()
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '[]')
+        result = self.session_cli('startup')
+        self.assertEqual((result['resumed'], result['failed'], result['excluded']), (1, 0, 0))
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 4)
+
+    def test_project_exclusion_holds_descendants_but_resumes_sibling_project(self):
+        project = self.server.path / 'project'
+        child = project / 'subdirectory'
+        sibling = self.server.path / 'project-other'
+        child.mkdir(parents=True)
+        sibling.mkdir()
+        for name, cwd in [('builder', child), ('other', sibling)]:
+            self.cli('start', name, 'codex', '--cwd', str(cwd))
+            wait_for(lambda: self.cli('get', name)['state'] == 'idle', 4)
+            self.report_session(name, name + '-native-session')
+        self.session_cli('save', '--auto')
+        panes = self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()
+        self.restart_empty_server()
+        self.server.run('set-option', '-g', '@masil-restore-exclude-projects',
+                        json.dumps([str(project)]))
+        result = self.session_cli('startup')
+        self.assertEqual((result['resumed'], result['failed'], result['excluded']), (1, 0, 1))
+        self.assertEqual([a['name'] for a in self.cli('list')['agents']], ['other'])
+        self.assertEqual(len(self.server.text('list-panes', '-a').splitlines()), len(panes))
+        report = json.loads(self.server.text('show-options', '-gv', '@masil-workspace-restore-report'))
+        self.assertEqual(report['excluded_slots'][0]['reason'], 'project_excluded')
+
+    def test_invalid_exclusions_refuse_startup_before_layout_and_allow_fixed_retry(self):
+        self.start('builder')
+        self.report_session('builder', 'policy-validation-session')
+        self.session_cli('save', '--auto')
+        self.restart_empty_server()
+        for key in ['@masil-restore-exclude-projects', '@masil-restore-exclude-agents']:
+            for invalid in ['', 'null', '[1]', '["bad\\nentry"]']:
+                self.server.run('set-option', '-g', key, invalid)
+                result = self.session_cli('startup', check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(key, result.stderr)
+                self.assertEqual(self.server.run('list-sessions', check=False).stdout, '')
+                self.assertEqual(self.server.text('show-options', '-gqv',
+                                                 '@masil-workspace-startup-boot'), '')
+            self.server.run('set-option', '-g', key, '[]')
+        self.assertEqual(self.session_cli('startup')['resumed'], 1)
+
+    def test_resume_slot_rechecks_exclusion_and_does_not_stop_a_live_run(self):
+        saved, slot = self.workspace_slot()
+        pane, generation = self.reserve_slot(slot)
+        args = ('resume-slot', saved, str(slot['index']), pane, generation)
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '["builder"]')
+        held = self.session_cli(*args)
+        self.assertEqual((held['stage'], held['reason']), ('excluded', 'agent_excluded'))
+        self.assertEqual(self.cli('list')['agents'], [])
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '[]')
+        first = self.session_cli(*args)
+        self.assertEqual(first['stage'], 'process_started')
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '["builder"]')
+        self.assertEqual(self.session_cli(*args)['stage'], 'excluded')
+        self.assertEqual(self.cli('get', 'builder')['run'], first['run'])
+        self.server.run('set-option', '-g', '@masil-restore-exclude-agents', '[]')
+        replay = self.session_cli(*args)
+        self.assertEqual(replay['run'], first['run'])
+        self.assertEqual(len(self.cli('list')['agents']), 1)
+
     def test_startup_chooses_newer_manual_snapshot_over_old_autosave(self):
         automatic = self.session_cli('save', '--auto')['snapshot']
         self.server.run('new-window', '-d', '-n', 'newer-work', '/bin/sh')

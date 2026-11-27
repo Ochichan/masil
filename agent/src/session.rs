@@ -207,6 +207,7 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
             ))
         }
         ["policy"] => {
+            let exclusions = policy::Exclusions::read(server)?;
             let restore = policy_value(server, policy::RESTORE_KEY)?;
             let autosave = policy_value(server, policy::AUTOSAVE_KEY)?;
             let mode = match policy::restore_mode(restore.as_deref())? {
@@ -220,6 +221,8 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
                     serde_json::json!({
                         "restore": mode,
                         "autosave": policy::autosave_enabled(autosave.as_deref())?,
+                        "exclude_projects": exclusions.projects,
+                        "exclude_agents": exclusions.agents,
                         "source": Source::current(&options.socket)?,
                     })
                     .to_string(),
