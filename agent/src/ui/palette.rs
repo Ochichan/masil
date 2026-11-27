@@ -1011,8 +1011,13 @@ impl Palette {
             } else {
                 " "
             };
-            let current_choice = matches!(item.target, Target::GroupingMode { .. })
-                && item.hint == word(self.language, "Current", "현재");
+            let current_choice = matches!(
+                item.target,
+                Target::GroupingMode { .. }
+                    | Target::Action(
+                        Action::DensityAuto | Action::DensityDense | Action::DensityComfortable
+                    )
+            ) && item.hint == word(self.language, "Current", "현재");
             let hint = if unavailable && !current_choice {
                 word(self.language, "unavailable", "지금은 불가")
             } else {

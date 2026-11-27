@@ -89,6 +89,7 @@ test-ci: core agent
 		test_workspace_closures \
 		test_workspace_navigation \
 		test_workspace_groups \
+		test_workspace_views \
 		test_remote_links.RemoteLinks.test_disconnect_ends_the_stream_and_starts_nothing_there
 
 # Every tests/test_*.py runs, so a new suite is never left out. A failure

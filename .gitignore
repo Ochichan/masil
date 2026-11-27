@@ -84,6 +84,7 @@ core/etc/
 !/tests/test_workspace_closures.py
 !/tests/test_workspace_navigation.py
 !/tests/test_workspace_groups.py
+!/tests/test_workspace_views.py
 /core/regress/
 /core/fuzz/
 /scripts/test_*.py

@@ -90,6 +90,7 @@ pub(super) struct Grouping {
     profile: Option<String>,
     pub state: Result<State, String>,
     catalog: Catalog,
+    catalog_received: bool,
     pub saving: bool,
 }
 
@@ -136,6 +137,7 @@ impl Grouping {
                 endpoint_coverage: Coverage::Unavailable,
                 error: None,
             },
+            catalog_received: false,
             saving: false,
         }
     }
@@ -150,6 +152,34 @@ impl Grouping {
             catalog.endpoints = std::mem::take(&mut self.catalog.endpoints);
         }
         self.catalog = catalog;
+        self.catalog_received = true;
+    }
+
+    pub(super) fn catalog_settled(&self) -> bool {
+        self.catalog_received
+            || self
+                .state
+                .as_ref()
+                .map_or(true, |state| state.mode == GroupMode::Off)
+    }
+
+    pub(super) fn anchor_absence_confirmed(&self, anchor: Option<&str>) -> bool {
+        if self
+            .state
+            .as_ref()
+            .map_or(true, |state| state.mode == GroupMode::Off)
+        {
+            return true;
+        }
+        match anchor {
+            Some(anchor) if anchor.starts_with("group:endpoint/") => {
+                self.catalog.endpoint_coverage == Coverage::Complete
+            }
+            Some(anchor) if anchor.starts_with("group:local/") && anchor != "group:local/other" => {
+                self.catalog.coverage == Coverage::Complete
+            }
+            _ => true,
+        }
     }
 
     pub(super) fn project(
@@ -768,6 +798,7 @@ mod tests {
                 vec![endpoint("build", "Remembered Host", "stable-fingerprint")],
                 Coverage::Complete,
             ),
+            catalog_received: false,
             saving: false,
         };
         grouping.catalog(Catalog {

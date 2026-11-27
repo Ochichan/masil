@@ -1,3 +1,4 @@
+use crate::managed::desk_state::Density;
 use ratatui::layout::Rect;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -245,6 +246,9 @@ pub(crate) enum Action {
     MoveGroupUp,
     MoveGroupDown,
     ForgetGroup,
+    DensityAuto,
+    DensityDense,
+    DensityComfortable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -504,6 +508,7 @@ pub struct App {
     pub language: Language,
     pub theme: Theme,
     pub(crate) compact: bool,
+    pub(crate) density: Density,
     pub(crate) managed: bool,
     pub(crate) connected: bool,
     pub(crate) connection_message: Option<String>,
@@ -536,6 +541,7 @@ pub struct App {
     pub(crate) help_scroll: usize,
     pub(crate) list_page: usize,
     pub(crate) selection_needs_reveal: bool,
+    pub(crate) pending_scroll_restore: Option<usize>,
     pub(crate) inspector_page: usize,
     pub(crate) help_page: usize,
     pub(crate) inspector_lines: usize,
@@ -565,6 +571,8 @@ pub struct App {
     pub(crate) toast: Option<String>,
     /// Server status line on the last footer row, and whether one is offline.
     pub(crate) endpoint_line: Option<(String, bool)>,
+    /// Stable terminal-profile persistence status and whether it is a warning.
+    pub(crate) persistence_status: Option<(String, bool)>,
     pub(crate) last_area: Rect,
     /// The inbox view of the management window.
     pub(crate) inbox: super::inbox::InboxState,
@@ -581,6 +589,7 @@ impl App {
             language,
             theme,
             compact,
+            density: Density::Auto,
             managed: false,
             connected: false,
             connection_message: None,
@@ -611,6 +620,7 @@ impl App {
             help_scroll: 0,
             list_page: 1,
             selection_needs_reveal: false,
+            pending_scroll_restore: None,
             inspector_page: 1,
             help_page: 1,
             inspector_lines: 0,
@@ -633,6 +643,7 @@ impl App {
             changes_request: 0,
             toast: None,
             endpoint_line: None,
+            persistence_status: None,
             last_area: Rect::default(),
             inbox: Default::default(),
             rows_version: 0,
@@ -643,6 +654,29 @@ impl App {
 
     pub(crate) fn set_managed(&mut self) {
         self.managed = true;
+    }
+
+    pub(crate) fn set_density(&mut self, density: Density) {
+        if self.density == density {
+            return;
+        }
+        self.density = density;
+        self.pending_scroll_restore.get_or_insert(self.list_scroll);
+        self.selection_needs_reveal = false;
+        self.cancel_interactions();
+        self.dirty = true;
+    }
+
+    /// Restore a saved viewport independently of the passive saved selection.
+    pub(crate) fn restore_scroll(&mut self, scroll: usize) {
+        self.list_scroll = scroll;
+        self.pending_scroll_restore = Some(scroll);
+        self.selection_needs_reveal = false;
+        self.dirty = true;
+    }
+
+    pub(crate) fn cancel_scroll_restore(&mut self) {
+        self.pending_scroll_restore = None;
     }
 
     pub fn apply_snapshot(&mut self, snapshot: Value) {
@@ -809,6 +843,7 @@ impl App {
             self.search_cursor = 0;
             self.search_view_start = 0;
         }
+        self.cancel_scroll_restore();
         self.selected_group = None;
         self.latent_selected_id = None;
         self.latent_restore_group = None;
@@ -1018,6 +1053,7 @@ impl App {
     }
 
     pub(crate) fn focus_agent(&mut self, id: &str) {
+        self.cancel_scroll_restore();
         self.selected_group = None;
         self.latent_selected_id = None;
         self.latent_restore_group = None;
@@ -1025,6 +1061,7 @@ impl App {
     }
 
     pub(crate) fn focus_group(&mut self, key: &str) {
+        self.cancel_scroll_restore();
         let selected_belongs = self
             .selected_id
             .as_deref()
@@ -1250,12 +1287,30 @@ impl App {
             Action::ForgetGroup => self
                 .selected_group()
                 .is_some_and(|group| group.orphan && !group.unresolved),
+            Action::DensityAuto => self.density != Density::Auto,
+            Action::DensityDense => self.density != Density::Dense,
+            Action::DensityComfortable => self.density != Density::Comfortable,
         }
     }
 
     pub(crate) fn effect_for(&mut self, action: Action) -> Option<Effect> {
         if !self.action_enabled(action) {
             return None;
+        }
+        match action {
+            Action::DensityAuto => {
+                self.set_density(Density::Auto);
+                return None;
+            }
+            Action::DensityDense => {
+                self.set_density(Density::Dense);
+                return None;
+            }
+            Action::DensityComfortable => {
+                self.set_density(Density::Comfortable);
+                return None;
+            }
+            _ => {}
         }
         let effect = match action {
             Action::MarkSeen => {
@@ -1344,6 +1399,9 @@ impl App {
                     revision: group.revision,
                     action: group_action,
                 }
+            }
+            Action::DensityAuto | Action::DensityDense | Action::DensityComfortable => {
+                unreachable!("density actions return before effect construction")
             }
         };
         self.toast = None;
@@ -1658,5 +1716,42 @@ mod managed_tests {
         assert_eq!(app.active_agent_id(), None);
         assert_eq!(app.selected_group.as_deref(), Some("project/a"));
         assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn density_is_independent_of_sidebar_identity_and_actions_are_local() {
+        let mut app = App::new(true, Language::English, Theme::Dark);
+        assert_eq!(app.density, Density::Auto);
+        assert!(app.compact);
+        assert!(!app.action_enabled(Action::DensityAuto));
+        assert!(app.action_enabled(Action::DensityDense));
+
+        assert_eq!(app.effect_for(Action::DensityDense), None);
+        assert_eq!(app.density, Density::Dense);
+        assert!(app.compact);
+        assert_eq!(app.pending_scroll_restore, Some(0));
+        assert!(!app.action_enabled(Action::DensityDense));
+        assert!(app.action_enabled(Action::DensityComfortable));
+
+        app.set_density(Density::Comfortable);
+        assert_eq!(app.density, Density::Comfortable);
+        assert!(app.compact);
+    }
+
+    #[test]
+    fn explicit_selection_supersedes_a_passive_scroll_restore() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(json!({
+            "epoch":"boot","revision":"1",
+            "observations":[row("alpha", true),row("beta", true)]
+        }));
+        app.list_page = 0;
+        app.restore_scroll(9);
+        assert_eq!(app.pending_scroll_restore, Some(9));
+        assert!(!app.selection_needs_reveal);
+
+        assert!(app.select_id("beta"));
+        assert_eq!(app.pending_scroll_restore, None);
+        assert!(app.selection_needs_reveal);
     }
 }

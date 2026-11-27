@@ -7,6 +7,7 @@ use super::model::{
     Action, App, Filter, Focus, HitRegion, HitTarget, Language, ListRow, Observation, Overlay,
     Theme,
 };
+use crate::managed::desk_state::Density;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -290,7 +291,7 @@ impl App {
             return;
         }
 
-        let dense = area.height < 18;
+        let dense = self.density == Density::Dense || area.height < 18;
         let compact_narrow = (self.compact && area.width < 60) || area.width < 52;
         // Chrome text lines up with the text inside bordered regions.
         let gutter = u16::from(!compact_narrow || area.width >= 36);
@@ -366,7 +367,7 @@ impl App {
                 body.right().saturating_sub(divider.right()),
                 body.height,
             );
-            self.draw_list(frame, list, palette, false);
+            self.draw_list(frame, list, palette, self.density == Density::Comfortable);
             if divider.width > 0 && inspector.width > 0 {
                 self.draw_divider(frame, divider, palette);
             }
@@ -374,7 +375,12 @@ impl App {
         } else if self.details_open {
             self.draw_inspector(frame, body, palette);
         } else {
-            self.draw_list(frame, body, palette, self.compact || area.width < 60);
+            let two_line = match self.density {
+                Density::Auto => self.compact || area.width < 60,
+                Density::Dense => false,
+                Density::Comfortable => true,
+            };
+            self.draw_list(frame, body, palette, two_line);
         }
 
         self.draw_actions(frame, actions, palette, dense, wide, gutter);
@@ -1004,6 +1010,13 @@ impl App {
             return;
         }
         let visual_rows = self.visual_rows();
+        let passive_scroll = (!visual_rows.is_empty())
+            .then_some(self.pending_scroll_restore)
+            .flatten();
+        if let Some(scroll) = passive_scroll {
+            self.list_scroll = scroll.min(visual_rows.len().saturating_sub(1));
+            self.selection_needs_reveal = false;
+        }
         let indices = visual_rows
             .iter()
             .filter_map(|row| match row {
@@ -1043,12 +1056,14 @@ impl App {
         };
         // The long label of an agent that waits for input is kept only
         // where a one-line row has room for it beside the identity.
+        let comfortable_rows = self.density == Density::Comfortable && inner.height >= 2;
         let brief = two_line || !fits(state_column(false));
         let state_width = state_column(brief);
         let two_line = two_line || !fits(state_width);
         let row_heights: Vec<u16> = visual_rows
             .iter()
             .map(|row| match row {
+                ListRow::Agent(_) if comfortable_rows => 2,
                 ListRow::Agent(idx) if two_line && self.rows[*idx].pending => 2,
                 _ => 1,
             })
@@ -1072,7 +1087,10 @@ impl App {
             count.max(1)
         };
         self.list_page = visible_from(self.list_scroll.min(visual_rows.len().saturating_sub(1)));
-        if self.list_page == previous_page || (self.groups.is_some() && previous_page > 0) {
+        if passive_scroll.is_some() {
+            self.clamp_selection_and_scroll();
+            self.pending_scroll_restore = None;
+        } else if self.list_page == previous_page || (self.groups.is_some() && previous_page > 0) {
             self.clamp_selection_and_scroll();
         } else {
             self.reveal_selection();
@@ -2024,9 +2042,17 @@ impl App {
         } else {
             Style::default().fg(palette.warning)
         };
-        // A message may take every footer row except the server status
-        // line's; a hint shortens to one row.
-        let rows = area.height - u16::from(area.height > 1 && self.endpoint_line.is_some());
+        let status = match (&self.persistence_status, &self.endpoint_line) {
+            (Some((persistence, warning)), Some((endpoint, offline))) => {
+                Some((format!("{persistence} · {endpoint}"), *warning || *offline))
+            }
+            (Some((persistence, warning)), None) => Some((persistence.clone(), *warning)),
+            (None, Some((endpoint, offline))) => Some((endpoint.clone(), *offline)),
+            (None, None) => None,
+        };
+        // A message keeps priority. With room, persistence/server status owns
+        // the final row; in a one-row footer it replaces a disposable hint.
+        let rows = area.height - u16::from(area.height > 1 && status.is_some());
         let formatted_toast = self.toast.as_deref().map(|msg| {
             if msg.contains("MASIL_CLIENT_KEY") && width < 56 {
                 match self.language {
@@ -2039,11 +2065,12 @@ impl App {
                 msg.to_owned()
             }
         });
-        let lines = match formatted_toast
+        let primary = formatted_toast
             .as_deref()
-            .or(self.connection_message.as_deref())
-        {
+            .or(self.connection_message.as_deref());
+        let lines = match primary {
             Some(message) => wrap_rows(message, width, rows as usize),
+            None if status.is_some() && area.height == 1 => Vec::new(),
             None => {
                 let hints = self.current_hint();
                 let first = usize::from(
@@ -2066,8 +2093,8 @@ impl App {
             return;
         }
         let y = area.bottom() - 1;
-        if let Some((note, offline)) = &self.endpoint_line {
-            let bar_style = if *offline {
+        if let Some((note, warning)) = status {
+            let bar_style = if warning {
                 Style::default().fg(palette.warning)
             } else {
                 palette.muted_style()
@@ -2078,7 +2105,7 @@ impl App {
                 Rect::new(area.x, y, area.width, 1),
             );
             frame.render_widget(
-                Paragraph::new(ellipsize(note, width)).style(bar_style),
+                Paragraph::new(ellipsize(&note, width)).style(bar_style),
                 Rect::new(line.x, y, line.width, 1),
             );
         } else if self.compact {
@@ -2789,6 +2816,7 @@ pub(super) fn action_shortcut(action: Action) -> &'static str {
         Action::RenameGroup => "",
         Action::MoveGroupUp | Action::MoveGroupDown => "",
         Action::ForgetGroup => "",
+        Action::DensityAuto | Action::DensityDense | Action::DensityComfortable => "",
     }
 }
 
@@ -2802,7 +2830,10 @@ pub(super) fn menu_shortcut(action: Action) -> &'static str {
         | Action::RenameGroup
         | Action::MoveGroupUp
         | Action::MoveGroupDown
-        | Action::ForgetGroup => "",
+        | Action::ForgetGroup
+        | Action::DensityAuto
+        | Action::DensityDense
+        | Action::DensityComfortable => "",
         other => action_shortcut(other),
     }
 }
@@ -3780,5 +3811,134 @@ mod tests {
             HitTarget::Group { key, revision }
                 if key == "local/project/very-long-stable-key" && *revision == 9
         )));
+    }
+
+    fn many_rows(count: usize) -> serde_json::Value {
+        let mut data = snapshot();
+        let base = data["observations"][0].clone();
+        data["observations"] = serde_json::Value::Array(
+            (0..count)
+                .map(|index| {
+                    let mut row = base.clone();
+                    row["id"] = json!(format!("agent-{index:02}"));
+                    row
+                })
+                .collect(),
+        );
+        data
+    }
+
+    #[test]
+    fn density_changes_agent_height_but_never_group_header_height() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(many_rows(12));
+        app.set_groups(Some(vec![Group {
+            key: "project/a".into(),
+            label: "Project".into(),
+            detail: String::new(),
+            agent_ids: (0..12).map(|index| format!("agent-{index:02}")).collect(),
+            collapsed: false,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        }]));
+        // M09 preserves the pre-group top agent at index 1. This geometry
+        // test intentionally starts at the header to measure both row kinds.
+        app.list_scroll = 0;
+
+        app.set_density(Density::Comfortable);
+        rendered(&mut app, 80, 24);
+        let comfortable_page = app.list_page;
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Group { .. }) && hit.rect.height == 1
+            })
+        );
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Row { .. }) && hit.rect.height == 2
+            })
+        );
+
+        app.set_density(Density::Dense);
+        rendered(&mut app, 80, 24);
+        assert!(app.list_page > comfortable_page);
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Group { .. }) && hit.rect.height == 1
+            })
+        );
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Row { .. }) && hit.rect.height == 1
+            })
+        );
+    }
+
+    #[test]
+    fn passive_scroll_keeps_an_offscreen_selection_until_explicit_navigation() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(many_rows(12));
+        app.set_groups(Some(vec![Group {
+            key: "project/a".into(),
+            label: "Project".into(),
+            detail: String::new(),
+            agent_ids: (0..12).map(|index| format!("agent-{index:02}")).collect(),
+            collapsed: false,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        }]));
+        app.set_density(Density::Comfortable);
+        app.list_page = 0;
+        app.restore_scroll(6);
+        rendered(&mut app, 80, 18);
+        assert_eq!(app.list_scroll, 6);
+        assert_eq!(app.active_agent_id(), Some("agent-00"));
+        assert!(app.pending_scroll_restore.is_none());
+        assert!(
+            !app.hits
+                .iter()
+                .any(|hit| matches!(&hit.target, HitTarget::Row { id, .. } if id == "agent-00"))
+        );
+
+        assert!(app.select_id("agent-00"));
+        rendered(&mut app, 80, 18);
+        assert_eq!(app.list_scroll, 1);
+        let selected = app
+            .hits
+            .iter()
+            .find(|hit| matches!(&hit.target, HitTarget::Row { id, .. } if id == "agent-00"))
+            .expect("explicit selection is visible");
+        assert_eq!(selected.rect.height, 2);
+    }
+
+    #[test]
+    fn persistence_status_is_stable_in_normal_and_narrow_footers() {
+        let mut english = ready(false, Language::English, Theme::Dark);
+        english.persistence_status = Some(("View: terminal abcdef".into(), false));
+        let (rows, _) = rendered(&mut english, 80, 24);
+        assert!(rows.iter().any(|row| row.contains("View: terminal abcdef")));
+
+        let mut korean = ready(true, Language::Korean, Theme::Dark);
+        korean.persistence_status = Some(("보기: 이 데스크에만".into(), true));
+        korean.endpoint_line = Some(("서버 온라인".into(), false));
+        let (rows, _) = rendered(&mut korean, 32, 12);
+        let status = rows
+            .iter()
+            .map(|row| row.replace(' ', ""))
+            .find(|row| row.contains("보기:이데스크에만"))
+            .expect("narrow footer prioritizes persistence status");
+        assert!(status.find("보기").unwrap() < status.find("서버").unwrap_or(usize::MAX));
+
+        korean.toast = Some("작업을 저장했습니다".into());
+        let (rows, _) = rendered(&mut korean, 32, 12);
+        assert!(
+            rows.iter()
+                .map(|row| row.replace(' ', ""))
+                .any(|row| row.contains("작업을저장했습니다"))
+        );
     }
 }

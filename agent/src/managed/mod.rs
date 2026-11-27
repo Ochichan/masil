@@ -4,6 +4,7 @@ pub(crate) mod changes;
 mod cli;
 mod commands;
 pub(crate) mod core_action;
+pub(crate) mod desk_state;
 mod dictation;
 mod durable;
 pub(crate) mod endpoints;
@@ -50,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) use store::validate_private_metadata;
 pub(crate) use view::{
-    CLIENT_FLAG, load_navigation_history, load_workspace_groups, save_client_ui,
+    CLIENT_FLAG, load_desk_state, load_navigation_history, load_workspace_groups, save_desk_state,
     save_navigation_history, save_workspace_groups,
 };
 

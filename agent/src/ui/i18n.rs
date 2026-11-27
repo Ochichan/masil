@@ -474,6 +474,11 @@ pub(crate) fn action_label(
         Action::MoveGroupUp => return word(language, "Move pin up", "고정 순서 위로"),
         Action::MoveGroupDown => return word(language, "Move pin down", "고정 순서 아래로"),
         Action::ForgetGroup => return word(language, "Forget group", "그룹 정보 지우기"),
+        Action::DensityAuto => return word(language, "Density: Auto", "밀도: 자동"),
+        Action::DensityDense => return word(language, "Density: Dense", "밀도: 조밀하게"),
+        Action::DensityComfortable => {
+            return word(language, "Density: Comfortable", "밀도: 여유 있게");
+        }
     };
     tr(language, key)
 }
@@ -546,6 +551,12 @@ pub(crate) fn compact_action_label(
         (Language::Korean, Action::MoveGroupDown, _, _) => "아래로",
         (Language::English, Action::ForgetGroup, _, _) => "Forget",
         (Language::Korean, Action::ForgetGroup, _, _) => "지우기",
+        (Language::English, Action::DensityAuto, _, _) => "Auto density",
+        (Language::Korean, Action::DensityAuto, _, _) => "자동 밀도",
+        (Language::English, Action::DensityDense, _, _) => "Dense",
+        (Language::Korean, Action::DensityDense, _, _) => "조밀하게",
+        (Language::English, Action::DensityComfortable, _, _) => "Comfortable",
+        (Language::Korean, Action::DensityComfortable, _, _) => "여유 있게",
     }
 }
 

@@ -83,17 +83,27 @@ pub(super) fn run(socket: &str, args: &[String], sidebar: bool) -> Result<i32, S
     std::thread::spawn(move || {
         crate::coordinator::ensure_default_intelligence_features(&bg_socket);
     });
-    tokio::runtime::Builder::new_current_thread()
+    with_ui_runtime(async {
+        if sidebar {
+            open_sidebar(PathBuf::from(socket), options).await
+        } else {
+            desk(PathBuf::from(socket), options).await
+        }
+    })
+}
+
+fn with_ui_runtime(
+    future: impl std::future::Future<Output = Result<i32, String>>,
+) -> Result<i32, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| error.to_string())?
-        .block_on(async {
-            if sidebar {
-                open_sidebar(PathBuf::from(socket), options).await
-            } else {
-                desk(PathBuf::from(socket), options).await
-            }
-        })
+        .map_err(|error| error.to_string())?;
+    let result = runtime.block_on(future);
+    // A timed-out blocking store task must not make Runtime::drop wait forever.
+    // Outstanding writes have no confirmed receipt and are not resubmitted.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 async fn open_sidebar(socket: PathBuf, options: Options) -> Result<i32, String> {
@@ -1604,6 +1614,8 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
     let mut inbox_due = false;
     let mut inbox_checked: Option<Instant> = None;
     let mut last_poll_ms = 0u64;
+    let mut view_local_ready = false;
+    let mut view_connecting = false;
     let mut current_epoch = String::new();
     let owned_pane = options
         .compact
@@ -2154,7 +2166,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             groups.finish(&saved);
                             if let Some(key) = &saved.reveal_key { app.clear_group_reveal(key); }
                             sync_group_projection(&mut app, &agents, &groups, &mut plugin_view);
-                            app.notify(saved.error.unwrap_or_else(|| word(app.language, "Group display saved", "묶음 표시 저장 완료").into()));
+                            app.notify(saved.error.unwrap_or_else(|| word(app.language, "Group display updated", "묶음 표시 변경 완료").into()));
                         }
                         Ok(Work::PluginPanel(request_id, result)) => {
                             if let Some(view) = &mut plugin_view
@@ -2236,6 +2248,8 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         let previous_selected_identity = selected_identity(&app, &agents);
                         let local_ready = endpoints.iter().any(|status| status.id == "local" && status.connected);
                         let connecting = endpoints.iter().any(|status| status.error.as_deref() == Some("connecting"));
+                        view_local_ready = local_ready;
+                        view_connecting = connecting;
                         // Before the guards below: they and the epoch must see
                         // the restored agent.
                         client_view.restore_selection(&mut app, |id| list.iter().any(|agent| agent.id == id), local_ready, connecting);
@@ -2370,7 +2384,6 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             app.apply_observations(app_epoch, revision.to_string(), observations);
                             last_projection = Some(stable_projection);
                         }
-                        client_view.rows_shown(&mut app, local_ready);
                         sync_group_projection(&mut app, &agents, &groups, &mut plugin_view);
                         if let Some(active) = &mut palette {
                             active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation, &groups)
@@ -2441,6 +2454,8 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                 dispatch_effect(effect, &navigation, &mut groups, &mut dialog, &mut app, &agents, fleet.clone(), &mut tasks, owned_pane.as_deref(), &current_epoch, last_poll_ms);
                 app.dirty = true;
             }
+            client_view.rows_shown(&mut app, view_local_ready, groups.catalog_settled(),
+                groups.anchor_absence_confirmed(client_view.pending_anchor()), view_connecting);
             client_view.tick(&mut app, Instant::now());
         }
         Ok(0)
@@ -2450,8 +2465,21 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
     drop(terminal);
     // After the terminal is given back: a busy store must not hold the
     // desk on screen.
-    client_view.finish(&app).await;
-    result
+    let saved = client_view.finish(&app).await;
+    finish_desk_result(result, saved)
+}
+
+fn finish_desk_result(
+    result: Result<i32, String>,
+    saved: Result<(), String>,
+) -> Result<i32, String> {
+    match (result, saved) {
+        (Ok(code), Ok(())) => Ok(code),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(save_error)) => Err(format!(
+            "{error}; desk state was not confirmed saved: {save_error}"
+        )),
+    }
 }
 
 /// Direct managed-agent projection row without intermediate JSON DOM allocation.
@@ -2764,6 +2792,26 @@ fn palette_items(
     });
     items.extend(navigation.items(app.language));
     items.extend(group_mode_items(groups, app.language));
+    items.extend(
+        [
+            Action::DensityAuto,
+            Action::DensityDense,
+            Action::DensityComfortable,
+        ]
+        .into_iter()
+        .map(|action| palette::Item {
+            kind: palette::Kind::Action,
+            label: action_label(app.language, action, false, false).into(),
+            detail: word(app.language, "Agent list density", "에이전트 목록 밀도").into(),
+            hint: if app.action_enabled(action) {
+                String::new()
+            } else {
+                word(app.language, "Current", "현재").into()
+            },
+            enabled: app.action_enabled(action),
+            target: palette::Target::Action(action),
+        }),
+    );
     items
 }
 
@@ -4657,6 +4705,38 @@ mod tests {
             invalidate_plugin_context(&mut app, &agents, &mut global);
             assert!(global.is_some());
         }
+    }
+
+    #[test]
+    fn exit_preserves_both_loop_and_save_errors() {
+        let error =
+            finish_desk_result(Err("terminal failed".into()), Err("save conflicted".into()))
+                .unwrap_err();
+        assert!(error.contains("terminal failed") && error.contains("save conflicted"));
+        assert_eq!(finish_desk_result(Ok(0), Ok(())).unwrap(), 0);
+    }
+
+    #[test]
+    fn runtime_shutdown_does_not_wait_forever_for_a_started_blocking_task() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (completed, completion) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = with_ui_runtime(async {
+                let (started, start) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                });
+                start.await.unwrap();
+                Err("closed".into())
+            });
+            let _ = completed.send(result);
+        });
+        let result = completion.recv_timeout(std::time::Duration::from_secs(3));
+        // Always release before assertions, including a regression to unbounded Drop.
+        let _ = release.send(());
+        thread.join().unwrap();
+        assert_eq!(result.unwrap().unwrap_err(), "closed");
     }
 
     /// The drawn rows and where the draw left the terminal cursor.

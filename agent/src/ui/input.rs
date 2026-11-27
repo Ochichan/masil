@@ -16,6 +16,15 @@ const SEARCH_BYTE_LIMIT: usize = 1_024;
 
 impl App {
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Effect> {
+        let intentional_input = match &event {
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            Event::Paste(_) => true,
+            Event::Mouse(mouse) => mouse.kind != MouseEventKind::Moved || self.drag.is_some(),
+            _ => false,
+        };
+        if intentional_input {
+            self.cancel_scroll_restore();
+        }
         let effects = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse, now),
@@ -2046,5 +2055,33 @@ mod tests {
         assert_eq!(app.selected_group.as_deref(), Some("project/a"));
         assert_eq!(app.active_agent_id(), None);
         assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn passive_scroll_survives_hover_but_not_an_intentional_mouse_press() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.restore_scroll(7);
+        let now = Instant::now();
+        app.handle(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            now,
+        );
+        assert_eq!(app.pending_scroll_restore, Some(7));
+
+        app.handle(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            now,
+        );
+        assert_eq!(app.pending_scroll_restore, None);
     }
 }

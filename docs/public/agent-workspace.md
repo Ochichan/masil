@@ -43,7 +43,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-07 | 통합 Go To | W04 | delivered | Exact membership, host scope, read-only project/worktree aliases, stable async palette; final public gate 111, palette 14 and coordinator 86 passed. |
 | M-08 | 최근 작업·뒤로/앞으로 | W04 | delivered | Profile-scoped Back/Forward/MRU, atomic namespace merge and stale-run skipping; public gate 113 and final release focused eight passed. |
 | M-09 | 프로젝트·worktree 묶음과 고정 | W04 | delivered | Virtual groups, profile-scoped metadata/CAS and safe header selection; final public gate 114, real PTY profile/reopen flow and three legacy view tests passed. |
-| M-10 | 사용자·기기별 보기 유지 | W04 | pending | — |
+| M-10 | 사용자·기기별 보기 유지 | W04 | delivered | Versioned namespace/CAS, density, passive row-anchor restore and bounded exit; final public gate 119, UI224, state8/store15 and three legacy view regressions passed. |
 | M-11 | 응답 필요한 에이전트로 바로 이동 | W07 | pending | — |
 | M-12 | 작업 위치가 보이는 제목줄 | W04 | pending | — |
 | M-13 | 작성 중 프롬프트 자동 보존 | W05 | pending | — |
@@ -265,3 +265,17 @@ Group metadata has its own version and compare-and-set revision inside the exist
 Collapsing a group retains the prior agent as a latent selection, while the active header cannot send agent commands. Expanding restores that selection. Go To can reveal an agent temporarily without changing the saved collapse preference. Passive inventory refreshes preserve the scrolled row; explicit navigation uses measured row heights to keep the selected row visible. Group menus and palette actions retain the original group identity and revision. Agent-scoped plugin panels close when their captured run or endpoint context changes.
 
 Validation: the warning-free release passed all 114 public tests. The UI suite passed 205 tests with two existing benchmarks ignored before the final rendering corrections; the final renderer and palette slices passed 25 and 15 tests. Store tests passed 13, registry tests 14 and pure group-state tests six. The real PTY test covers mode selection, collapse/expand, pin/rename, narrow rendering, separate profiles, collapsed reopen and unchanged native/worktree/agent identities. Three existing client-view PTY regressions also passed.
+
+## Per-terminal desk view
+
+The desk retains its filter, selected agent, scroll position and density for the terminal profile bound when it opens. Density: Auto preserves responsive sizing, Dense reduces spacing, and Comfortable gives agent rows more room. Density is independent of sidebar mode. The footer distinguishes terminal-backed preferences, temporary views, unsaved changes and save failures.
+
+The authoritative `desk_state` namespace has a strict version and revision. A new desk can read valid legacy flat preferences; its first deliberate save writes only the new namespace. Older desks can keep updating their legacy fields without overwriting the authoritative record. History, groups, saved list-view configuration and unknown sibling fields remain intact. Unsupported or corrupt state stays unchanged while the current desk remains usable.
+
+A conflicting save refreshes the internal durable comparison baseline without changing the user's live view. It does not retry that save automatically. A new deliberate state change can save against the refreshed revision. Temporary read failures retry only the read; corrupt data disables writing. Quitting does not release the conflict barrier, including when an outstanding write first reports its conflict during shutdown.
+
+Scroll restoration uses the saved visual-row identity when available, independently of an offscreen selected agent. It waits for initial inventory and group discovery, and deliberate input cancels pending restoration. Hover does not. Explicit navigation still reveals the complete selected row after measuring row heights.
+
+After restoring the terminal, the desk waits at most three seconds to confirm outstanding/final preference writes and at most one further second for runtime shutdown. An unconfirmed write is reported and is not resubmitted. A write that already started may finish during shutdown; reopening reads the authoritative record. Terminal and save failures are both reported when they occur together.
+
+Validation: the warning-free release passed all 119 public tests. The UI suite passed 224 tests with two existing benchmarks ignored; strict state tests passed eight and store tests 15. Five new real PTY cases cover separate profiles, same-profile conflict and deliberate retry, corrupt raw-state retention, temporary views and offscreen scroll restoration. Three local legacy view tests also passed after their reader was adapted to the versioned namespace.

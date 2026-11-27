@@ -1,5 +1,6 @@
 //! Saved filters and deterministic ordering for agent list presentation.
 
+use super::desk_state::DeskState;
 use super::navigation_history::History;
 use super::operations::{Store, ViewChange, ViewPreference};
 use super::workspace_groups::State;
@@ -22,7 +23,7 @@ pub(crate) const CLIENT_FLAG: &str = "--client-view";
 const MAX_UI: usize = super::operations::VIEW_UI_MAX;
 const NAVIGATION_HISTORY: &str = "navigation_history";
 const WORKSPACE_GROUPS: &str = "workspace_groups";
-const DESK_KEYS: [&str; 3] = ["filter", "selected", "scroll"];
+const DESK_STATE: &str = "desk_state";
 const UNSTABLE: &str = "client_profile_unstable: this terminal gives masil no stable identity; set MASIL_CLIENT_KEY in it before attaching";
 
 /// The client a `--client-view` command or the agent UI acts for, and what
@@ -89,26 +90,56 @@ fn client_view_from_text(encoded: &str) -> Result<SavedView, String> {
     })
 }
 
-/// Keeps the agent UI state of a client, for the next UI it opens.
-pub(crate) fn save_client_ui(socket: &Path, profile: &str, ui: &str) -> Result<(), String> {
+/// Reads one terminal's durable desk state without creating or changing the store.
+pub(crate) fn load_desk_state(socket: &Path, profile: &str) -> Result<DeskState, String> {
     stable_profile(profile)?.ok_or(UNSTABLE)?;
-    let mut store = Store::open(socket)?;
-    save_client_ui_in(&mut store, profile, ui, crate::observation::now_ms())
+    let stored = Store::view_preference_readonly(socket, profile)?;
+    match stored {
+        Some(stored) => DeskState::parse_ui(&stored.ui),
+        None => Ok(DeskState::default()),
+    }
 }
 
-fn save_client_ui_in(store: &mut Store, profile: &str, ui: &str, now: u64) -> Result<(), String> {
-    if ui.len() > MAX_UI {
-        return Err(format!("agent UI state exceeds {MAX_UI} bytes"));
+/// Replaces only the authoritative desk namespace when its revision still
+/// matches `expected_revision`.
+pub(crate) fn save_desk_state(
+    socket: &Path,
+    profile: &str,
+    expected_revision: u64,
+    next: &DeskState,
+) -> Result<(), String> {
+    stable_profile(profile)?.ok_or(UNSTABLE)?;
+    let mut store = Store::open(socket)?;
+    save_desk_state_in(
+        &mut store,
+        profile,
+        expected_revision,
+        next,
+        crate::observation::now_ms(),
+    )
+}
+
+fn save_desk_state_in(
+    store: &mut Store,
+    profile: &str,
+    expected_revision: u64,
+    next: &DeskState,
+    now: u64,
+) -> Result<(), String> {
+    let next_revision = expected_revision
+        .checked_add(1)
+        .ok_or("revision_mismatch: desk state revision overflow")?;
+    next.validate()?;
+    if next.revision != next_revision {
+        return Err("revision_mismatch: desk state next revision is invalid".into());
     }
-    let incoming = parse_ui_object(ui)?;
-    let patch = DESK_KEYS
-        .into_iter()
-        .filter_map(|key| incoming.get(key).cloned().map(|value| (key, value)))
-        .collect::<Vec<_>>();
+    let encoded = next.encode();
     store.merge_view_ui(profile, now, move |stored| {
-        for (key, value) in patch {
-            stored.insert(key.into(), value);
+        let current = DeskState::from_ui(stored)?;
+        if current.revision != expected_revision {
+            return Err("revision_mismatch: desk state changed".into());
         }
+        stored.insert(DESK_STATE.into(), encoded);
         Ok(())
     })
 }
@@ -687,6 +718,7 @@ fn pane_number(pane: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::desk_state::{Density, DeskFilter};
     use super::super::workspace_groups::GroupMode;
     use super::*;
 
@@ -713,6 +745,18 @@ mod tests {
         state
     }
 
+    fn desk(revision: u64, filter: DeskFilter, density: Density) -> DeskState {
+        DeskState {
+            revision,
+            filter,
+            selected: Some("agent:chosen".into()),
+            scroll: 7,
+            scroll_anchor: Some("group:repo/worktree".into()),
+            density,
+            ..DeskState::default()
+        }
+    }
+
     #[test]
     fn desk_navigation_and_group_merges_preserve_every_namespace_and_view() {
         let (dir, mut store) = ui_store();
@@ -723,14 +767,18 @@ mod tests {
         store
             .set_view_preference(
                 first,
-                &ViewChange::Ui(r#"{"unknown":{"future":true}}"#.into()),
+                &ViewChange::Ui(
+                    r#"{"filter":"attention","selected":"legacy","scroll":2,"unknown":{"future":true}}"#
+                        .into(),
+                ),
                 2,
             )
             .unwrap();
-        save_client_ui_in(
+        save_desk_state_in(
             &mut store,
             first,
-            r#"{"filter":"blocked","selected":"agent","scroll":7,"ignored":true}"#,
+            0,
+            &desk(1, DeskFilter::Working, Density::Comfortable),
             3,
         )
         .unwrap();
@@ -739,11 +787,15 @@ mod tests {
         let row = store.view_preference(first).unwrap().unwrap();
         assert_eq!(row.view.as_deref(), Some("saved-view"));
         let ui = parse_ui_object(&row.ui).unwrap();
-        assert_eq!(ui["filter"], "blocked");
-        assert_eq!(ui["selected"], "agent");
-        assert_eq!(ui["scroll"], 7);
+        assert_eq!(ui["filter"], "attention");
+        assert_eq!(ui["selected"], "legacy");
+        assert_eq!(ui["scroll"], 2);
         assert_eq!(ui["unknown"]["future"], true);
-        assert!(ui.get("ignored").is_none());
+        assert_eq!(DeskState::from_ui(&ui).unwrap().revision, 1);
+        assert_eq!(
+            DeskState::from_ui(&ui).unwrap().density,
+            Density::Comfortable
+        );
         assert_eq!(
             History::parse(ui[NAVIGATION_HISTORY].clone())
                 .unwrap()
@@ -758,16 +810,24 @@ mod tests {
         let second = "1123456789abcdef";
         save_workspace_groups_in(&mut store, second, 0, &groups(), 6).unwrap();
         save_navigation_history_in(&mut store, second, 0, &history(1), 7).unwrap();
-        save_client_ui_in(
+        save_desk_state_in(
             &mut store,
             second,
-            r#"{"filter":"idle","selected":null,"scroll":2}"#,
+            0,
+            &desk(1, DeskFilter::Unavailable, Density::Dense),
             8,
         )
         .unwrap();
         let second_ui =
             parse_ui_object(&store.view_preference(second).unwrap().unwrap().ui).unwrap();
-        assert_eq!(second_ui["filter"], "idle");
+        assert_eq!(
+            DeskState::from_ui(&second_ui).unwrap().filter,
+            DeskFilter::Unavailable
+        );
+        assert_eq!(
+            DeskState::from_ui(&second_ui).unwrap().density,
+            Density::Dense
+        );
         assert_eq!(
             History::parse(second_ui[NAVIGATION_HISTORY].clone())
                 .unwrap()
@@ -790,6 +850,90 @@ mod tests {
             .revision,
             1
         );
+        assert_eq!(
+            DeskState::from_ui(
+                &parse_ui_object(&store.view_preference(first).unwrap().unwrap().ui).unwrap()
+            )
+            .unwrap()
+            .filter,
+            DeskFilter::Working
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_cas_and_invalid_next_revision_leave_desk_unchanged() {
+        let (dir, mut store) = ui_store();
+        let profile = "0123456789abcdef";
+        let first = desk(1, DeskFilter::Attention, Density::Auto);
+        save_desk_state_in(&mut store, profile, 0, &first, 1).unwrap();
+        let before = store.view_preference(profile).unwrap().unwrap().ui;
+
+        assert!(
+            save_desk_state_in(
+                &mut store,
+                profile,
+                0,
+                &desk(1, DeskFilter::Working, Density::Dense),
+                2,
+            )
+            .unwrap_err()
+            .starts_with("revision_mismatch:")
+        );
+        assert!(
+            save_desk_state_in(
+                &mut store,
+                profile,
+                1,
+                &desk(3, DeskFilter::Working, Density::Dense),
+                3,
+            )
+            .unwrap_err()
+            .starts_with("revision_mismatch:")
+        );
+        assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, before);
+
+        let corrupt = r#"{"desk_state":{"version":2,"revision":1,"filter":"attention","selected":null,"scroll":0,"scroll_anchor":null,"density":"auto"},"future":true}"#;
+        store
+            .set_view_preference(profile, &ViewChange::Ui(corrupt.into()), 4)
+            .unwrap();
+        assert!(
+            save_desk_state_in(
+                &mut store,
+                profile,
+                1,
+                &desk(2, DeskFilter::Working, Density::Dense),
+                5,
+            )
+            .unwrap_err()
+            .starts_with("desk_state_corrupt:")
+        );
+        assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, corrupt);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_flat_key_patch_cannot_change_authoritative_desk_state() {
+        let (dir, mut store) = ui_store();
+        let profile = "0123456789abcdef";
+        let authoritative = desk(1, DeskFilter::Working, Density::Dense);
+        save_desk_state_in(&mut store, profile, 0, &authoritative, 1).unwrap();
+
+        store
+            .merge_view_ui(profile, 2, |ui| {
+                ui.insert("filter".into(), json!("unavailable"));
+                ui.insert("selected".into(), Value::Null);
+                ui.insert("scroll".into(), json!(99));
+                Ok(())
+            })
+            .unwrap();
+        let row = store.view_preference(profile).unwrap().unwrap();
+        let ui = parse_ui_object(&row.ui).unwrap();
+        assert_eq!(ui["filter"], "unavailable");
+        assert_eq!(ui["scroll"], 99);
+        assert_eq!(DeskState::from_ui(&ui).unwrap(), authoritative);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -817,7 +961,16 @@ mod tests {
         store
             .set_view_preference(profile, &ViewChange::Ui("not-json".into()), 5)
             .unwrap();
-        assert!(save_client_ui_in(&mut store, profile, "{}", 6).is_err());
+        assert!(
+            save_desk_state_in(
+                &mut store,
+                profile,
+                0,
+                &desk(1, DeskFilter::All, Density::Auto),
+                6,
+            )
+            .is_err()
+        );
         assert_eq!(
             store.view_preference(profile).unwrap().unwrap().ui,
             "not-json"
@@ -851,13 +1004,14 @@ mod tests {
         assert!(save_workspace_groups_in(&mut store, profile, 0, &groups(), 5).is_err());
         assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, corrupt);
 
-        save_client_ui_in(
-            &mut store,
-            profile,
-            r#"{"filter":"working","selected":null,"scroll":1}"#,
-            6,
-        )
-        .unwrap();
+        store
+            .merge_view_ui(profile, 6, |ui| {
+                ui.insert("filter".into(), json!("working"));
+                ui.insert("selected".into(), Value::Null);
+                ui.insert("scroll".into(), json!(1));
+                Ok(())
+            })
+            .unwrap();
         save_navigation_history_in(&mut store, profile, 0, &history(1), 7).unwrap();
         let ui = parse_ui_object(&store.view_preference(profile).unwrap().unwrap().ui).unwrap();
         assert_eq!(ui["workspace_groups"]["version"], 99);
@@ -874,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_merged_ui_fails_atomically() {
+    fn oversized_desk_merge_fails_atomically() {
         let (dir, mut store) = ui_store();
         let profile = "0123456789abcdef";
         let empty = serde_json::to_string(&json!({"unknown": ""}))
@@ -886,7 +1040,16 @@ mod tests {
         store
             .set_view_preference(profile, &ViewChange::Ui(encoded.clone()), 1)
             .unwrap();
-        assert!(save_workspace_groups_in(&mut store, profile, 0, &groups(), 2).is_err());
+        assert!(
+            save_desk_state_in(
+                &mut store,
+                profile,
+                0,
+                &desk(1, DeskFilter::All, Density::Comfortable),
+                2,
+            )
+            .is_err()
+        );
         assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, encoded);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
