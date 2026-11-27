@@ -34,7 +34,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
-| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | pending | — |
+| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live-server reattach implemented; cold restoration remains. |
 | M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Settings/provenance foundation; startup and recovery work remains. |
 | M-03 | 복원 범위·제외 대상 설정 | W01 | in progress | Settings/provenance foundation; startup and recovery work remains. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | pending | — |
@@ -92,3 +92,9 @@ Public regressions run with `make test-ci`. Rust changes also run the relevant i
 - Automatic writes re-read the save policy, including in already-running savers. Coordinator duties remain active when saving is disabled.
 - Automatic startup restoration and first-run autosaver activation are not connected in this checkpoint. M-01 through M-05 are not complete.
 - Baseline public gate: 13 tests passed. Session/policy Rust tests: 25 passed. Settings Rust tests: 27 passed. Updated public gate: 18 tests passed. New public storage regressions cover source isolation, retention, legacy reads, explicit/empty opt-out, and policy changes after a save.
+
+## Live-server entry checkpoint
+
+An implicit interactive `masil` invocation reattaches the session with the most recent attach time, without creating panes or restarting agents. Restore `off`, invalid/empty policies, `-f`, control clients, explicit commands, layer-off/core-only servers and a custom `default-client-command` preserve native behavior. `layout` and `agents` both reuse already-running sessions.
+
+Five public startup tests cover these boundaries and switching the last attached session. The combined public gate passes 23 tests. Cold-server restoration and first-run automatic saving remain in progress.

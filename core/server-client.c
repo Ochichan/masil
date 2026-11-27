@@ -2820,8 +2820,47 @@ server_client_default_command(struct cmdq_item *item, __unused void *data)
 	struct client		*c = cmdq_get_client(item);
 	struct cmd_list		*cmdlist;
 	struct cmdq_item	*new_item;
+	struct options_entry	*restore, *layer, *agent;
+	struct session		*s, *last = NULL;
+	struct cmd_parse_result	*pr;
+	char			*printed, *command;
+	int			 native_default;
 
 	cmdlist = options_get_command(global_options, "default-client-command");
+	/* An explicit default-client-command still belongs to the user. */
+	printed = cmd_list_print(cmdlist, 0);
+	native_default = (strcmp(printed, "new-session") == 0);
+	free(printed);
+	restore = options_get(global_s_options, "@masil-session-restore");
+	layer = options_get(global_s_options, "@masil-ui");
+	agent = options_get(global_s_options, "@masil-agent");
+	if ((c->flags & CLIENT_MASIL_WORKSPACE) &&
+	    !(c->flags & (CLIENT_CONTROL|CLIENT_READONLY)) && native_default &&
+	    (layer == NULL || strcmp(options_get_string(global_s_options,
+	    "@masil-ui"), "off") != 0) && agent != NULL &&
+	    *options_get_string(global_s_options, "@masil-agent") != '\0' &&
+	    (restore == NULL || strcmp(options_get_string(global_s_options,
+	    "@masil-session-restore"), "agents") == 0 ||
+	    strcmp(options_get_string(global_s_options,
+	    "@masil-session-restore"), "layout") == 0)) {
+		RB_FOREACH(s, sessions, &sessions) {
+			if (last == NULL || timercmp(&s->last_attached_time,
+			    &last->last_attached_time, >))
+				last = s;
+		}
+		if (last != NULL) {
+			xasprintf(&command, "attach-session -t '$%u'", last->id);
+			pr = cmd_parse_from_string(command, NULL);
+			free(command);
+			if (pr->status == CMD_PARSE_SUCCESS) {
+				new_item = cmdq_get_command(pr->cmdlist, NULL);
+				cmd_list_free(pr->cmdlist);
+				cmdq_insert_after(item, new_item);
+				return (CMD_RETURN_NORMAL);
+			}
+			free(pr->error);
+		}
+	}
 	if ((c->flags & CLIENT_READONLY) &&
 	    !cmd_list_all_have(cmdlist, CMD_READONLY))
 		new_item = cmdq_get_callback(server_client_read_only, NULL);
