@@ -75,6 +75,130 @@ class ManagedRestore(_ManagedAgents):
         args = [entry['snapshot'], entry['digest'], str(entry['index'])]
         return args, self.session_cli('conversation', *args)
 
+    def provider_history(self, reference='provider-native-session'):
+        path = self.server.path / '.codex/sessions/2026/11/27/rollout.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'type': 'session_meta', 'payload': {
+            'id': reference, 'cwd': str(self.server.path), 'title': '- 한글 review'}}) + '\n')
+        return path
+
+    def test_provider_history_is_explicit_readonly_and_resumes_through_durable_admission(self):
+        path = self.provider_history()
+        before = path.read_bytes()
+        panes = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        self.assertEqual(self.session_cli('conversations')['conversations'], [])
+        found = self.session_cli('provider-conversations', 'codex', 'ㅎㄱ review')
+        self.assertEqual(found['source'], 'codex')
+        self.assertEqual(found['scanned_snapshots'], 1)
+        self.assertEqual(len(found['conversations']), 1)
+        claude = self.server.path / '.claude/projects/project/claude-history.jsonl'
+        claude.parent.mkdir(parents=True)
+        claude.write_text(json.dumps({'type': 'user', 'sessionId': 'claude-history',
+            'cwd': str(self.server.path), 'message': {'content': 'previous Claude work'}}) + '\n')
+        other = self.session_cli('provider-conversations', 'claude', 'Claude')
+        self.assertEqual(other['source'], 'claude')
+        self.assertEqual(other['conversations'][0]['session_ref'], 'claude-history')
+        entry = found['conversations'][0]
+        args = [entry['snapshot'], entry['digest'], str(entry['index'])]
+        detail = self.session_cli('conversation', *args)
+        self.assertEqual(detail['reason'], 'provider_history_found')
+        self.session_cli('copy-conversation', *args)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), panes)
+        self.assertEqual(path.read_bytes(), before)
+        resumed = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'])
+        self.assertEqual(resumed['stage'], 'process_started', resumed)
+        self.assertFalse(resumed['native_session_verified'])
+        wait_for(lambda: self.cli('get', entry['name'])['process'] == 'running', 4)
+        agent = self.cli('get', entry['name'])
+        self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'])
+        self.assertEqual(self.cli('get', entry['name'])['run'], agent['run'])
+        self.assertEqual(len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()), 2)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_provider_history_selection_refuses_changed_deleted_and_unsafe_sources(self):
+        path = self.provider_history()
+        entry = self.session_cli('provider-conversations', 'codex')['conversations'][0]
+        args = [entry['snapshot'], entry['digest'], '0']
+        detail = self.session_cli('conversation', *args)
+        before = self.server.text('list-panes', '-a', '-F', '#{pane_id}')
+        path.write_text(path.read_text() + '\n')
+        refused = self.session_cli('resume-conversation', *args, detail['boot'], detail['operation_id'], check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('identity_mismatch', refused.stderr)
+        path.unlink()
+        missing = self.session_cli('conversation', *args, check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('target_absent', missing.stderr)
+        unsafe = 'provider.codex.' + b'../outside.jsonl'.hex()
+        rejected = self.session_cli('conversation', unsafe, entry['digest'], '0', check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('invalid_argument', rejected.stderr)
+        unsupported = self.session_cli('provider-conversations', 'gemini', check=False)
+        self.assertNotEqual(unsupported.returncode, 0)
+        self.assertIn('unsupported_provider', unsupported.stderr)
+        self.assertEqual(self.server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
+    def test_provider_history_rejects_symlinks_fifos_and_invalid_native_references(self):
+        path = self.provider_history()
+        path.with_name('symlink.jsonl').symlink_to(path)
+        os.mkfifo(path.with_name('fifo.jsonl'))
+        path.with_name('invalid.jsonl').write_text(json.dumps({'type': 'session_meta', 'payload': {
+            'id': '--new-session', 'cwd': str(self.server.path)}}) + '\n')
+        found = self.session_cli('provider-conversations', 'codex')
+        self.assertEqual(len(found['conversations']), 1)
+        self.assertEqual(found['unreadable_snapshots'], 3)
+        self.assertEqual(self.session_cli('conversations')['conversations'], [])
+
+    def test_provider_history_native_chooser_reads_only_after_selection_and_opens_reference(self):
+        import select
+        path = self.provider_history()
+        self.server.run('set-environment', '-g', 'PATH', self.env['PATH'])
+        master, child = start_client(self.server, '-f', '/dev/null', 'attach-session', '-t', 'main',
+                                     width=40, height=20)
+        try:
+            wait_for(lambda: bool(client_sessions(self.server)))
+            client = self.server.text('list-clients', '-F', '#{client_name}').strip()
+            output = bytearray()
+            def visible(text):
+                while select.select([master], [], [], 0)[0]:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+                return text.encode() in output
+            self.session_cli('--client', client, 'conversations-menu', '', '1', check=False)
+            wait_for(lambda: visible('No saved conversations'))
+            wait_for(lambda: visible('Cancel'))
+            output.clear()
+            os.write(master, b'p')
+            wait_for(lambda: visible('~/.codex/sessions'))
+            wait_for(lambda: visible('Cancel'))
+            self.assertEqual(self.cli('list')['agents'], [])
+            output.clear()
+            os.write(master, b'2')
+            wait_for(lambda: visible('한글 review'))
+            wait_for(lambda: visible('Cancel'))
+            output.clear()
+            os.write(master, b'1')
+            wait_for(lambda: visible('Local history; binding unverified'))
+            wait_for(lambda: visible('Copy resume command'))
+            wait_for(lambda: visible('Cancel'))
+            os.write(master, b'c')
+            wait_for(lambda: 'provider-native-session' in self.server.run(
+                'show-buffer', '-b', 'masil-resume', check=False).stdout)
+            entry = self.session_cli('provider-conversations', 'codex')['conversations'][0]
+            output.clear()
+            self.session_cli('--client', client, 'conversation-item', entry['snapshot'], entry['digest'], '0', check=False)
+            wait_for(lambda: visible('Cancel'))
+            os.write(master, b'r')
+            wait_for(lambda: any(agent['name'] == entry['name'] and agent['process'] == 'running'
+                                for agent in self.cli('list')['agents']), 5)
+            pane = self.cli('get', entry['name'])['pane_id']
+            wait_for(lambda: self.server.text('list-clients', '-F', '#{pane_id}').strip() == pane)
+            self.assertTrue(path.is_file())
+        finally:
+            stop_client(master, child)
+
     def test_conversation_history_search_is_scoped_readonly_and_copies_native_command(self):
         self.start('builder', '--', '--literal', 'never replay this prompt')
         self.report_session('builder', 'history-native-session')
@@ -361,7 +485,7 @@ class ManagedRestore(_ManagedAgents):
             wait_for(lambda: visible('Next'))
             self.assertTrue(visible('builder-00'))
             output.clear()
-            os.write(master, b'Gkkk\r')  # Last (Cancel), then Back, Search, Next.
+            os.write(master, b'\x0e')  # Next page (C-n), independent of toolbar rows.
             wait_for(lambda: visible('builder-09'))
             wait_for(lambda: visible('Previous'))
             os.write(master, b'q')

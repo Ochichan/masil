@@ -1,5 +1,5 @@
-//! On-demand search of Masil's own saved native references. No provider-home
-//! scan or second persistent store is needed to find a saved conversation.
+//! Saved-reference search and explicit provider-history lookup. The default
+//! workspace search reads only Masil snapshots, without another persistent store.
 
 use super::*;
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ pub(crate) struct Conversation {
 
 #[derive(Serialize)]
 pub(crate) struct Listing {
+    pub source: String,
     pub conversations: Vec<Conversation>,
     pub truncated: bool,
     pub unreadable_snapshots: usize,
@@ -57,20 +58,32 @@ fn entries(name: &str, digest: &str, snapshot: &Snapshot) -> Vec<Conversation> {
 }
 
 pub(crate) fn list(socket: &str, query: &str) -> Result<Listing, String> {
-    if query.len() > 4096 || query.chars().any(char::is_control) {
-        return Err(
-            "conversation search must be at most 4096 bytes without control characters".into(),
-        );
-    }
+    validate_query(query)?;
     let dir = snapshot_dir()?;
     let source = Source::current(socket)?;
     let mut result = Listing {
+        source: "workspace".into(),
         conversations: Vec::new(),
         truncated: false,
         unreadable_snapshots: 0,
         other_sources: 0,
         scanned_snapshots: 0,
     };
+    list_saved(&dir, &source, &mut result)?;
+    rank(&mut result, query);
+    Ok(result)
+}
+
+fn validate_query(query: &str) -> Result<(), String> {
+    if query.len() > 4096 || query.chars().any(char::is_control) {
+        return Err(
+            "conversation search must be at most 4096 bytes without control characters".into(),
+        );
+    }
+    Ok(())
+}
+
+fn list_saved(dir: &Path, source: &Source, result: &mut Listing) -> Result<(), String> {
     let mut names = Vec::new();
     for (index, entry) in fs::read_dir(&dir)
         .map_err(|e| format!("reading session history: {e}"))?
@@ -124,7 +137,7 @@ pub(crate) fn list(socket: &str, query: &str) -> Result<Listing, String> {
             break;
         }
         match decode_snapshot(&text) {
-            Ok(snapshot) if snapshot.source.as_ref() == Some(&source) => {
+            Ok(snapshot) if snapshot.source.as_ref() == Some(source) => {
                 let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
                 result
                     .conversations
@@ -134,8 +147,81 @@ pub(crate) fn list(socket: &str, query: &str) -> Result<Listing, String> {
             Err(_) => result.unreadable_snapshots += 1,
         }
     }
-    rank(&mut result, query);
-    Ok(result)
+    Ok(())
+}
+
+fn provider_home() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| "provider history requires an absolute HOME directory".into())
+}
+
+pub(super) fn provider_source(token: &str) -> Option<&str> {
+    let (provider, _) = token.strip_prefix("provider.")?.split_once('.')?;
+    matches!(provider, "claude" | "codex").then_some(provider)
+}
+
+fn provider_entry(entry: provider_history::Entry) -> Conversation {
+    let encoded = entry
+        .relative_source
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let identity = format!("{:x}", Sha256::digest(entry.session_ref.as_bytes()));
+    Conversation {
+        snapshot: format!("provider.{}.{encoded}", entry.provider),
+        digest: entry.digest,
+        index: 0,
+        name: format!("{}-{}", entry.provider, &identity[..12]),
+        provider: entry.provider,
+        session_ref: entry.session_ref,
+        cwd: entry.cwd,
+        title: entry.title.unwrap_or_default(),
+        saved_at_ms: entry.saved_at_ms,
+    }
+}
+
+pub(super) fn list_provider(provider: &str, query: &str) -> Result<Listing, String> {
+    validate_query(query)?;
+    let scanned = provider_history::scan(&provider_home()?, provider)?;
+    let mut listing = Listing {
+        source: provider.into(),
+        conversations: scanned.entries.into_iter().map(provider_entry).collect(),
+        truncated: scanned.truncated,
+        unreadable_snapshots: scanned.unreadable,
+        other_sources: 0,
+        scanned_snapshots: scanned.scanned_files,
+    };
+    rank(&mut listing, query);
+    Ok(listing)
+}
+
+fn provider_path(token: &str) -> Result<(&str, String), String> {
+    let provider = provider_source(token)
+        .ok_or("unsupported_provider: provider history supports claude and codex")?;
+    let encoded = token
+        .strip_prefix("provider.")
+        .and_then(|s| s.split_once('.'))
+        .unwrap()
+        .1;
+    if encoded.is_empty() || encoded.len() > 8190 || encoded.len() % 2 != 0 {
+        return Err("invalid_argument: invalid provider history selection".into());
+    }
+    let bytes = encoded
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or("invalid_argument: invalid provider history selection")?;
+    let path = String::from_utf8(bytes)
+        .map_err(|_| "invalid_argument: provider history selection is not UTF-8")?;
+    Ok((provider, path))
 }
 
 fn rank(result: &mut Listing, query: &str) {
@@ -183,6 +269,14 @@ pub(crate) fn resolve(
     digest: &str,
     index: usize,
 ) -> Result<Conversation, String> {
+    if name.starts_with("provider.") {
+        if index != 0 {
+            return Err("invalid_argument: invalid provider history index".into());
+        }
+        let (provider, source) = provider_path(name)?;
+        return provider_history::resolve(&provider_home()?, provider, &source, digest)
+            .map(provider_entry);
+    }
     let (_, snapshot) = history::load_checked(name, digest)?;
     if snapshot.source.as_ref() != Some(&Source::current(socket)?) {
         return Err("conversation_source_changed: this history belongs to another server".into());
@@ -221,10 +315,12 @@ pub(super) fn detail(
     let operation_id = format!("history.{:x}", Sha256::digest(token.as_bytes()));
     // Native provider history has not been scanned. Never claim this saved
     // reference still exists, or that a requested conversation is verified.
-    let reason = if Path::new(&entry.cwd).is_dir() {
-        "native_history_unverified"
-    } else {
+    let reason = if !Path::new(&entry.cwd).is_dir() {
         "missing_working_directory"
+    } else if provider_source(name).is_some() {
+        "provider_history_found"
+    } else {
+        "native_history_unverified"
     };
     Ok(
         json!({"entry":entry,"boot":boot,"operation_id":&operation_id[..63],
@@ -329,8 +425,37 @@ mod tests {
     }
 
     #[test]
+    fn provider_selection_round_trips_literal_paths_and_rejects_malformed_tokens() {
+        let source = "2026/한글 'quotes'/rollout.jsonl";
+        let entry = provider_entry(provider_history::Entry {
+            provider: "codex".into(),
+            session_ref: "session-1".into(),
+            cwd: "/project".into(),
+            title: None,
+            relative_source: source.into(),
+            digest: "a".repeat(64),
+            saved_at_ms: 1,
+        });
+        assert_eq!(
+            provider_path(&entry.snapshot).unwrap(),
+            ("codex", source.to_owned())
+        );
+        assert!(entry.name.len() <= 32);
+        for token in [
+            "provider.codex.",
+            "provider.codex.1",
+            "provider.codex.zz",
+            "provider.unknown.00",
+        ] {
+            assert!(provider_path(token).is_err());
+        }
+        assert!(provider_source("20261127-120000-auto").is_none());
+    }
+
+    #[test]
     fn newest_reference_wins_and_providers_remain_distinct() {
         let mut list = Listing {
+            source: "workspace".into(),
             conversations: vec![
                 entry("old", "codex", "one", 1),
                 entry("renamed", "codex", "one", 2),

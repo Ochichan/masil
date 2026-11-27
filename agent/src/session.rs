@@ -27,6 +27,7 @@ mod history_menu;
 mod lifecycle;
 mod native;
 pub(crate) mod policy;
+mod provider_history;
 mod recovery;
 mod report;
 mod report_menu;
@@ -151,6 +152,7 @@ fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
      save [--auto]|list|policy|startup|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
      history|conversations [QUERY]|conversation SNAPSHOT DIGEST INDEX|resume-conversation SNAPSHOT DIGEST INDEX BOOT OPERATION|\
+     provider-conversations PROVIDER [QUERY]|\
      preview [NAME]|restore [NAME]|restore-reviewed NAME DIGEST|menu [PAGE]|report|report-menu [PAGE]|\
      retry-recovery DIGEST INDEX BOOT|autosave [--boot]"
         .into()
@@ -199,6 +201,45 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["provider-conversations", provider] | ["provider-conversations", provider, _] => Ok((
+            0,
+            Some(
+                serde_json::to_string(&conversations::list_provider(
+                    provider,
+                    words.get(2).copied().unwrap_or(""),
+                )?)
+                .map_err(|error| error.to_string())?,
+            ),
+        )),
+        ["conversation-providers"] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("conversation-providers requires --client")?;
+            conversation_menu::providers(server, &options.socket, client, korean)?;
+            Ok((0, None))
+        }
+        ["provider-conversations-menu", provider, query, page] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("provider-conversations-menu requires --client")?;
+            let page = page
+                .parse::<usize>()
+                .ok()
+                .and_then(|p| p.checked_sub(1))
+                .ok_or("invalid history page")?;
+            conversation_menu::provider_menu(
+                server,
+                &options.socket,
+                client,
+                korean,
+                provider,
+                query,
+                page,
+            )?;
+            Ok((0, None))
+        }
         ["conversation", name, digest, index] => Ok((
             0,
             Some(

@@ -9,7 +9,6 @@ use std::path::Path;
 const MIN_WIDTH: usize = 40;
 const BORDER_ROWS: usize = 2;
 const SEPARATOR_ROWS: usize = 2;
-const ACTION_ROWS: usize = 3;
 const PAGING_ROWS: usize = 3;
 const MAX_PAGE_ITEMS: usize = 9;
 const BORDER_COLUMNS: usize = 4;
@@ -48,8 +47,9 @@ fn page_for(
     height: usize,
     page: usize,
     scope_rows: usize,
+    action_rows: usize,
 ) -> Result<Page, PageError> {
-    let fixed = scope_rows + SEPARATOR_ROWS + ACTION_ROWS;
+    let fixed = scope_rows + SEPARATOR_ROWS + action_rows;
     let displayed = total.max(1);
     let without_paging = height.saturating_sub(BORDER_ROWS + fixed);
     if displayed <= without_paging.min(MAX_PAGE_ITEMS) {
@@ -92,50 +92,94 @@ fn project(cwd: &str) -> &str {
 }
 
 fn conversation_label(entry: &Conversation, korean: bool, width: usize) -> Option<String> {
-    let name = if entry.name.is_empty() {
+    let external = conversations::provider_source(&entry.snapshot).is_some();
+    let name = if external && !entry.title.is_empty() {
+        &entry.title
+    } else if entry.name.is_empty() {
         text(korean, "unnamed", "이름 없음")
     } else {
         &entry.name
     };
-    literal_label(
-        &format!("{name} · {} · {}", entry.provider, project(&entry.cwd)),
-        width,
-    )
+    let label = if external {
+        // A provider title may begin with the native menu's disabled marker.
+        format!("{} · {name} · {}", entry.provider, project(&entry.cwd))
+    } else {
+        format!("{name} · {} · {}", entry.provider, project(&entry.cwd))
+    };
+    literal_label(&label, width)
 }
 
 fn scope_rows(listing: &Listing, korean: bool) -> Vec<String> {
     let mut rows = vec![if korean {
-        format!(
-            "저장본 {}개 · 대화 {}개",
-            listing.scanned_snapshots,
-            listing.conversations.len()
-        )
+        match listing.source.as_str() {
+            "workspace" => format!(
+                "저장본 {}개 · 대화 {}개",
+                listing.scanned_snapshots,
+                listing.conversations.len()
+            ),
+            "claude" | "codex" => format!(
+                "기록 파일 {}개 · 대화 {}개",
+                listing.scanned_snapshots,
+                listing.conversations.len()
+            ),
+            _ => format!(
+                "항목 {}개 · 대화 {}개",
+                listing.scanned_snapshots,
+                listing.conversations.len()
+            ),
+        }
     } else {
-        format!(
-            "Snapshots {} · conversations {}",
-            listing.scanned_snapshots,
-            listing.conversations.len()
-        )
+        match listing.source.as_str() {
+            "workspace" => format!(
+                "Snapshots {} · conversations {}",
+                listing.scanned_snapshots,
+                listing.conversations.len()
+            ),
+            "claude" | "codex" => format!(
+                "History files {} · conversations {}",
+                listing.scanned_snapshots,
+                listing.conversations.len()
+            ),
+            _ => format!(
+                "Items {} · conversations {}",
+                listing.scanned_snapshots,
+                listing.conversations.len()
+            ),
+        }
     }];
     if listing.other_sources > 0 {
-        rows.push(if korean {
+        rows.push(if listing.source == "workspace" && korean {
             format!("다른 서버 저장본 {}개 제외", listing.other_sources)
-        } else {
+        } else if listing.source == "workspace" {
             format!(
                 "Ignored {} snapshots from other servers",
                 listing.other_sources
             )
+        } else if korean {
+            format!("관련 없는 기록 파일 {}개 제외", listing.other_sources)
+        } else {
+            format!("Ignored {} unrelated history files", listing.other_sources)
         });
     }
     if listing.unreadable_snapshots > 0 {
-        rows.push(if korean {
+        rows.push(if listing.source == "workspace" && korean {
             format!(
                 "읽을 수 없는 저장본 {}개 건너뜀",
                 listing.unreadable_snapshots
             )
-        } else {
+        } else if listing.source == "workspace" {
             format!(
                 "Skipped {} unreadable snapshots",
+                listing.unreadable_snapshots
+            )
+        } else if korean {
+            format!(
+                "읽을 수 없는 기록 파일 {}개 건너뜀",
+                listing.unreadable_snapshots
+            )
+        } else {
+            format!(
+                "Skipped {} unreadable history files",
                 listing.unreadable_snapshots
             )
         });
@@ -163,10 +207,16 @@ fn prompt_initial(query: &str) -> String {
 /// expands `#{qs:1}`, which single-quotes that argument for sh, including an
 /// empty value. `##` survives the
 /// display-menu format pass as the one `#` run-shell must see.
-fn search_prompt(socket: &str, client: &str, query: &str, korean: bool) -> Result<String, String> {
+fn search_prompt(
+    socket: &str,
+    client: &str,
+    provider: Option<&str>,
+    query: &str,
+    korean: bool,
+) -> Result<String, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let executable = executable.to_str().ok_or("program path is not UTF-8")?;
-    let shell = [
+    let mut words = vec![
         "exec".to_owned(),
         shell_word(executable),
         "session".to_owned(),
@@ -175,12 +225,21 @@ fn search_prompt(socket: &str, client: &str, query: &str, korean: bool) -> Resul
         "--client".to_owned(),
         shell_word(client),
         "--".to_owned(),
-        "conversations-menu".to_owned(),
-        "#{qs:1}".to_owned(),
-        "1".to_owned(),
-    ]
-    .join(" ")
-    .replace('#', "##");
+    ];
+    match provider {
+        Some(provider) => words.extend([
+            "provider-conversations-menu".to_owned(),
+            provider.to_owned(),
+            "#{qs:1}".to_owned(),
+            "1".to_owned(),
+        ]),
+        None => words.extend([
+            "conversations-menu".to_owned(),
+            "#{qs:1}".to_owned(),
+            "1".to_owned(),
+        ]),
+    }
+    let shell = words.join(" ").replace('#', "##");
     let prompt = text(korean, "Search conversations:", "대화 검색:");
     let initial = prompt_initial(query);
     Ok(format!(
@@ -200,6 +259,142 @@ pub(super) fn menu(
     requested_page: usize,
 ) -> Result<(), String> {
     let listing = conversations::list(socket, query)?;
+    listing_menu(
+        server,
+        socket,
+        client,
+        korean,
+        None,
+        query,
+        requested_page,
+        listing,
+    )
+}
+
+fn provider_name(provider: &str, korean: bool) -> Option<&'static str> {
+    match (provider, korean) {
+        ("claude", false) => Some("Claude history"),
+        ("claude", true) => Some("Claude 기록"),
+        ("codex", false) => Some("Codex history"),
+        ("codex", true) => Some("Codex 기록"),
+        _ => None,
+    }
+}
+
+pub(super) fn providers(
+    server: &Server,
+    socket: &str,
+    client: &str,
+    korean: bool,
+) -> Result<(), String> {
+    let target = client_target(server, client).map_err(|_| {
+        text(
+            korean,
+            "Could not find the requesting terminal",
+            "요청한 터미널을 찾지 못했습니다",
+        )
+        .to_owned()
+    })?;
+    let geometry = menu_geometry(server, client, &target).map_err(|_| {
+        text(
+            korean,
+            "Could not read the terminal size",
+            "터미널 크기를 확인하지 못했습니다",
+        )
+        .to_owned()
+    })?;
+    if geometry.width < MIN_WIDTH || geometry.height < 7 {
+        return Err(text(
+            korean,
+            "Terminal is too small for provider history",
+            "제공자 기록을 열기에는 터미널이 너무 작습니다",
+        )
+        .to_owned());
+    }
+    let title = safe_label(
+        text(korean, "Provider history", "제공자 기록"),
+        geometry.width.saturating_sub(BORDER_COLUMNS),
+    )?;
+    let mut args = base_args(client, &target, title);
+    let width = geometry
+        .width
+        .saturating_sub(BORDER_COLUMNS + HOTKEY_COLUMNS);
+    action(
+        &mut args,
+        safe_label("Claude · ~/.claude/projects", width)?,
+        "1",
+        run_self(
+            socket,
+            client,
+            &["provider-conversations-menu", "claude", "", "1"],
+        )?,
+    );
+    action(
+        &mut args,
+        safe_label("Codex · ~/.codex/sessions", width)?,
+        "2",
+        run_self(
+            socket,
+            client,
+            &["provider-conversations-menu", "codex", "", "1"],
+        )?,
+    );
+    separator(&mut args);
+    action(
+        &mut args,
+        safe_label(
+            text(korean, "Workspace conversations", "작업 공간 대화"),
+            width,
+        )?,
+        "b",
+        run_self(socket, client, &["conversations-menu", "", "1"])?,
+    );
+    action(
+        &mut args,
+        safe_label(text(korean, "Cancel", "취소"), width)?,
+        "q",
+        String::new(),
+    );
+    display(server, &args)
+}
+
+pub(super) fn provider_menu(
+    server: &Server,
+    socket: &str,
+    client: &str,
+    korean: bool,
+    provider: &str,
+    query: &str,
+    requested_page: usize,
+) -> Result<(), String> {
+    provider_name(provider, korean).ok_or("unsupported conversation history provider")?;
+    let listing = conversations::list_provider(provider, query)?;
+    listing_menu(
+        server,
+        socket,
+        client,
+        korean,
+        Some(provider),
+        query,
+        requested_page,
+        listing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn listing_menu(
+    server: &Server,
+    socket: &str,
+    client: &str,
+    korean: bool,
+    provider: Option<&str>,
+    query: &str,
+    requested_page: usize,
+    listing: Listing,
+) -> Result<(), String> {
+    if listing.source != provider.unwrap_or("workspace") {
+        return Err("conversation history source changed".into());
+    }
     let target = client_target(server, client).map_err(|_| {
         text(
             korean,
@@ -225,11 +420,13 @@ pub(super) fn menu(
         .to_owned());
     }
     let scope = scope_rows(&listing, korean);
+    let action_rows = if provider.is_some() { 3 } else { 4 };
     let page = page_for(
         listing.conversations.len(),
         geometry.height,
         requested_page,
         scope.len(),
+        action_rows,
     )
     .map_err(|error| {
         match error {
@@ -246,12 +443,13 @@ pub(super) fn menu(
         }
         .to_owned()
     })?;
+    let base_title = provider
+        .and_then(|provider| provider_name(provider, korean))
+        .unwrap_or_else(|| text(korean, "Conversation search", "대화 검색"));
     let title_text = if query.is_empty() {
-        text(korean, "Conversation search", "대화 검색").to_owned()
-    } else if korean {
-        format!("대화 검색 · {query}")
+        base_title.to_owned()
     } else {
-        format!("Conversation search · {query}")
+        format!("{base_title} · {query}")
     };
     let title = safe_label(&title_text, geometry.width.saturating_sub(BORDER_COLUMNS))?;
     let mut args = base_args(client, &target, title);
@@ -288,7 +486,14 @@ pub(super) fn menu(
         );
     }
     if listing.conversations.is_empty() {
-        let empty = if query.is_empty() {
+        let empty = if query.is_empty() && provider.is_some() {
+            text(
+                korean,
+                "No provider conversations found",
+                "제공자 대화를 찾지 못했습니다",
+            )
+            .to_owned()
+        } else if query.is_empty() {
             text(korean, "No saved conversations", "저장된 대화가 없습니다").to_owned()
         } else if korean {
             format!("검색 결과 없음: {query}")
@@ -301,28 +506,56 @@ pub(super) fn menu(
         separator(&mut args);
         if page.previous {
             let page_number = requested_page.to_string();
-            action(
-                &mut args,
-                safe_label(text(korean, "‹ Previous", "‹ 이전"), item_width)?,
-                "",
-                run_self(
+            let command = match provider {
+                Some(provider) => run_self(
+                    socket,
+                    client,
+                    &[
+                        "--",
+                        "provider-conversations-menu",
+                        provider,
+                        query,
+                        &page_number,
+                    ],
+                )?,
+                None => run_self(
                     socket,
                     client,
                     &["--", "conversations-menu", query, &page_number],
                 )?,
+            };
+            action(
+                &mut args,
+                safe_label(text(korean, "‹ Previous", "‹ 이전"), item_width)?,
+                "C-p",
+                command,
             );
         }
         if page.next {
             let page_number = (requested_page + 2).to_string();
-            action(
-                &mut args,
-                safe_label(text(korean, "Next ›", "다음 ›"), item_width)?,
-                "",
-                run_self(
+            let command = match provider {
+                Some(provider) => run_self(
+                    socket,
+                    client,
+                    &[
+                        "--",
+                        "provider-conversations-menu",
+                        provider,
+                        query,
+                        &page_number,
+                    ],
+                )?,
+                None => run_self(
                     socket,
                     client,
                     &["--", "conversations-menu", query, &page_number],
                 )?,
+            };
+            action(
+                &mut args,
+                safe_label(text(korean, "Next ›", "다음 ›"), item_width)?,
+                "C-n",
+                command,
             );
         }
     }
@@ -331,16 +564,31 @@ pub(super) fn menu(
         &mut args,
         safe_label(text(korean, "Search", "검색"), item_width)?,
         "/",
-        search_prompt(socket, client, query, korean)?,
+        search_prompt(socket, client, provider, query, korean)?,
     );
+    if provider.is_none() {
+        action(
+            &mut args,
+            safe_label(text(korean, "Provider history", "제공자 기록"), item_width)?,
+            "p",
+            run_self(socket, client, &["conversation-providers"])?,
+        );
+    }
+    let (back_label, back_command) = match provider {
+        Some(_) => (
+            text(korean, "Provider chooser", "제공자 선택"),
+            run_self(socket, client, &["conversation-providers"])?,
+        ),
+        None => (
+            text(korean, "Back to snapshots", "저장본으로 돌아가기"),
+            run_self(socket, client, &["menu"])?,
+        ),
+    };
     action(
         &mut args,
-        safe_label(
-            text(korean, "Back to snapshots", "저장본으로 돌아가기"),
-            item_width,
-        )?,
+        safe_label(back_label, item_width)?,
         "b",
-        run_self(socket, client, &["menu"])?,
+        back_command,
     );
     action(
         &mut args,
@@ -355,6 +603,10 @@ fn reason_label(reason: &str, korean: bool) -> String {
     let known = match reason {
         "missing_working_directory" => Some(("Directory missing", "경로 없음")),
         "native_history_unverified" => Some(("History: unverified", "이력: 미확인")),
+        "provider_history_found" => Some((
+            "Local history; binding unverified",
+            "로컬 이력; 연결 미확인",
+        )),
         "provider_unsupported" => Some(("Native resume unsupported", "네이티브 재개 미지원")),
         "conversation_missing" => Some(("Conversation reference missing", "대화 참조 없음")),
         _ => None,
@@ -493,14 +745,25 @@ pub(super) fn item(
             &["copy-conversation", name, digest, &index_text],
         )?,
     );
+    let (back_label, back_command) = match conversations::provider_source(name) {
+        Some(provider) => (
+            provider_name(provider, korean).unwrap_or("Provider history"),
+            run_self(
+                socket,
+                client,
+                &["provider-conversations-menu", provider, "", "1"],
+            )?,
+        ),
+        None => (
+            text(korean, "Back to conversations", "대화 목록으로 돌아가기"),
+            run_self(socket, client, &["conversations-menu", "", "1"])?,
+        ),
+    };
     action(
         &mut args,
-        safe_label(
-            text(korean, "Back to conversations", "대화 목록으로 돌아가기"),
-            action_width,
-        )?,
+        safe_label(back_label, action_width)?,
         "b",
-        run_self(socket, client, &["conversations-menu", "", "1"])?,
+        back_command,
     );
     action(
         &mut args,
@@ -531,6 +794,7 @@ mod tests {
 
     fn listing() -> Listing {
         Listing {
+            source: "workspace".into(),
             conversations: vec![entry()],
             truncated: true,
             unreadable_snapshots: 2,
@@ -542,7 +806,7 @@ mod tests {
     #[test]
     fn pages_account_for_scope_rows_and_stay_bounded() {
         assert_eq!(
-            page_for(2, 14, 0, 1),
+            page_for(2, 14, 0, 1, 4),
             Ok(Page {
                 start: 0,
                 end: 2,
@@ -551,16 +815,16 @@ mod tests {
             })
         );
         assert_eq!(
-            page_for(7, 14, 0, 1),
+            page_for(7, 14, 0, 1, 4),
             Ok(Page {
                 start: 0,
-                end: 3,
+                end: 2,
                 previous: false,
                 next: true,
             })
         );
         assert_eq!(
-            page_for(7, 14, 2, 1),
+            page_for(7, 14, 3, 1, 4),
             Ok(Page {
                 start: 6,
                 end: 7,
@@ -568,8 +832,9 @@ mod tests {
                 next: false,
             })
         );
-        assert_eq!(page_for(7, 14, 3, 1), Err(PageError::OutOfRange));
-        assert_eq!(page_for(4, 10, 0, 2), Err(PageError::TooShort));
+        assert_eq!(page_for(7, 14, 4, 1, 4), Err(PageError::OutOfRange));
+        assert_eq!(page_for(4, 10, 0, 2, 4), Err(PageError::TooShort));
+        assert_eq!(page_for(7, 14, 0, 1, 3).unwrap().end, 3);
     }
 
     #[test]
@@ -578,17 +843,40 @@ mod tests {
         assert!(label.contains("작성 ##도우미"));
         assert!(label.contains("codex"));
         assert!(label.contains("한글"));
+        let mut external = entry();
+        external.snapshot = "provider.codex.61".into();
+        external.title = "- fix failing tests".into();
+        let label = conversation_label(&external, false, 32).unwrap();
+        assert!(label.starts_with("codex"));
+        assert!(!label.starts_with('-'));
+        assert!(label.contains("- fix"));
         let rows = scope_rows(&listing(), false);
         assert!(rows.iter().any(|row| row.contains("other servers")));
         assert!(rows.iter().any(|row| row.contains("unreadable")));
         assert!(rows.iter().any(|row| row.contains("limited")));
+        let mut provider = listing();
+        provider.source = "claude".into();
+        let provider_rows = scope_rows(&provider, false);
+        assert!(provider_rows[0].contains("History files 4"));
+        assert!(
+            provider_rows
+                .iter()
+                .any(|row| row.contains("history files"))
+        );
+        assert_eq!(provider_name("claude", false), Some("Claude history"));
+        assert_eq!(provider_name("codex", true), Some("Codex 기록"));
+        assert_eq!(provider_name("other", false), None);
+        assert_eq!(
+            conversations::provider_source("provider.claude.2f746d70"),
+            Some("claude")
+        );
     }
 
     #[test]
     fn prompt_uses_a_positional_argument_and_shell_quote_format() {
         let query =
             "a,b '; display-message hacked #(touch /tmp/pwned) ## #{pane_title} %1 %Y %% \"";
-        let command = search_prompt("/tmp/socket", "/dev/tty", query, false).unwrap();
+        let command = search_prompt("/tmp/socket", "/dev/tty", None, query, false).unwrap();
         assert!(command.starts_with("command-prompt -l "));
         assert!(command.contains("%1"));
         assert!(command.contains("##{qs:1}"));
@@ -596,6 +884,9 @@ mod tests {
         let after_menu = prompt_initial(query).replace("##", "#");
         let after_prompt = after_menu.replace("%%", "%").replace("##", "#");
         assert_eq!(after_prompt, query);
+        let provider =
+            search_prompt("/tmp/socket", "/dev/tty", Some("claude"), query, false).unwrap();
+        assert!(provider.contains("provider-conversations-menu claude"));
     }
 
     #[test]
@@ -622,5 +913,12 @@ mod tests {
         );
         assert!(rows.iter().all(|row| !row.contains("success")));
         assert!(rows.iter().all(|row| !row.contains("private prompt")));
+        let mut provider = detail;
+        provider.reason = "provider_history_found".into();
+        assert!(
+            detail_rows(&provider, false)
+                .iter()
+                .any(|row| row == "Local history; binding unverified")
+        );
     }
 }
