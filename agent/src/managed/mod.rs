@@ -3024,17 +3024,60 @@ impl Manager {
         agent: &Agent,
         origin: Option<&str>,
     ) -> Result<Option<String>, String> {
-        self.native
-            .navigate(
-                &agent.boot,
-                &agent.pane_id,
-                &agent.generation,
-                origin,
-                &self.native.socket,
-            )
-            .await
+        self.focus_from_inner(agent, origin, None).await
+    }
+
+    pub async fn focus_from_guarded(
+        &self,
+        agent: &Agent,
+        origin: Option<&str>,
+        guard: &native_ui::FocusGuard,
+    ) -> Result<Option<String>, String> {
+        guard.check()?;
+        let current = self.get_identity(&agent.pane_id).await?;
+        guard.check()?;
+        if current.run != agent.run {
+            return Err("identity_mismatch: agent run changed before focus".into());
+        }
+        self.focus_from_inner(agent, origin, Some(guard)).await
+    }
+
+    async fn focus_from_inner(
+        &self,
+        agent: &Agent,
+        origin: Option<&str>,
+        guard: Option<&native_ui::FocusGuard>,
+    ) -> Result<Option<String>, String> {
+        let result = match guard {
+            Some(guard) => {
+                self.native
+                    .navigate_guarded(
+                        &agent.boot,
+                        &agent.pane_id,
+                        &agent.generation,
+                        origin,
+                        &self.native.socket,
+                        guard,
+                    )
+                    .await
+            }
+            None => {
+                self.native
+                    .navigate(
+                        &agent.boot,
+                        &agent.pane_id,
+                        &agent.generation,
+                        origin,
+                        &self.native.socket,
+                    )
+                    .await
+            }
+        };
+        result
             .map_err(|error| {
-                if error.contains("identity") || error.contains("stale") {
+                if error == "navigation_cancelled" {
+                    error
+                } else if error.contains("identity") || error.contains("stale") {
                     format!("identity_mismatch: {error}")
                 } else {
                     server_unreachable(error)

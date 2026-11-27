@@ -8,7 +8,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -35,6 +38,31 @@ const OPT_GENERATION: &str = "@masil-sidebar-pty-generation";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) type GuardedGroup = (String, String, Vec<Vec<String>>, String);
+
+/// Cancellation generation captured by one guarded focus operation.
+#[derive(Clone, Debug)]
+pub(crate) struct FocusGuard {
+    shared: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl FocusGuard {
+    pub(crate) fn new(shared: Arc<AtomicU64>, expected: u64) -> Self {
+        Self { shared, expected }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.shared.load(Ordering::SeqCst) == self.expected {
+            Ok(())
+        } else {
+            Err("navigation_cancelled".into())
+        }
+    }
+}
+
+fn check_focus_guard(guard: Option<&FocusGuard>) -> Result<(), String> {
+    guard.map_or(Ok(()), FocusGuard::check)
+}
 
 const CLIENT_FORMAT: &str = "#{client_name}\t#{client_readonly}\t#{client_control_mode}\t#{pane_id}\t#{window_id}\t#{masil_client_id}\t#{masil_client_view_revision}";
 const TARGET_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_width}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}";
@@ -445,6 +473,28 @@ impl Context {
             None,
             originating_owned_ui_pane,
             manager_socket,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn navigate_guarded(
+        &self,
+        expected_core_boot_id: &str,
+        pane_id: &str,
+        expected_pty_generation: &str,
+        originating_owned_ui_pane: Option<&str>,
+        manager_socket: &Path,
+        guard: &FocusGuard,
+    ) -> Result<Navigation, String> {
+        self.navigate_inner(
+            expected_core_boot_id,
+            pane_id,
+            expected_pty_generation,
+            None,
+            originating_owned_ui_pane,
+            manager_socket,
+            Some(guard),
         )
         .await
     }
@@ -463,6 +513,7 @@ impl Context {
             Some(target),
             originating_owned_ui_pane,
             manager_socket,
+            None,
         )
         .await
     }
@@ -476,28 +527,36 @@ impl Context {
         exact: Option<&ExactNavigationTarget>,
         originating_owned_ui_pane: Option<&str>,
         manager_socket: &Path,
+        guard: Option<&FocusGuard>,
     ) -> Result<Navigation, String> {
+        check_focus_guard(guard)?;
         require_boot(expected_core_boot_id)?;
         require_pane(pane_id)?;
         require_generation(expected_pty_generation)?;
         // On a core-path server the core judges other clients' views.
         let core =
             crate::managed::action_path_of(self).await? == crate::managed::ActionPath::CoreLedger;
+        check_focus_guard(guard)?;
         if core {
             // View tracking only runs while a coordinator is connected, so the
             // coordinator must be up before the view revision is read. A
             // revision read before it starts could not detect a change made
             // during the start.
             let socket = self.socket.clone();
+            check_focus_guard(guard)?;
             tokio::task::spawn_blocking(move || crate::coordinator::ensure(&socket))
                 .await
                 .map_err(|error| format!("coordinator_unavailable: {error}"))?
                 .map_err(focus_error)?;
+            check_focus_guard(guard)?;
         }
         let client = self.resolve_client().await?;
+        check_focus_guard(guard)?;
         let (target_selector, target) = if let Some(exact) = exact {
             let selector = self.exact_selector(exact).await?;
+            check_focus_guard(guard)?;
             let observed = self.exact_target_info(&selector).await?;
+            check_focus_guard(guard)?;
             if observed.session_id != exact.session_id
                 || observed.target.window_id != exact.window_id
                 || observed.window_link_id != exact.window_link_id
@@ -507,7 +566,9 @@ impl Context {
             }
             (selector, observed.target)
         } else {
-            (pane_id.to_owned(), self.target_info(pane_id).await?)
+            let target = self.target_info(pane_id).await?;
+            check_focus_guard(guard)?;
+            (pane_id.to_owned(), target)
         };
         if target.boot != expected_core_boot_id || target.generation != expected_pty_generation {
             return Err("native pane identity is stale".into());
@@ -523,6 +584,7 @@ impl Context {
                     originating_owned_ui_pane,
                     (expected_core_boot_id, manager_socket),
                     exact,
+                    guard,
                 )
                 .await;
         }
@@ -554,6 +616,7 @@ impl Context {
             let owned = self
                 .owned_info(expected_core_boot_id, manager_socket, origin)
                 .await?;
+            check_focus_guard(guard)?;
             if owned.window_zoomed && !owned.pane_zoomed {
                 return Err("refusing to restore a zoom owned by another pane".into());
             }
@@ -637,8 +700,10 @@ impl Context {
                 tmux_quote(REJECTED)
             )
             .unwrap();
+            check_focus_guard(guard)?;
             self.source_script(script).await?
         } else {
+            check_focus_guard(guard)?;
             self.guarded_script(&target_selector, &target_guard, &commands, REJECTED)
                 .await?
         };
@@ -665,7 +730,9 @@ impl Context {
         origin: Option<&str>,
         (expected_boot, manager_socket): (&str, &Path),
         exact: Option<&ExactNavigationTarget>,
+        guard: Option<&FocusGuard>,
     ) -> Result<Navigation, String> {
+        check_focus_guard(guard)?;
         let mut params = json!({
             "operation": "focus",
             "expected_core_boot_id": expected_boot,
@@ -692,6 +759,7 @@ impl Context {
             let owned = self
                 .owned_info(expected_boot, manager_socket, origin)
                 .await?;
+            check_focus_guard(guard)?;
             if owned.window_zoomed && !owned.pane_zoomed {
                 return Err("refusing to restore a zoom owned by another pane".into());
             }
@@ -704,14 +772,16 @@ impl Context {
                 restored = true;
             }
         }
-        let mut answer = self.core_focus_action(params.clone()).await;
+        let mut answer = self.core_focus_action(params.clone(), guard).await;
         if matches!(&answer, Err(error) if error.starts_with(RECONNECT_VIEW_CHANGED)) {
+            check_focus_guard(guard)?;
             let fresh = self.resolve_client().await?;
+            check_focus_guard(guard)?;
             if fresh.id.is_empty() || fresh.view_revision.is_empty() {
                 return Err("native client is detached, read-only, or ineligible".into());
             }
             refresh_focus_client(&mut params, &fresh);
-            answer = self.core_focus_action(params).await;
+            answer = self.core_focus_action(params, guard).await;
         }
         let answer = answer.map_err(focus_error)?;
         Ok(Navigation {
@@ -724,10 +794,18 @@ impl Context {
         })
     }
 
-    async fn core_focus_action(&self, params: Value) -> Result<Value, String> {
+    async fn core_focus_action(
+        &self,
+        params: Value,
+        guard: Option<&FocusGuard>,
+    ) -> Result<Value, String> {
+        check_focus_guard(guard)?;
         let socket = self.socket.clone();
+        let guard = guard.cloned();
         tokio::task::spawn_blocking(move || {
-            crate::coordinator::action_after_ensure(&socket, params)
+            crate::coordinator::action_after_ensure_checked(&socket, params, || {
+                check_focus_guard(guard.as_ref())
+            })
         })
         .await
         .map_err(|error| format!("coordinator_unavailable: {error}"))?
@@ -1959,6 +2037,55 @@ fn path_text<'a>(path: &'a Path, field: &str) -> Result<&'a str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_guard_binds_one_atomic_generation() {
+        let generation = Arc::new(AtomicU64::new(7));
+        let guard = FocusGuard::new(generation.clone(), 7);
+        assert!(guard.check().is_ok());
+        generation.store(8, Ordering::Release);
+        assert_eq!(guard.check().unwrap_err(), "navigation_cancelled");
+        assert_eq!(guard.clone().check().unwrap_err(), "navigation_cancelled");
+    }
+
+    #[tokio::test]
+    async fn stale_focus_guard_refuses_navigation_before_validation_or_io() {
+        let generation = Arc::new(AtomicU64::new(2));
+        let guard = FocusGuard::new(generation, 1);
+        let context = Context {
+            socket: PathBuf::from("/definitely/not/a/native/socket"),
+            client: None,
+        };
+        let error = context
+            .navigate_guarded(
+                "invalid-boot",
+                "not-a-pane",
+                "bad",
+                None,
+                Path::new("/bad"),
+                &guard,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, "navigation_cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_generation_change_during_preflight_prevents_the_dispatch_boundary() {
+        let generation = Arc::new(AtomicU64::new(11));
+        let guard = FocusGuard::new(generation.clone(), 11);
+        let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        guard.check().unwrap();
+        tokio::task::yield_now().await;
+        generation.store(12, Ordering::Release);
+        if guard.check().is_ok() {
+            effects.fetch_add(1, Ordering::Relaxed);
+        }
+
+        assert_eq!(effects.load(Ordering::Relaxed), 0);
+        assert_eq!(guard.check().unwrap_err(), "navigation_cancelled");
+    }
 
     #[test]
     fn named_client_uses_its_own_view_and_never_falls_back_to_another_client() {

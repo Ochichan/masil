@@ -1,3 +1,4 @@
+use super::inbox::InboxSelection;
 use crate::managed::desk_state::Density;
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -138,21 +139,27 @@ pub enum Effect {
     },
     /// Focus the pane of an inbox event's run, without reading it.
     InboxFocus {
-        pane: String,
-        run: String,
+        target: InboxSelection,
     },
     /// Mark one inbox event read.
     InboxRead {
-        id: i64,
+        target: InboxSelection,
     },
     /// Mark every event through this sequence read.
     InboxReadAll {
         through: i64,
+        instance: i64,
     },
     /// Open the request dialog for an inbox event's run.
     InboxAnswer {
-        pane: String,
-        run: String,
+        target: InboxSelection,
+    },
+    OpenAttention,
+    AttentionNavigate {
+        backward: bool,
+    },
+    AttentionPage {
+        backward: bool,
     },
 }
 
@@ -238,6 +245,10 @@ pub(crate) enum Action {
     Inbox,
     /// Focus the oldest unseen inbox event's pane.
     NextUnseen,
+    Attention,
+    PreviousAttention,
+    AttentionPagePrevious,
+    AttentionPageNext,
     CollapseGroup,
     ExpandGroup,
     PinGroup,
@@ -275,7 +286,7 @@ pub(crate) enum HitTarget {
     ContextItem(Action),
     DismissOverlay,
     OverlaySurface,
-    InboxRow(i64),
+    InboxRow(InboxSelection),
     InboxTrack,
     InboxThumb,
 }
@@ -1264,7 +1275,28 @@ impl App {
                     })
             }
             Action::Inbox => self.managed,
-            Action::NextUnseen => self.managed && self.inbox.oldest_unseen().is_some(),
+            Action::Attention => self.managed,
+            Action::NextUnseen | Action::PreviousAttention => {
+                self.managed
+                    && self.inbox.view.enabled
+                    && !self.inbox.mismatch
+                    && !self.inbox.attention_busy
+                    && self.inbox.view.attention_total > 0
+            }
+            Action::AttentionPagePrevious => {
+                self.managed
+                    && self.inbox.attention
+                    && !self.inbox.attention_loading
+                    && !self.inbox.attention_busy
+                    && self.inbox.attention_has_before
+            }
+            Action::AttentionPageNext => {
+                self.managed
+                    && self.inbox.attention
+                    && !self.inbox.attention_loading
+                    && !self.inbox.attention_busy
+                    && self.inbox.attention_has_after
+            }
             Action::CollapseGroup => self
                 .selected_group()
                 .is_some_and(|group| !self.group_is_collapsed(group)),
@@ -1369,10 +1401,22 @@ impl App {
                 self.toggle_inbox();
                 return None;
             }
+            Action::Attention => Effect::OpenAttention,
             Action::NextUnseen => {
                 let effect = self.next_unseen().into_iter().next();
                 self.dirty = true;
                 return effect;
+            }
+            Action::PreviousAttention => {
+                let effect = self.previous_attention().into_iter().next();
+                self.dirty = true;
+                return effect;
+            }
+            Action::AttentionPagePrevious => {
+                return self.attention_page(true).into_iter().next();
+            }
+            Action::AttentionPageNext => {
+                return self.attention_page(false).into_iter().next();
             }
             action @ (Action::CollapseGroup
             | Action::ExpandGroup

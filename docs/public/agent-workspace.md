@@ -44,7 +44,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-08 | 최근 작업·뒤로/앞으로 | W04 | delivered | Profile-scoped Back/Forward/MRU, atomic namespace merge and stale-run skipping; public gate 113 and final release focused eight passed. |
 | M-09 | 프로젝트·worktree 묶음과 고정 | W04 | delivered | Virtual groups, profile-scoped metadata/CAS and safe header selection; final public gate 114, real PTY profile/reopen flow and three legacy view tests passed. |
 | M-10 | 사용자·기기별 보기 유지 | W04 | delivered | Versioned namespace/CAS, density, passive row-anchor restore and bounded exit; final public gate 119, UI224, state8/store15 and three legacy view regressions passed. |
-| M-11 | 응답 필요한 에이전트로 바로 이동 | W07 | pending | — |
+| M-11 | 응답 필요한 에이전트로 바로 이동 | W07 | delivered | Incident-bound paging/traversal, cancellation and conditional read; public gate 120, UI244, store55, inbox4, native21, coordinator35, fleet9 and six legacy inbox tests passed. |
 | M-12 | 작업 위치가 보이는 제목줄 | W04 | pending | — |
 | M-13 | 작성 중 프롬프트 자동 보존 | W05 | pending | — |
 | M-14 | 편집 가능한 후속 프롬프트 대기열 | W05 | pending | — |
@@ -279,3 +279,18 @@ Scroll restoration uses the saved visual-row identity when available, independen
 After restoring the terminal, the desk waits at most three seconds to confirm outstanding/final preference writes and at most one further second for runtime shutdown. An unconfirmed write is reported and is not resubmitted. A write that already started may finish during shutdown; reopening reads the authoritative record. Terminal and save failures are both reported when they occur together.
 
 Validation: the warning-free release passed all 119 public tests. The UI suite passed 224 tests with two existing benchmarks ignored; strict state tests passed eight and store tests 15. Five new real PTY cases cover separate profiles, same-profile conflict and deliberate retry, corrupt raw-state retention, temporary views and offscreen scroll restoration. Three local legacy view tests also passed after their reader was adapted to the versioned namespace.
+
+
+## Attention navigation checkpoint
+
+The desk's command palette offers Needs attention, Next attention and Previous attention. `u` and `U` move through current incidents; `[` and `]` page the attention list. Unresolved approval, question and blocked events remain in this list after reading. Unread results and errors leave after reading. A provider's resolution removes its request; ordinary idle does not imply success.
+
+`agent inbox attention` exposes the same read-only predicate with `--after`, `--before`, `--limit`, `--ceiling` and `--instance`. Each navigation captures a sequence ceiling and traverses pages of up to 100 records across the retained inbox. New arrivals do not extend that traversal. Selection carries the store instance, incident ID and sequence, source, pane and run. Re-arming an event or replacing the store cannot silently substitute a different incident. Offline remote incidents remain selectable and readable; opening or answering requires the captured endpoint identity to remain available.
+
+Navigation only focuses a pane. It neither marks the incident read nor sends provider input. Local validation reads current identity without recording observation changes. Remote verification uses the existing authenticated read path, which may record genuine provider observations. The run is checked at final preflight; native focus guards server boot and PTY generation. A process replacement after that check may receive focus, but this path sends no text. A later answer validates its own request separately.
+
+Only one attention traversal runs at a time. Later deliberate selection cancels requests that have not been submitted, including retries after a coordinator busy refusal. A submitted focus still waits for its receipt; an outdated receipt cannot replace a newer selection. Confirmed focus enters navigation history. A connection window created before cancellation retains its marker for reuse. Unknown focus outcomes stop traversal. On exit, the terminal is released before waiting up to 15 seconds for active attention bookkeeping and receipts; a timeout reports the outcome as unconfirmed.
+
+Single-event read actions verify the displayed incident transactionally. In attention mode, mark-all uses the captured page snapshot ceiling rather than only the first 100 displayed records. Confirmation captures both the sequence fence and store instance, so a replacement store cannot consume an old confirmation. Reading is separate from resolving or approving a provider request.
+
+Validation: the final warning-free release passed all 120 public regressions, including the 106-incident PTY flow. Rust suites passed 244 UI tests (two pre-existing ignored), 55 operation-store, four inbox, 21 native UI, 35 coordinator and nine fleet tests. Six existing inbox UI regressions also passed. Independent review corrections cover offline rows, cancelled connection bookkeeping, bounded exit, empty-page reversal and stale rows during mode changes. M-11 is delivered.

@@ -27,7 +27,12 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{task::JoinSet, time::MissedTickBehavior};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1315,7 +1320,9 @@ enum Work {
     NavigationCatalog(u64, super::workspace_navigator::Catalog),
     GroupsCatalog(super::workspace_grouping::Catalog),
     GroupsSaved(super::workspace_grouping::Saved),
-    Inbox(Result<crate::managed::inbox::InboxView, String>),
+    Inbox(u64, Result<crate::managed::inbox::InboxView, String>),
+    AttentionPage(u64, Result<crate::managed::inbox::AttentionPage, String>),
+    AttentionFocus(super::attention_navigation::Completion),
     /// A queue window's list, after a change when there was one.
     Queue(QueueMessage),
     /// A changes window's result.
@@ -1388,7 +1395,7 @@ enum ActionResult {
         agent: Box<Agent>,
         value: Value,
         press: u64,
-        event: Option<(String, String)>,
+        event: Option<super::inbox::InboxSelection>,
     },
 }
 
@@ -1611,6 +1618,8 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
         .unwrap_or(false);
     }
     let mut inbox_pending = false;
+    let mut attention = super::attention_navigation::Navigation::default();
+    let mut attention_query = crate::managed::inbox::AttentionQuery::default();
     let mut inbox_due = false;
     let mut inbox_checked: Option<Instant> = None;
     let mut last_poll_ms = 0u64;
@@ -1625,6 +1634,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
     let mut last_projection: Option<Vec<ManagedProjectionRow>> = None;
     let mut revision = 0_u64;
     let mut tasks = JoinSet::<Work>::new();
+    let mut attention_tasks = JoinSet::<Work>::new();
     let mut poll_pending = false;
     let mut group_catalog_pending = false;
     let mut group_catalog_checked: Option<Instant> = None;
@@ -1757,6 +1767,13 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                     Some(Ok(event)) => {
                         invalidate_plugin_context(&mut app, &agents, &mut plugin_view);
                         let mut effects = Vec::new();
+                        let old_inbox_selection = app.inbox.selected.clone();
+                        let busy_step = attention.busy() && palette.is_none() && dialog.is_none()
+                            && answering.is_none() && queueing.is_none() && changing.is_none()
+                            && plugin_view.is_none() && app.overlay.is_none()
+                            && app.focus != super::model::Focus::Search
+                            && matches!(&event, Event::Key(key) if matches!(key.code, KeyCode::Char('u' | 'U')));
+                        if attention_input_intent(&event, &app) && !busy_step { attention.invalidate(); }
                         client_view.input(&app, &event);
                         let is_mouse_move = matches!(
                             &event,
@@ -1979,21 +1996,69 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         } else {
                             effects.extend(app.handle(event, Instant::now()));
                         }
+                        if app.inbox.selected != old_inbox_selection
+                            && let Some(selected) = app.inbox.selected_target() { attention.select(selected); }
                         effects
                     },
                     Some(Err(error)) => return Err(error.to_string()),
                     None => break,
                 },
-                Some(completed) = tasks.join_next(), if !tasks.is_empty() => {
+                Some(completed) = async {
+                    tokio::select! {
+                        value = tasks.join_next(), if !tasks.is_empty() => value,
+                        value = attention_tasks.join_next(), if !attention_tasks.is_empty() => value,
+                    }
+                }, if !tasks.is_empty() || !attention_tasks.is_empty() => {
                     match completed {
                         Ok(Work::Poll(result)) => {
                             poll_pending = false;
                             poll_result = Some(result);
                         }
-                        Ok(Work::Inbox(result)) => {
+                        Ok(Work::Inbox(serial, result)) => {
                             inbox_pending = false;
-                            if let Ok(view) = result && app.inbox.apply(view) {
-                                app.dirty = true;
+                            if serial == app.inbox.request_serial && !app.inbox.attention {
+                                match result {
+                                    Ok(view) => { if app.inbox.apply(view) { app.cancel_interactions(); app.dirty = true; } },
+                                    Err(error) => app.notify(error),
+                                }
+                            }
+                        }
+                        Ok(Work::AttentionPage(serial, result)) => {
+                            inbox_pending = false;
+                            if serial == app.inbox.request_serial && app.inbox.attention {
+                                match result {
+                                    Ok(page) => {
+                                        attention_query.instance = page.instance;
+                                        attention_query.ceiling = None;
+                                        if app.inbox.apply_attention(page) { app.cancel_interactions(); app.dirty = true; }
+                                    }
+                                    Err(error) => { app.inbox.attention_loading = false; app.notify(error); },
+                                }
+                            }
+                        }
+                        Ok(Work::AttentionFocus(completion)) => {
+                            let current = attention.finish(&completion);
+                            app.inbox.attention_busy = attention.busy();
+                            app.dirty = true;
+                            if current {
+                                match completion.result {
+                                    Ok(focused) => {
+                                        app.notify(focused.receipt);
+                                        app.inbox.selected = Some(focused.selection.clone());
+                                        if app.inbox.open && focused.attention {
+                                            app.inbox.attention = true; app.inbox.all = false;
+                                            attention_query = crate::managed::inbox::AttentionQuery {
+                                                after: Some(focused.selection.target.seq.saturating_sub(1)),
+                                                instance: Some(focused.selection.target.instance),
+                                                ..crate::managed::inbox::AttentionQuery::default()
+                                            };
+                                            app.inbox.begin_attention_page();
+                                            app.inbox.selected = Some(focused.selection);
+                                        }
+                                    }
+                                    Err(error) if error != "navigation_cancelled" => { app.notify(error); app.inbox.request_refresh(); },
+                                    Err(_) => {},
+                                }
                             }
                         }
                         Ok(Work::Action(message)) => {
@@ -2007,16 +2072,15 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             let target = message.target.as_ref();
                             let unlisted = target.filter(|target| !current && target.listed).map(|target| target.name.as_str());
                             match message.result {
-                            Ok(ActionResult::Receipt(receipt)) => { TargetIdentity::end_action(target, current, &mut app); app.notify(for_unlisted(app.language, unlisted, receipt)); app.inbox.refresh = true; },
+                            Ok(ActionResult::Receipt(receipt)) => { TargetIdentity::end_action(target, current, &mut app); app.notify(for_unlisted(app.language, unlisted, receipt)); app.inbox.request_refresh(); },
                             Ok(ActionResult::Details { .. } | ActionResult::Requests { .. }) if !current => {},
                             Ok(ActionResult::Details { id, value }) => app.set_details(&id, value),
                             Ok(ActionResult::Requests { agent, value, press, event }) => {
                                 app.dirty = true;
                                 // Only the latest press opens, and only onto the view it was
                                 // pressed in: a late list must not take a key meant elsewhere.
-                                let same_view = if let Some((pane, run)) = &event {
-                                    app.inbox.open
-                                        && app.inbox.selected_item().is_some_and(|item| &item.pane == pane && &item.run == run)
+                                let same_view = if let Some(event) = &event {
+                                    app.inbox.open && app.inbox.selected_target().as_ref() == Some(event)
                                 } else {
                                     !app.inbox.open && app.active_agent_id() == Some(agent.id.as_str())
                                 };
@@ -2319,6 +2383,10 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         if app.inbox.set_names(names) && app.inbox.open {
                             app.dirty = true;
                         }
+                        let mut routes = agents.values().filter(|agent| !(agent.endpoint_id.is_empty() || agent.endpoint_id == "local") && !agent.stale)
+                            .map(|agent| (format!("{}::{}", agent.endpoint_id, agent.pane_id), agent.run.clone(), agent.endpoint_key.clone())).collect::<Vec<_>>();
+                        routes.sort();
+                        if app.inbox.set_routes(routes) { app.cancel_interactions(); app.dirty = true; }
                         let next_endpoint_line = endpoint_status_line(&endpoints, app.language);
                         if app.endpoint_line.as_ref() != Some(&next_endpoint_line) {
                             app.endpoint_line = Some(next_endpoint_line);
@@ -2421,13 +2489,57 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                     inbox_checked = Some(Instant::now());
                     let fleet = fleet.clone();
                     let all = app.inbox.all;
-                    tasks.spawn(async move { Work::Inbox(fleet.inbox_view(all).await) });
+                    let serial = app.inbox.request_serial;
+                    if app.inbox.attention {
+                        let query = attention_query.clone();
+                        tasks.spawn(async move { Work::AttentionPage(serial, fleet.local.attention_page(query).await) });
+                    } else {
+                        tasks.spawn(async move { Work::Inbox(serial, fleet.inbox_view(all).await) });
+                    }
                 }
                 app.inbox.refresh = false;
                 inbox_due = false;
             }
             for effect in effects {
-                if matches!(effect, Effect::Quit) { return Ok(0); }
+                if matches!(effect, Effect::Quit) { attention.invalidate(); return Ok(0); }
+                match &effect {
+                    Effect::OpenAttention => {
+                        attention.invalidate();
+                        app.inbox.open = true; app.inbox.attention = true; app.inbox.all = false;
+                        app.inbox.begin_attention_page();
+                        attention_query = crate::managed::inbox::AttentionQuery::default();
+                        app.dirty = true; continue;
+                    }
+                    Effect::AttentionPage { backward } => {
+                        if app.inbox.attention {
+                            if let Some(query) = attention_page_query(&attention_query, &app.inbox, *backward) {
+                                attention_query = query;
+                                app.inbox.begin_attention_page(); app.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    Effect::AttentionNavigate { .. } | Effect::InboxFocus { .. } => {
+                        if app.inbox.mismatch || !app.inbox.view.enabled { app.notify(word(app.language, "Attention inbox is unavailable", "주의 항목 인박스를 사용할 수 없습니다").into()); continue; }
+                        if tasks.len() >= 8 { app.notify(word(app.language, "An action is pending; try again shortly", "작업을 처리하고 있습니다. 잠시 후 다시 시도하세요").into()); continue; }
+                        let request = match effect {
+                            Effect::AttentionNavigate { backward } => super::attention_navigation::Request::Step { backward },
+                            Effect::InboxFocus { target } => super::attention_navigation::Request::Focus {selection: target, require_attention: app.inbox.attention},
+                            _ => unreachable!(),
+                        };
+                        match attention.begin(request) {
+                            Ok(operation) => {
+                                app.inbox.attention_busy = true; app.dirty = true;
+                                let fleet = fleet.clone(); let agents = agents.values().cloned().collect();
+                                let history = navigation.clone(); let origin = owned_pane.clone(); let language = app.language;
+                                attention_tasks.spawn(async move { Work::AttentionFocus(operation.run(fleet, agents, history, origin, language).await) });
+                            }
+                            Err(error) => app.notify(error),
+                        }
+                        continue;
+                    }
+                    _ => {},
+                }
                 if let Effect::Preferences { language, theme } = effect {
                     if theme != last_pref_theme {
                         last_pref_theme = theme;
@@ -2460,13 +2572,36 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
         }
         Ok(0)
     }.await;
+    attention.invalidate();
     tasks.abort_all();
     drop(events);
     drop(terminal);
+    // Keep submitted attention effects alive long enough to finish receipts
+    // and connection bookkeeping, after returning the terminal to its owner.
+    let drained = drain_attention(&mut attention_tasks, Duration::from_secs(15)).await;
+    let result = match (result, drained) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(drain)) => Err(format!("{error}; {drain}")),
+    };
     // After the terminal is given back: a busy store must not hold the
     // desk on screen.
     let saved = client_view.finish(&app).await;
     finish_desk_result(result, saved)
+}
+
+async fn drain_attention(tasks: &mut JoinSet<Work>, limit: Duration) -> Result<(), String> {
+    tokio::time::timeout(limit, async {
+        while let Some(completed) = tasks.join_next().await {
+            let work = completed.map_err(|error| format!("attention outcome unconfirmed: {error}"))?;
+            if let Work::AttentionFocus(completion) = work {
+                if let Err(error) = completion.result {
+                    if error != "navigation_cancelled" { return Err(error); }
+                }
+            }
+        }
+        Ok(())
+    }).await.map_err(|_| "attention outcome unconfirmed: shutdown receipt deadline elapsed; inspect the target before retrying".to_owned())?
 }
 
 fn finish_desk_result(
@@ -2512,7 +2647,8 @@ fn palette_items(
 ) -> Vec<palette::Item> {
     // The inbox view selects events, not agents: only its own actions.
     if app.managed && app.inbox.open {
-        return [Action::Inbox, Action::NextUnseen]
+        return app
+            .inbox_actions()
             .into_iter()
             .map(|action| palette::Item {
                 kind: palette::Kind::Action,
@@ -2546,7 +2682,12 @@ fn palette_items(
         })
         .collect();
     let inbox_actions = if app.managed {
-        vec![Action::Inbox, Action::NextUnseen]
+        vec![
+            Action::Inbox,
+            Action::Attention,
+            Action::NextUnseen,
+            Action::PreviousAttention,
+        ]
     } else {
         Vec::new()
     };
@@ -3511,6 +3652,48 @@ fn activate_palette(
     }
 }
 
+fn attention_page_query(
+    current: &crate::managed::inbox::AttentionQuery,
+    inbox: &super::inbox::InboxState,
+    backward: bool,
+) -> Option<crate::managed::inbox::AttentionQuery> {
+    let boundary = if backward {
+        inbox.view.events.first()
+    } else {
+        inbox.view.events.last()
+    }
+    .map(|event| event.seq)
+    .or_else(|| {
+        if backward {
+            current
+                .after
+                .map(|seq| seq.saturating_add(1))
+                .or(current.before)
+        } else {
+            current
+                .before
+                .map(|seq| seq.saturating_sub(1))
+                .or(current.after)
+        }
+    })?;
+    Some(crate::managed::inbox::AttentionQuery {
+        after: (!backward).then_some(boundary),
+        before: backward.then_some(boundary),
+        ceiling: Some(inbox.attention_ceiling),
+        instance: inbox.view.instance,
+        ..crate::managed::inbox::AttentionQuery::default()
+    })
+}
+
+fn attention_input_intent(event: &Event, app: &App) -> bool {
+    match event {
+        Event::Key(key) => key.kind != crossterm::event::KeyEventKind::Release,
+        Event::Paste(_) => true,
+        Event::Mouse(mouse) => mouse.kind != MouseEventKind::Moved || app.drag.is_some(),
+        _ => false,
+    }
+}
+
 fn selected_agent<'a>(app: &App, agents: &'a HashMap<String, Agent>) -> Option<&'a Agent> {
     app.active_agent_id().and_then(|id| agents.get(id))
 }
@@ -3668,68 +3851,12 @@ fn dispatch_effect(
                 });
             }
         }
-        Effect::InboxFocus { pane, run } => {
-            // An endpoint's merged event names `endpoint::%pane`.
-            let (endpoint, pane) = match pane.split_once("::") {
-                Some((endpoint, pane)) => (Some(endpoint.to_owned()), pane.to_owned()),
-                None => (None, pane),
-            };
-            let owner = |agent: &&Agent| match &endpoint {
-                Some(endpoint) => agent.endpoint_id == *endpoint && !agent.stale,
-                None => {
-                    (agent.endpoint_id.is_empty() || agent.endpoint_id == "local") && !agent.stale
-                }
-            };
-            let listed = agents
-                .values()
-                .filter(owner)
-                .find(|agent| agent.pane_id == pane && agent.run == run)
-                .cloned();
-            let remote = endpoint.is_some();
-            let origin = owned_pane.map(str::to_owned);
-            let boot = expected_boot.to_owned();
-            tasks.spawn(async move {
-                let result = async {
-                    // An agent the saved view hides is still a local agent.
-                    let agent = match listed {
-                        Some(agent) => agent,
-                        None if remote => {
-                            return Err(
-                                "target_absent: the endpoint's agent is not listed now".to_owned()
-                            );
-                        }
-                        None => fleet
-                            .local_agents()
-                            .await?
-                            .into_iter()
-                            .find(|agent| agent.pane_id == pane && agent.run == run)
-                            .ok_or_else(|| {
-                                "target_absent: the event's pane is closed or runs another agent now"
-                                    .to_owned()
-                            })?,
-                    };
-                    let operation = navigation.begin().await;
-                    let from = super::navigation_history::current_visit(&fleet.local.native).await;
-                    fleet.focus_from(&agent, origin.as_deref()).await?;
-                    Ok(record_navigation(operation, from, super::navigation_history::agent_visit(&agent), message(
-                        language, format!("Selected pane {}", agent.pane_id),
-                        format!("pane {} 선택 완료", agent.pane_id)), language).await)
-                }
-                .await;
-                action_message(boot, None, result)
-            });
-        }
-        Effect::InboxRead { id } => {
-            let Some(event) = app
-                .inbox
-                .view
-                .events
-                .iter()
-                .find(|event| event.id == id)
-                .cloned()
-            else {
-                return;
-            };
+        Effect::InboxFocus { .. }
+        | Effect::OpenAttention
+        | Effect::AttentionNavigate { .. }
+        | Effect::AttentionPage { .. } => {}
+        Effect::InboxRead { target } => {
+            let event = target.target.clone();
             // The listed copy of the agent: its guard refuses a revision
             // newer than the one this window showed.
             let listed = agents
@@ -3743,7 +3870,7 @@ fn dispatch_effect(
             let boot = expected_boot.to_owned();
             tasks.spawn(async move {
                 let result = async {
-                    fleet.inbox_mark_read(vec![id], None).await?;
+                    fleet.local.inbox_mark_target_read(&event).await?;
                     // The agent first: listing it can record a newer event,
                     // which the store read below then sees.
                     let agent =
@@ -3795,7 +3922,7 @@ fn dispatch_effect(
                 action_message(boot, None, result)
             });
         }
-        Effect::InboxReadAll { through } => {
+        Effect::InboxReadAll { through, instance } => {
             // Only runs this window showed an event of, up to the fence.
             let shown = app
                 .inbox
@@ -3808,7 +3935,10 @@ fn dispatch_effect(
             let boot = expected_boot.to_owned();
             tasks.spawn(async move {
                 let result = async {
-                    fleet.inbox_mark_read(Vec::new(), Some(through)).await?;
+                    fleet
+                        .local
+                        .inbox_mark_read_in_instance(through, instance)
+                        .await?;
                     // The agents first: listing them can record newer
                     // events, which the store read below then sees. Their
                     // copies guard the writes, so a later change is refused.
@@ -3990,40 +4120,52 @@ fn dispatch_effect(
                 });
             }
         }
-        Effect::InboxAnswer { pane, run } => {
-            let listed = agents
-                .values()
-                .find(|agent| {
-                    (agent.endpoint_id.is_empty() || agent.endpoint_id == "local")
-                        && !agent.stale
-                        && agent.pane_id == pane
-                        && agent.run == run
-                })
-                .cloned();
+        Effect::InboxAnswer { target } => {
             let boot = expected_boot.to_owned();
             app.answer_request += 1;
             let press = app.answer_request;
+            let candidates = agents.values().cloned().collect::<Vec<_>>();
             tasks.spawn(async move {
                 let result = async {
-                    // An agent the saved view hides is still a local agent.
-                    let agent = match listed {
-                        Some(agent) => agent,
-                        None => fleet
-                            .local_agents()
-                            .await?
+                    fleet
+                        .local
+                        .verify_inbox_target(&target.target, true)
+                        .await?;
+                    let agent = if let Some((endpoint, pane)) = target.target.pane.split_once("::")
+                    {
+                        candidates
                             .into_iter()
-                            .find(|agent| agent.pane_id == pane && agent.run == run)
-                            .ok_or_else(|| {
-                                "target_absent: the event's pane is closed or runs another agent now"
-                                    .to_owned()
-                            })?,
+                            .find(|agent| {
+                                agent.endpoint_id == endpoint
+                                    && agent.pane_id == pane
+                                    && agent.run == target.target.run
+                                    && Some(agent.endpoint_key.as_str())
+                                        == target.endpoint_key.as_deref()
+                                    && !agent.stale
+                            })
+                            .ok_or("identity_mismatch: the endpoint's incident run changed")?
+                    } else {
+                        if target.target.source.starts_with("endpoint:") {
+                            return Err(
+                                "identity_mismatch: remote incident has no qualified pane".into()
+                            );
+                        }
+                        let agent = fleet.local.get_identity(&target.target.pane).await?;
+                        if agent.run != target.target.run {
+                            return Err("identity_mismatch: the incident's run changed".into());
+                        }
+                        agent
                     };
                     let value = fleet.requests(&agent).await?;
+                    fleet
+                        .local
+                        .verify_inbox_target(&target.target, true)
+                        .await?;
                     Ok(ActionResult::Requests {
                         agent: Box::new(agent),
                         value,
                         press,
-                        event: Some((pane, run)),
+                        event: Some(target),
                     })
                 }
                 .await;
@@ -4570,6 +4712,59 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn attention_shutdown_waits_for_bookkeeping_and_bounds_a_stuck_operation() {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            Work::Inbox(0, Ok(crate::managed::inbox::InboxView::default()))
+        });
+        drain_attention(&mut tasks, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        tasks.spawn(std::future::pending::<Work>());
+        let error = drain_attention(&mut tasks, Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(error.contains("outcome unconfirmed"));
+        tasks.abort_all();
+    }
+
+    #[test]
+    fn an_emptied_attention_page_can_return_through_its_requested_boundary() {
+        use crate::managed::inbox::AttentionQuery;
+        let mut inbox = super::super::inbox::InboxState::default();
+        inbox.view.instance = Some(3);
+        inbox.attention_ceiling = 150;
+        let current = AttentionQuery {
+            after: Some(100),
+            ..AttentionQuery::default()
+        };
+        let previous = attention_page_query(&current, &inbox, true).unwrap();
+        assert_eq!(previous.before, Some(101));
+        assert!(
+            100 < previous.before.unwrap(),
+            "the sole surviving boundary row must remain reachable"
+        );
+        assert_eq!(previous.after, None);
+        assert_eq!(previous.instance, Some(3));
+        let current = AttentionQuery {
+            before: Some(10),
+            ..AttentionQuery::default()
+        };
+        let next = attention_page_query(&current, &inbox, false).unwrap();
+        assert_eq!(next.after, Some(9));
+        assert!(
+            10 > next.after.unwrap(),
+            "the sole surviving boundary row must remain reachable"
+        );
+        assert_eq!(next.ceiling, Some(150));
     }
 
     #[test]

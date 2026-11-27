@@ -7,6 +7,7 @@
 
 use super::Manager;
 use super::operations::{InboxEvent, Store, Through};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,100 @@ pub(super) const ALL: &[&str] = &[
     "error",
     "observation_lost",
 ];
+
+const MAX_TARGET_SOURCE: usize = 256;
+const MAX_TARGET_PANE: usize = 512;
+const MAX_TARGET_RUN: usize = 128;
+
+/// Durable identity of one presented inbox incident.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InboxTarget {
+    pub instance: i64,
+    pub id: i64,
+    pub seq: i64,
+    pub source: String,
+    pub pane: String,
+    pub run: String,
+}
+
+impl InboxTarget {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.instance <= 0 || self.id <= 0 || self.seq <= 0 {
+            return Err(
+                "invalid_argument: inbox target instance, ID and sequence must be positive".into(),
+            );
+        }
+        bounded_target(&self.source, MAX_TARGET_SOURCE, "source")?;
+        bounded_target(&self.pane, MAX_TARGET_PANE, "pane")?;
+        bounded_target(&self.run, MAX_TARGET_RUN, "run")
+    }
+}
+
+fn bounded_target(value: &str, maximum: usize, field: &str) -> Result<(), String> {
+    if value.len() > maximum || value.chars().any(char::is_control) {
+        Err(format!(
+            "invalid_argument: inbox target {field} must be at most {maximum} bytes without controls"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AttentionQuery {
+    pub after: Option<i64>,
+    pub before: Option<i64>,
+    pub limit: usize,
+    pub ceiling: Option<i64>,
+    pub instance: Option<i64>,
+}
+
+impl Default for AttentionQuery {
+    fn default() -> Self {
+        Self {
+            after: None,
+            before: None,
+            limit: 100,
+            ceiling: None,
+            instance: None,
+        }
+    }
+}
+
+impl AttentionQuery {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.after.is_some() && self.before.is_some() {
+            return Err("invalid_argument: --after and --before are mutually exclusive".into());
+        }
+        if !(1..=100).contains(&self.limit) {
+            return Err("invalid_argument: --limit must be 1-100".into());
+        }
+        if self.after.is_some_and(|value| value < 0)
+            || self.before.is_some_and(|value| value < 0)
+            || self.ceiling.is_some_and(|value| value < 0)
+        {
+            return Err(
+                "invalid_argument: attention cursors and ceiling must be nonnegative".into(),
+            );
+        }
+        if self.instance.is_some_and(|value| value <= 0) {
+            return Err("invalid_argument: attention instance must be positive".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct AttentionPage {
+    pub enabled: bool,
+    pub instance: Option<i64>,
+    pub ceiling: i64,
+    pub unseen: i64,
+    pub total: i64,
+    pub events: Vec<InboxItem>,
+    pub has_before: bool,
+    pub has_after: bool,
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -280,7 +375,7 @@ impl Manager {
 }
 
 /// One inbox event as the management window lists it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct InboxItem {
     pub id: i64,
     pub seq: i64,
@@ -295,42 +390,76 @@ pub(crate) struct InboxItem {
     pub resolution: Option<String>,
 }
 
+impl InboxItem {
+    pub(crate) fn target(&self, instance: i64) -> InboxTarget {
+        InboxTarget {
+            instance,
+            id: self.id,
+            seq: self.seq,
+            source: self.source.clone(),
+            pane: self.pane.clone(),
+            run: self.run.clone(),
+        }
+    }
+}
+
 /// The inbox as the management window shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct InboxView {
     pub enabled: bool,
+    pub instance: Option<i64>,
     pub unseen: i64,
+    pub attention_total: i64,
     pub events: Vec<InboxItem>,
 }
 
 impl InboxView {
     fn from_value(value: &Value) -> Self {
-        let events = value["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|event| {
-                Some(InboxItem {
-                    id: event["id"].as_i64()?,
-                    seq: event["seq"].as_i64()?,
-                    source: event["source"].as_str()?.to_owned(),
-                    pane: event["pane"].as_str()?.to_owned(),
-                    run: event["run"].as_str()?.to_owned(),
-                    revision: event["revision"].as_i64(),
-                    kind: event["kind"].as_str()?.to_owned(),
-                    summary: event
-                        .get("summary")
-                        .filter(|value| !value.is_null())
-                        .cloned(),
-                    observed_ms: event["observed_ms"].as_u64()?,
-                    read: event["read"].as_bool().unwrap_or(false),
-                    resolution: event["resolution"].as_str().map(str::to_owned),
+        let enabled = value["enabled"].as_bool().unwrap_or(false);
+        let events = if enabled {
+            value["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|event| {
+                    Some(InboxItem {
+                        id: event["id"].as_i64()?,
+                        seq: event["seq"].as_i64()?,
+                        source: event["source"].as_str()?.to_owned(),
+                        pane: event["pane"].as_str()?.to_owned(),
+                        run: event["run"].as_str()?.to_owned(),
+                        revision: event["revision"].as_i64(),
+                        kind: event["kind"].as_str()?.to_owned(),
+                        summary: event
+                            .get("summary")
+                            .filter(|value| !value.is_null())
+                            .cloned(),
+                        observed_ms: event["observed_ms"].as_u64()?,
+                        read: event["read"].as_bool().unwrap_or(false),
+                        resolution: event["resolution"].as_str().map(str::to_owned),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
-            enabled: value["enabled"].as_bool().unwrap_or(false),
-            unseen: value["unseen"].as_i64().unwrap_or(0),
+            enabled,
+            instance: if enabled {
+                value["instance"].as_i64()
+            } else {
+                None
+            },
+            unseen: if enabled {
+                value["unseen"].as_i64().unwrap_or(0)
+            } else {
+                0
+            },
+            attention_total: if enabled {
+                value["attention_total"].as_i64().unwrap_or(0)
+            } else {
+                0
+            },
             events,
         }
     }
@@ -362,29 +491,71 @@ impl Manager {
         Ok(InboxView::from_value(&value))
     }
 
-    /// Marks events read, or everything through `through_seq`, in the store
-    /// the server recorded. Never creates a store; nudges a running
-    /// coordinator to recount its badge.
-    pub(crate) async fn inbox_mark_read(
+    /// One fixed-ceiling page of the shared attention set. This is read-only
+    /// and does not create or migrate a store.
+    pub(crate) async fn attention_page(
         &self,
-        ids: Vec<i64>,
-        through_seq: Option<i64>,
-    ) -> Result<(), String> {
-        let instance = self
-            .inbox_instance()
-            .await
-            .ok_or("inbox_off: the inbox is off or has no store")?;
+        query: AttentionQuery,
+    ) -> Result<AttentionPage, String> {
+        query.validate()?;
         let socket = self.native.socket.clone();
+        tokio::task::spawn_blocking(move || Store::inbox_attention_readonly(&socket, &query))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    /// Rechecks an incident's exact durable identity without changing it.
+    pub(crate) async fn verify_inbox_target(
+        &self,
+        target: &InboxTarget,
+        require_attention: bool,
+    ) -> Result<(), String> {
+        target.validate()?;
+        let socket = self.native.socket.clone();
+        let target = target.clone();
         tokio::task::spawn_blocking(move || {
+            Store::verify_inbox_target_readonly(&socket, &target, require_attention)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    /// Marks exactly the incident the UI presented read. Requests remain in
+    /// the attention set until provider resolution.
+    pub(crate) async fn inbox_mark_target_read(&self, target: &InboxTarget) -> Result<(), String> {
+        target.validate()?;
+        let socket = self.native.socket.clone();
+        let target = target.clone();
+        tokio::task::spawn_blocking(move || {
+            let instance = target.instance.to_string();
             let mut store = Store::open_existing(&socket, &instance)?
                 .ok_or("store_replaced: the operation store is missing or replaced")?;
-            if !ids.is_empty() {
-                store.ack_events(&ids, now_ms())?;
-            }
-            if let Some(through) = through_seq {
-                store.read_all(Some(through))?;
-            }
-            Ok::<_, String>(())
+            store.ack_inbox_target(&target, now_ms())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        crate::coordinator::recount(&self.native.socket);
+        Ok(())
+    }
+
+    /// Marks every event through `through` read only in the exact store
+    /// instance whose rows the UI presented.
+    pub(crate) async fn inbox_mark_read_in_instance(
+        &self,
+        through: i64,
+        instance: i64,
+    ) -> Result<(), String> {
+        if through < 0 || instance <= 0 {
+            return Err(
+                "invalid_argument: inbox fence must be nonnegative and instance positive".into(),
+            );
+        }
+        let socket = self.native.socket.clone();
+        tokio::task::spawn_blocking(move || {
+            let recorded = instance.to_string();
+            let mut store = Store::open_existing(&socket, &recorded)?
+                .ok_or("store_replaced: the operation store is missing or replaced")?;
+            store.read_all_in_instance(instance, through).map(drop)
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -465,12 +636,57 @@ pub(super) async fn set_enabled(manager: &Manager, enabled: bool) -> Result<Valu
 pub(super) fn read(socket: &Path, all: bool, limit: usize) -> Result<Value, String> {
     match Store::inbox_readonly(socket, all, limit)? {
         Some(value) => Ok(value),
-        None => Ok(json!({"events": [], "fence": 0, "dropped": 0, "enabled": false})),
+        None => Ok(json!({
+            "events": [], "fence": 0, "dropped": 0, "enabled": false,
+            "instance": null, "unseen": 0, "attention_total": 0
+        })),
     }
 }
 
 fn usage() -> String {
-    "usage: masil-agent agent inbox [list] [--all] [--limit N] | ack ID... | read-all [--through SEQ] | enable | disable | status".into()
+    "usage: masil-agent agent inbox [list] [--all] [--limit N] | attention [--after SEQ | --before SEQ] [--limit 1-100] [--ceiling SEQ] [--instance ID] | ack ID... | read-all [--through SEQ] | enable | disable | status".into()
+}
+
+fn parse_attention_query(args: &[&str]) -> Result<AttentionQuery, String> {
+    let mut query = AttentionQuery::default();
+    let mut limit_seen = false;
+    let mut index = 0;
+    while index < args.len() {
+        let value = args.get(index + 1).ok_or_else(usage)?;
+        match args[index] {
+            "--after" if query.after.is_none() => {
+                query.after = Some(value.parse().map_err(
+                    |_| "invalid_argument: --after takes a nonnegative sequence number",
+                )?);
+            }
+            "--before" if query.before.is_none() => {
+                query.before = Some(value.parse().map_err(
+                    |_| "invalid_argument: --before takes a nonnegative sequence number",
+                )?);
+            }
+            "--limit" if !limit_seen => {
+                limit_seen = true;
+                query.limit = value
+                    .parse()
+                    .map_err(|_| "invalid_argument: --limit must be 1-100")?;
+            }
+            "--ceiling" if query.ceiling.is_none() => {
+                query.ceiling = Some(value.parse().map_err(
+                    |_| "invalid_argument: --ceiling takes a nonnegative sequence number",
+                )?);
+            }
+            "--instance" if query.instance.is_none() => {
+                query.instance =
+                    Some(value.parse().map_err(
+                        |_| "invalid_argument: --instance takes a positive store instance",
+                    )?);
+            }
+            _ => return Err(usage()),
+        }
+        index += 2;
+    }
+    query.validate()?;
+    Ok(query)
 }
 
 /// `agent inbox ...`. Listing and status read the store without creating
@@ -478,6 +694,17 @@ fn usage() -> String {
 pub(super) async fn command(manager: &Manager, args: &[String]) -> Result<Value, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["attention", rest @ ..] => {
+            let query = parse_attention_query(rest)?;
+            let socket = manager.native.socket.clone();
+            let page = tokio::task::spawn_blocking(move || {
+                Store::inbox_attention_readonly(&socket, &query)
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            serde_json::to_value(page)
+                .map_err(|error| format!("invalid inbox attention page: {error}"))
+        }
         [] | ["list", ..] | ["--all", ..] | ["--limit", ..] => {
             let rest = if words.first() == Some(&"list") {
                 &words[1..]
@@ -655,5 +882,105 @@ mod tests {
     #[test]
     fn waiting_kinds_are_attention_kinds() {
         assert!(WAITING.iter().all(|kind| ALL.contains(kind)));
+    }
+
+    #[test]
+    fn attention_query_validates_keyset_options() {
+        assert_eq!(
+            parse_attention_query(&[
+                "--after",
+                "4",
+                "--limit",
+                "20",
+                "--ceiling",
+                "99",
+                "--instance",
+                "7",
+            ])
+            .unwrap(),
+            AttentionQuery {
+                after: Some(4),
+                before: None,
+                limit: 20,
+                ceiling: Some(99),
+                instance: Some(7),
+            }
+        );
+        for args in [
+            &["--after", "1", "--before", "2"][..],
+            &["--limit", "0"][..],
+            &["--limit", "101"][..],
+            &["--after", "-1"][..],
+            &["--ceiling", "-1"][..],
+            &["--instance", "0"][..],
+            &["--limit", "2", "--limit", "3"][..],
+        ] {
+            assert!(parse_attention_query(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn inbox_items_build_bounded_exact_targets() {
+        let item = InboxItem {
+            id: 2,
+            seq: 3,
+            source: "hook:codex".into(),
+            pane: "%1".into(),
+            run: "run-1".into(),
+            revision: None,
+            kind: "error".into(),
+            summary: None,
+            observed_ms: 4,
+            read: false,
+            resolution: None,
+        };
+        let target = item.target(1);
+        assert_eq!(target.id, item.id);
+        assert_eq!(target.seq, item.seq);
+        target.validate().unwrap();
+        assert!(
+            InboxTarget {
+                source: "bad\nsource".into(),
+                ..target.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            InboxTarget {
+                instance: 0,
+                ..target
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn disabled_inbox_values_expose_no_selectable_targets() {
+        let view = InboxView::from_value(&json!({
+            "enabled": false,
+            "instance": 9,
+            "unseen": 1,
+            "attention_total": 1,
+            "events": [{
+                "id": 1,
+                "seq": 2,
+                "source": "hook:codex",
+                "pane": "%1",
+                "run": "run-1",
+                "revision": null,
+                "kind": "error",
+                "summary": null,
+                "observed_ms": 3,
+                "read": false,
+                "resolution": null
+            }]
+        }));
+        assert!(!view.enabled);
+        assert_eq!(view.instance, None);
+        assert_eq!(view.unseen, 0);
+        assert_eq!(view.attention_total, 0);
+        assert!(view.events.is_empty());
     }
 }

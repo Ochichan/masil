@@ -118,6 +118,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('u') if self.managed => self.next_unseen(),
+            KeyCode::Char('U') if self.managed => self.previous_attention(),
             KeyCode::Esc => {
                 if self.details_open {
                     self.details_open = false;
@@ -522,7 +523,7 @@ impl App {
         let related_double = matches!(&hit.target, HitTarget::Row { id, .. }
             if self.last_click.as_ref().is_some_and(|click| click.id == *id))
             || matches!(&hit.target, HitTarget::InboxRow(event)
-                if self.last_click.as_ref().is_some_and(|click| click.id == format!("inbox:{event}")));
+                if self.last_click.as_ref().is_some_and(|click| click.id == event.click_key()));
         self.pressed = None;
         self.drag = None;
         if !related_double {
@@ -530,7 +531,7 @@ impl App {
         }
         match &hit.target {
             HitTarget::InboxRow(event) => {
-                let key = format!("inbox:{event}");
+                let key = event.click_key();
                 let double = self.last_click.as_ref().is_some_and(|click| {
                     click.id == key
                         && now.saturating_duration_since(click.at) <= DOUBLE_CLICK
@@ -543,7 +544,7 @@ impl App {
                     row,
                     at: now,
                 });
-                return self.click_inbox_row(*event, double);
+                return self.click_inbox_row(event.clone(), double);
             }
             HitTarget::Row { id, .. } => {
                 self.focus_agent(id);
@@ -855,18 +856,12 @@ impl App {
                 let max = total.saturating_sub(page);
                 let next_scroll = position.saturating_mul(max) / track_span;
                 self.inbox.scroll = next_scroll;
-                let selected = self
-                    .inbox
-                    .selected
-                    .and_then(|id| self.inbox.view.events.iter().position(|e| e.id == id))
-                    .unwrap_or(0);
+                let selected = self.inbox.selected_index().unwrap_or(0);
                 let clamped = selected.clamp(
                     next_scroll,
                     (next_scroll + page - 1).min(total.saturating_sub(1)),
                 );
-                if let Some(event) = self.inbox.view.events.get(clamped) {
-                    self.inbox.selected = Some(event.id);
-                }
+                self.inbox.select_position(clamped);
             }
             _ => {
                 let max = self.help_lines.saturating_sub(self.help_page.max(1));

@@ -465,7 +465,17 @@ pub(crate) fn action_label(
         Action::Changes => return word(language, "Changes and checkpoints", "변경과 checkpoint"),
         Action::Dictate => return word(language, "Dictate into the queue", "대기열에 받아쓰기"),
         Action::Inbox => return word(language, "Inbox", "인박스"),
-        Action::NextUnseen => return word(language, "Next unseen event", "다음 안 읽은 사건"),
+        Action::NextUnseen => return word(language, "Next attention", "다음 주의 항목"),
+        Action::Attention => return word(language, "Needs attention", "주의 필요"),
+        Action::PreviousAttention => {
+            return word(language, "Previous attention", "이전 주의 항목");
+        }
+        Action::AttentionPagePrevious => {
+            return word(language, "Previous attention page", "이전 주의 페이지");
+        }
+        Action::AttentionPageNext => {
+            return word(language, "Next attention page", "다음 주의 페이지");
+        }
         Action::CollapseGroup => return word(language, "Collapse group", "그룹 접기"),
         Action::ExpandGroup => return word(language, "Expand group", "그룹 펼치기"),
         Action::PinGroup => return word(language, "Pin group", "그룹 고정"),
@@ -535,6 +545,14 @@ pub(crate) fn compact_action_label(
         (Language::Korean, Action::Inbox, _, _) => "인박스",
         (Language::English, Action::NextUnseen, _, _) => "Next",
         (Language::Korean, Action::NextUnseen, _, _) => "다음",
+        (Language::English, Action::Attention, _, _) => "Attention",
+        (Language::Korean, Action::Attention, _, _) => "주의 필요",
+        (Language::English, Action::PreviousAttention, _, _) => "Previous",
+        (Language::Korean, Action::PreviousAttention, _, _) => "이전",
+        (Language::English, Action::AttentionPagePrevious, _, _) => "Previous page",
+        (Language::Korean, Action::AttentionPagePrevious, _, _) => "이전 페이지",
+        (Language::English, Action::AttentionPageNext, _, _) => "Next page",
+        (Language::Korean, Action::AttentionPageNext, _, _) => "다음 페이지",
         (Language::English, Action::CollapseGroup, _, _) => "Collapse",
         (Language::Korean, Action::CollapseGroup, _, _) => "접기",
         (Language::English, Action::ExpandGroup, _, _) => "Expand",

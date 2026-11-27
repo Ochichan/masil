@@ -3,6 +3,7 @@
 //! committed after it. Nothing here repeats an effect whose outcome is
 //! unknown. See docs/design/state-and-recovery.md sections 4–5.
 
+use super::inbox::{AttentionPage, AttentionQuery, InboxItem, InboxTarget, WAITING};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -688,6 +689,41 @@ pub(crate) struct InboxEvent<'a> {
     pub native_ref: Option<&'a str>,
     pub summary: Option<Value>,
     pub observed_ms: u64,
+}
+
+const INBOX_ITEM_COLUMNS: &str = "id, store_seq, source, pane, run, revision, kind, summary,
+    observed_ms, acked_ms, resolution";
+
+/// One SQL predicate is shared by attention counts, pages and exact checks.
+/// WAITING is a fixed internal list, so quoting it here cannot admit input.
+fn inbox_attention_predicate(fence: &str) -> String {
+    let waiting = WAITING
+        .iter()
+        .map(|kind| format!("'{}'", kind.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "resolved_ms IS NULL AND (kind IN ({waiting}) OR (acked_ms IS NULL AND store_seq > {fence}))"
+    )
+}
+
+fn inbox_item_from_row(row: &rusqlite::Row<'_>, fence: i64) -> rusqlite::Result<InboxItem> {
+    let seq: i64 = row.get(1)?;
+    let summary: Option<String> = row.get(7)?;
+    let acked: Option<i64> = row.get(9)?;
+    Ok(InboxItem {
+        id: row.get(0)?,
+        seq,
+        source: row.get(2)?,
+        pane: row.get(3)?,
+        run: row.get(4)?,
+        revision: row.get(5)?,
+        kind: row.get(6)?,
+        summary: summary.and_then(|text| serde_json::from_str(&text).ok()),
+        observed_ms: row.get::<_, i64>(8)?.max(0) as u64,
+        read: acked.is_some() || seq <= fence,
+        resolution: row.get(10)?,
+    })
 }
 
 #[derive(Debug)]
@@ -3715,9 +3751,240 @@ impl Store {
             return Ok(None);
         }
         let mut value = store.inbox(all, limit)?;
-        value["enabled"] = json!(store.inbox_enabled()?);
+        let enabled = store.inbox_enabled()?;
+        value["enabled"] = json!(enabled);
         value["unseen"] = json!(store.inbox_unseen_count()?);
+        value["instance"] = if enabled {
+            json!(store.instance()?)
+        } else {
+            Value::Null
+        };
+        let ceiling: i64 = store
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'store_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        value["attention_total"] = if enabled {
+            json!(Self::inbox_attention_count_in(&store.conn, ceiling)?)
+        } else {
+            json!(0)
+        };
         Ok(Some(value))
+    }
+
+    /// One keyset page of the shared attention set, read without creating or
+    /// migrating a store. A continued query binds to the store instance.
+    pub fn inbox_attention_readonly(
+        socket: &Path,
+        query: &AttentionQuery,
+    ) -> Result<AttentionPage, String> {
+        query.validate()?;
+        let Some(mut store) = Self::readonly(socket)? else {
+            if query.instance.is_some() {
+                return Err("store_replaced: the operation store is missing or replaced".into());
+            }
+            return Ok(AttentionPage::default());
+        };
+        store.inbox_attention_page(query)
+    }
+
+    fn inbox_attention_page(&mut self, query: &AttentionQuery) -> Result<AttentionPage, String> {
+        query.validate()?;
+        let tx = self.conn.transaction().map_err(sql)?;
+        if !Self::inbox_table_in(&tx)? {
+            if query.instance.is_some() {
+                return Err("store_replaced: the operation store is missing or replaced".into());
+            }
+            return Ok(AttentionPage::default());
+        }
+        let meta = |name: &str| -> Result<i64, String> {
+            tx.query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .map_err(sql)
+        };
+        let instance = meta("instance")?;
+        if query.instance.is_some_and(|expected| expected != instance) {
+            return Err("store_replaced: the operation store identity changed".into());
+        }
+        let latest = meta("store_seq")?;
+        let ceiling = query.ceiling.unwrap_or(latest).min(latest);
+        let enabled = Self::inbox_enabled_in(&tx)?;
+        if !enabled {
+            return Ok(AttentionPage {
+                enabled: false,
+                instance: Some(instance),
+                ceiling,
+                ..AttentionPage::default()
+            });
+        }
+        let fence = meta("inbox_fence")?;
+        let unseen: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM inbox_events
+                 WHERE acked_ms IS NULL AND resolved_ms IS NULL AND store_seq > ?1",
+                [fence],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        let total = Self::inbox_attention_count_in(&tx, ceiling)?;
+        let predicate = inbox_attention_predicate("?1");
+        let mut events = {
+            let (comparison, cursor, order) = match query.before {
+                Some(before) => ("<", before, "DESC"),
+                None => (">", query.after.unwrap_or(0), "ASC"),
+            };
+            let query_sql = format!(
+                "SELECT {INBOX_ITEM_COLUMNS} FROM inbox_events
+                 WHERE {predicate} AND store_seq <= ?2 AND store_seq {comparison} ?3
+                 ORDER BY store_seq {order} LIMIT ?4"
+            );
+            let mut statement = tx.prepare(&query_sql).map_err(sql)?;
+            statement
+                .query_map(params![fence, ceiling, cursor, query.limit as i64], |row| {
+                    inbox_item_from_row(row, fence)
+                })
+                .map_err(sql)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql)?
+        };
+        if query.before.is_some() {
+            events.reverse();
+        }
+
+        let exists = |comparison: &str, cursor: i64| -> Result<bool, String> {
+            tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM inbox_events
+                     WHERE {predicate} AND store_seq <= ?2 AND store_seq {comparison} ?3)"
+                ),
+                params![fence, ceiling, cursor],
+                |row| row.get(0),
+            )
+            .map_err(sql)
+        };
+        let (has_before, has_after) = match (events.first(), events.last()) {
+            (Some(first), Some(last)) => (exists("<", first.seq)?, exists(">", last.seq)?),
+            _ if query.before.is_some() => (false, total > 0),
+            _ if query.after.is_some() => (total > 0, false),
+            _ => (false, false),
+        };
+        Ok(AttentionPage {
+            enabled,
+            instance: Some(instance),
+            ceiling,
+            unseen,
+            total,
+            events,
+            has_before,
+            has_after,
+        })
+    }
+
+    /// Confirms the exact tuple still belongs to this store and, when asked,
+    /// remains in the shared attention set. This never creates or writes.
+    pub fn verify_inbox_target_readonly(
+        socket: &Path,
+        target: &InboxTarget,
+        require_attention: bool,
+    ) -> Result<(), String> {
+        target.validate()?;
+        let Some(mut store) = Self::readonly(socket)? else {
+            return Err("store_replaced: the operation store is missing or replaced".into());
+        };
+        store.verify_inbox_target(target, require_attention)
+    }
+
+    fn verify_inbox_target(
+        &mut self,
+        target: &InboxTarget,
+        require_attention: bool,
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(sql)?;
+        if !Self::inbox_table_in(&tx)? {
+            return Err("store_replaced: the operation store is missing or replaced".into());
+        }
+        let instance: i64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'instance'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if instance != target.instance {
+            return Err("store_replaced: the operation store identity changed".into());
+        }
+        if !Self::inbox_enabled_in(&tx)? {
+            return Err("inbox_off: the inbox is off".into());
+        }
+        let exact: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM inbox_events
+                 WHERE id = ?1 AND store_seq = ?2 AND source = ?3 AND pane = ?4 AND run = ?5)",
+                params![
+                    target.id,
+                    target.seq,
+                    &target.source,
+                    &target.pane,
+                    &target.run
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !exact {
+            return Err("identity_mismatch: inbox incident changed or disappeared".into());
+        }
+        if require_attention {
+            let fence: i64 = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE name = 'inbox_fence'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            let predicate = inbox_attention_predicate("?1");
+            let attentive: bool = tx
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM inbox_events WHERE {predicate}
+                         AND id = ?2 AND store_seq = ?3 AND source = ?4 AND pane = ?5 AND run = ?6)"
+                    ),
+                    params![
+                        fence,
+                        target.id,
+                        target.seq,
+                        &target.source,
+                        &target.pane,
+                        &target.run
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if !attentive {
+                return Err("target_absent: inbox incident no longer needs attention".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn inbox_attention_count_in(conn: &Connection, ceiling: i64) -> Result<i64, String> {
+        let fence: i64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'inbox_fence'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        let predicate = inbox_attention_predicate("?1");
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM inbox_events WHERE {predicate} AND store_seq <= ?2"),
+            params![fence, ceiling],
+            |row| row.get(0),
+        )
+        .map_err(sql)
     }
 
     /// Whether the inbox is switched on; false before the inbox feature
@@ -5327,6 +5594,55 @@ impl Store {
         Ok(missing)
     }
 
+    /// Marks exactly one UI-presented incident read. Re-armed rows reuse an
+    /// ID with a new sequence and therefore cannot be acknowledged by an old
+    /// target. This does not resolve or approve provider state.
+    pub fn ack_inbox_target(&mut self, target: &InboxTarget, now: u64) -> Result<(), String> {
+        target.validate()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        if !Self::inbox_table_in(&tx)? {
+            return Err("store_replaced: the operation store is missing or replaced".into());
+        }
+        let instance: i64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'instance'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if instance != target.instance {
+            return Err("store_replaced: the operation store identity changed".into());
+        }
+        if !Self::inbox_enabled_in(&tx)? {
+            return Err("inbox_off: the inbox is off".into());
+        }
+        let matched: Option<i64> = tx
+            .query_row(
+                "UPDATE inbox_events SET acked_ms = COALESCE(acked_ms, ?6)
+                 WHERE id = ?1 AND store_seq = ?2 AND source = ?3 AND pane = ?4 AND run = ?5
+                 RETURNING id",
+                params![
+                    target.id,
+                    target.seq,
+                    &target.source,
+                    &target.pane,
+                    &target.run,
+                    now as i64
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        if matched.is_none() {
+            return Err("identity_mismatch: inbox incident changed or disappeared".into());
+        }
+        tx.commit().map_err(sql)
+    }
+
     /// Marks a run's events read, but only those the person can have seen:
     /// up to a sequence a client displayed, or recorded before the moment a
     /// command read the agent. Unknown outcomes are read one by one.
@@ -5384,6 +5700,55 @@ impl Store {
         tx.execute(
             "UPDATE meta SET value = MAX(value, ?1) WHERE name = 'inbox_fence'",
             [through],
+        )
+        .map_err(sql)?;
+        let fence: i64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'inbox_fence'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(fence)
+    }
+
+    /// Advances the read-all fence only when this is still the exact store
+    /// instance whose events a UI displayed.
+    pub fn read_all_in_instance(&mut self, instance: i64, through: i64) -> Result<i64, String> {
+        if instance <= 0 || through < 0 {
+            return Err(
+                "invalid_argument: inbox fence must be nonnegative and instance positive".into(),
+            );
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        let current: i64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'instance'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if current != instance {
+            return Err("store_replaced: the operation store identity changed".into());
+        }
+        if !Self::inbox_enabled_in(&tx)? {
+            return Err("inbox_off: the inbox is off".into());
+        }
+        let latest: i64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'store_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        tx.execute(
+            "UPDATE meta SET value = MAX(value, ?1) WHERE name = 'inbox_fence'",
+            [through.min(latest)],
         )
         .map_err(sql)?;
         let fence: i64 = tx
@@ -8479,6 +8844,321 @@ mod tests {
         assert_eq!(unread(&store), ["b", "r2:10"]);
         let missing = store.ack_events(&[999], 6).unwrap();
         assert_eq!(missing, [999]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn instance_bound_read_all_refuses_a_replacement_without_moving_its_fence() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        store.set_inbox_enabled(true).unwrap();
+        store
+            .record_event(&event("result", "run-1", "error", 10))
+            .unwrap();
+        let captured = store.instance().unwrap();
+        let seq = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap()
+            .events[0]
+            .seq;
+        store
+            .conn
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE name = 'instance'",
+                [captured + 1],
+            )
+            .unwrap();
+
+        assert!(
+            store
+                .read_all_in_instance(captured, seq)
+                .unwrap_err()
+                .starts_with("store_replaced:")
+        );
+        let fence: i64 = store
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'inbox_fence'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fence, 0);
+        let replacement = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap();
+        assert_eq!(replacement.unseen, 1);
+        assert_eq!(replacement.total, 1);
+        assert_eq!(store.read_all_in_instance(captured + 1, seq).unwrap(), seq);
+        let read = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap();
+        assert_eq!(read.unseen, 0);
+        assert_eq!(read.total, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn attention_keeps_read_requests_but_removes_read_results_and_includes_unknowns() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        store.set_inbox_enabled(true).unwrap();
+        for (key, run, kind) in [
+            ("request", "request-run", "approval_requested"),
+            ("result", "result-run", "turn_completed"),
+            ("returned", "returned-run", "returned_idle"),
+            ("unknown", "unknown-run", "operation_unknown"),
+        ] {
+            let mut observed = event(key, run, kind, 10);
+            if kind == "operation_unknown" {
+                observed.source = "operation";
+                observed.provider = "";
+            }
+            store.record_event(&observed).unwrap();
+        }
+        let instance = store.instance().unwrap();
+        let page = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap();
+        assert_eq!(page.instance, Some(instance));
+        assert_eq!(page.total, 4);
+        assert_eq!(page.unseen, 4);
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|item| item.kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "approval_requested",
+                "turn_completed",
+                "returned_idle",
+                "operation_unknown"
+            ]
+        );
+        assert!(
+            page.events.iter().all(|item| item.kind != "idle"),
+            "ordinary idle is not inferred as an attention event"
+        );
+        let request = page.events[0].target(instance);
+        let result = page.events[1].target(instance);
+        let returned = page.events[2].target(instance);
+        let unknown = page.events[3].target(instance);
+        for target in [&request, &result, &returned, &unknown] {
+            store.ack_inbox_target(target, 20).unwrap();
+        }
+
+        let read = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap();
+        assert_eq!(read.unseen, 0);
+        assert_eq!(read.total, 1);
+        assert_eq!(read.events[0].kind, "approval_requested");
+        store.verify_inbox_target(&request, true).unwrap();
+        assert!(
+            store
+                .verify_inbox_target(&result, true)
+                .unwrap_err()
+                .starts_with("target_absent:")
+        );
+        store.verify_inbox_target(&result, false).unwrap();
+        store
+            .record_event(&event("request-2", "request-run-2", "question_asked", 30))
+            .unwrap();
+        store
+            .record_event(&event("result-2", "result-run-2", "error", 30))
+            .unwrap();
+        store.read_all(None).unwrap();
+        let fenced = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap();
+        assert_eq!(fenced.unseen, 0);
+        assert_eq!(
+            fenced
+                .events
+                .iter()
+                .map(|item| item.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["approval_requested", "question_asked"]
+        );
+        assert_eq!(
+            store.inbox(true, 100).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn attention_pages_more_than_one_hundred_under_a_fixed_ceiling() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        store.set_inbox_enabled(true).unwrap();
+        for index in 0..250 {
+            store
+                .record_event(&event(
+                    &format!("result-{index}"),
+                    &format!("run-{index}"),
+                    "error",
+                    10,
+                ))
+                .unwrap();
+        }
+        let first = store
+            .inbox_attention_page(&AttentionQuery {
+                limit: 100,
+                ..AttentionQuery::default()
+            })
+            .unwrap();
+        assert_eq!(first.events.len(), 100);
+        assert_eq!(first.total, 250);
+        assert_eq!(first.unseen, 250);
+        assert!(!first.has_before && first.has_after);
+        let instance = first.instance.unwrap();
+        let ceiling = first.ceiling;
+
+        let late = store
+            .record_event(&event("late", "late-run", "error", 11))
+            .unwrap()
+            .unwrap();
+        let mut collected = first.events.clone();
+        let mut after = collected.last().unwrap().seq;
+        loop {
+            let page = store
+                .inbox_attention_page(&AttentionQuery {
+                    after: Some(after),
+                    limit: 100,
+                    ceiling: Some(ceiling),
+                    instance: Some(instance),
+                    ..AttentionQuery::default()
+                })
+                .unwrap();
+            assert_eq!(page.ceiling, ceiling);
+            assert_eq!(page.total, 250);
+            assert_eq!(page.unseen, 251);
+            collected.extend(page.events.clone());
+            if !page.has_after {
+                break;
+            }
+            after = page.events.last().unwrap().seq;
+        }
+        assert_eq!(collected.len(), 250);
+        assert!(!collected.iter().any(|item| item.id == late));
+        assert!(collected.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+
+        let third_page_start = collected[200].seq;
+        let previous = store
+            .inbox_attention_page(&AttentionQuery {
+                before: Some(third_page_start),
+                limit: 100,
+                ceiling: Some(ceiling),
+                instance: Some(instance),
+                ..AttentionQuery::default()
+            })
+            .unwrap();
+        assert_eq!(previous.events, collected[100..200]);
+        assert!(previous.has_before && previous.has_after);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rearmed_incidents_and_store_replacements_refuse_old_targets() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        store.set_inbox_enabled(true).unwrap();
+        let end = |at| InboxEvent {
+            source: "hook:claude",
+            ..event("turn_completed:r1:p1", "r1", "turn_completed", at)
+        };
+        store.record_event(&end(10)).unwrap();
+        let instance = store.instance().unwrap();
+        let old = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap()
+            .events[0]
+            .target(instance);
+        store
+            .resolve_run("r1", &["turn_completed"], "next_turn", 20)
+            .unwrap();
+        store.record_event(&end(30)).unwrap();
+        let fresh = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap()
+            .events[0]
+            .target(instance);
+        assert_eq!(fresh.id, old.id);
+        assert!(fresh.seq > old.seq);
+        assert!(
+            store
+                .verify_inbox_target(&old, false)
+                .unwrap_err()
+                .starts_with("identity_mismatch:")
+        );
+        assert!(
+            store
+                .ack_inbox_target(&old, 40)
+                .unwrap_err()
+                .starts_with("identity_mismatch:")
+        );
+        assert_eq!(
+            store
+                .inbox_attention_page(&AttentionQuery::default())
+                .unwrap()
+                .unseen,
+            1
+        );
+        store.ack_inbox_target(&fresh, 41).unwrap();
+        assert_eq!(
+            store
+                .inbox_attention_page(&AttentionQuery::default())
+                .unwrap()
+                .total,
+            0
+        );
+
+        let replaced = InboxTarget {
+            instance: instance + 1,
+            ..fresh
+        };
+        assert!(
+            store
+                .verify_inbox_target(&replaced, false)
+                .unwrap_err()
+                .starts_with("store_replaced:")
+        );
+        assert!(
+            store
+                .ack_inbox_target(&replaced, 42)
+                .unwrap_err()
+                .starts_with("store_replaced:")
+        );
+        assert!(
+            store
+                .inbox_attention_page(&AttentionQuery {
+                    instance: Some(instance + 1),
+                    ..AttentionQuery::default()
+                })
+                .unwrap_err()
+                .starts_with("store_replaced:")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disabled_attention_reads_are_empty_and_do_not_change_siblings() {
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let before = store.status().unwrap();
+        let page = store
+            .inbox_attention_page(&AttentionQuery::default())
+            .unwrap();
+        assert!(!page.enabled);
+        assert_eq!(page.instance, Some(store.instance().unwrap()));
+        assert_eq!(page.total, 0);
+        assert_eq!(page.unseen, 0);
+        assert!(page.events.is_empty());
+        assert_eq!(store.status().unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }
 

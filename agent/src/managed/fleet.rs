@@ -40,6 +40,10 @@ struct Cached {
 }
 pub(crate) type PollResult = (String, String, Result<(String, Vec<Agent>), String>);
 
+fn check_focus_guard(guard: Option<&crate::native_ui::FocusGuard>) -> Result<(), String> {
+    guard.map_or(Ok(()), crate::native_ui::FocusGuard::check)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PathStamp {
     dev: u64,
@@ -551,14 +555,6 @@ impl Fleet {
         self.local.inbox_view(all, 100).await
     }
 
-    pub async fn inbox_mark_read(
-        &self,
-        ids: Vec<i64>,
-        through_seq: Option<i64>,
-    ) -> Result<(), String> {
-        self.local.inbox_mark_read(ids, through_seq).await
-    }
-
     /// The pending requests masil can answer for this agent.
     pub async fn requests(&self, agent: &Agent) -> Result<Value, String> {
         if let Some(e) = self.remote(agent)? {
@@ -762,16 +758,44 @@ impl Fleet {
         .await
     }
     pub async fn focus_from(&self, agent: &Agent, origin: Option<&str>) -> Result<(), String> {
+        self.focus_from_inner(agent, origin, None).await
+    }
+
+    pub async fn focus_from_guarded(
+        &self,
+        agent: &Agent,
+        origin: Option<&str>,
+        guard: &crate::native_ui::FocusGuard,
+    ) -> Result<(), String> {
+        self.focus_from_inner(agent, origin, Some(guard)).await
+    }
+
+    async fn focus_from_inner(
+        &self,
+        agent: &Agent,
+        origin: Option<&str>,
+        guard: Option<&crate::native_ui::FocusGuard>,
+    ) -> Result<(), String> {
+        check_focus_guard(guard)?;
         let Some(endpoint) = self.remote(agent)? else {
-            return self.local.focus_from(agent, origin).await.map(|_| ());
+            return match guard {
+                Some(guard) => self
+                    .local
+                    .focus_from_guarded(agent, origin, guard)
+                    .await
+                    .map(|_| ()),
+                None => self.local.focus_from(agent, origin).await.map(|_| ()),
+            };
         };
         // The identities go on a local command line below.
         if !endpoints::valid_agent(agent) {
             return Err("invalid endpoint agent identities".into());
         }
         // Revalidate before creating a connection window; no remote process is started by polling.
+        check_focus_guard(guard)?;
         self.action(endpoint.clone(), agent, Action::Read { history: false })
             .await?;
+        check_focus_guard(guard)?;
         let marker = format!(
             "{:x}",
             Sha256::digest(format!(
@@ -789,13 +813,17 @@ impl Fleet {
         // refused meanwhile.
         let (boot, pane, generation, lease) = {
             let _lock = self.local.lock()?;
+            check_focus_guard(guard)?;
             let existing = self.connection_window(&marker).await?;
+            check_focus_guard(guard)?;
             let boot = self.local.boot().await?;
+            check_focus_guard(guard)?;
             match existing {
                 Some((pane, generation, lease)) => (boot, pane, generation, lease),
                 None => {
                     let lease = super::nonce()?;
                     let args = connection_command(&endpoint, agent, &lease)?;
+                    check_focus_guard(guard)?;
                     let output = self
                         .local
                         .command(&args.iter().map(String::as_str).collect::<Vec<_>>())
@@ -804,14 +832,24 @@ impl Fleet {
                     if fields.len() != 2 {
                         return Err("connection window outcome unknown; inspect local panes".into());
                     }
+                    // Creation has completed: retain its identity before
+                    // honoring cancellation, so a later open can reuse it.
+                    // The generation guard refuses a replaced pane.
+                    if !fields[0]
+                        .strip_prefix('%')
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+                    {
+                        return Err("invalid connection pane identity".into());
+                    }
+                    let generation: u64 = fields[1]
+                        .parse()
+                        .map_err(|_| "invalid connection pane generation")?;
                     self.local
                         .command(&[
-                            "set-option",
-                            "-p",
-                            "-t",
-                            fields[0],
-                            "@masil-agent-connection",
-                            &format!("{marker}:{}:{lease}", fields[1]),
+                            "if-shell", "-F", "-t", fields[0],
+                            &format!("#{{&&:#{{==:#{{masil_core_boot_id}},{boot}}},#{{==:#{{masil_pty_generation}},{generation}}}}}"),
+                            &format!("set-option -p -t {} @masil-agent-connection '{marker}:{generation}:{lease}'", fields[0]),
+                            "",
                         ])
                         .await?;
                     (boot, fields[0].to_owned(), fields[1].to_owned(), lease)
@@ -822,6 +860,7 @@ impl Fleet {
         // is still verifying: it gets the same wait as one created here.
         let verified = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
+                check_focus_guard(guard)?;
                 match self
                     .action(
                         endpoint.clone(),
@@ -845,11 +884,29 @@ impl Fleet {
             "remote connection was not confirmed; inspect its local connection window".to_owned()
         })?;
         verified?;
-        self.local
-            .native
-            .navigate(&boot, &pane, &generation, origin, &self.local.native.socket)
-            .await
-            .map(|_| ())
+        check_focus_guard(guard)?;
+        match guard {
+            Some(guard) => {
+                self.local
+                    .native
+                    .navigate_guarded(
+                        &boot,
+                        &pane,
+                        &generation,
+                        origin,
+                        &self.local.native.socket,
+                        guard,
+                    )
+                    .await
+            }
+            None => {
+                self.local
+                    .native
+                    .navigate(&boot, &pane, &generation, origin, &self.local.native.socket)
+                    .await
+            }
+        }
+        .map(|_| ())
     }
 
     /// The live local pane that holds the connection `marker` names: its

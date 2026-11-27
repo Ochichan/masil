@@ -2811,6 +2811,10 @@ pub(super) fn action_shortcut(action: Action) -> &'static str {
         Action::Dictate => "m",
         Action::Inbox => "i",
         Action::NextUnseen => "u",
+        Action::Attention => "",
+        Action::PreviousAttention => "U",
+        Action::AttentionPagePrevious => "[",
+        Action::AttentionPageNext => "]",
         Action::CollapseGroup | Action::ExpandGroup => "Enter",
         Action::PinGroup | Action::UnpinGroup => "",
         Action::RenameGroup => "",
@@ -2825,6 +2829,7 @@ pub(super) fn action_shortcut(action: Action) -> &'static str {
 pub(super) fn menu_shortcut(action: Action) -> &'static str {
     match action {
         Action::Details
+        | Action::Attention
         | Action::PinGroup
         | Action::UnpinGroup
         | Action::RenameGroup
@@ -3047,7 +3052,9 @@ mod tests {
         app.set_native_available(true);
         app.inbox.apply(InboxView {
             enabled: true,
+            instance: Some(1),
             unseen: 1,
+            attention_total: 1,
             events: vec![InboxItem {
                 id: 7,
                 seq: 40,
@@ -3089,7 +3096,8 @@ mod tests {
         assert!(
             app.hits
                 .iter()
-                .any(|hit| hit.target == HitTarget::InboxRow(7))
+                .any(|hit| matches!(&hit.target, HitTarget::InboxRow(selection)
+                    if selection.target.id == 7 && selection.target.seq == 40))
         );
         assert!(
             !app.hits
