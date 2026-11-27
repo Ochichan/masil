@@ -2270,6 +2270,7 @@ struct client {
 	uint64_t		 masil_view_revision;
 	u_int			 masil_view_session_id;
 	u_int			 masil_view_window_id;
+	uint64_t		 masil_view_window_link_id;
 	u_int			 masil_view_pane_id;
 	u_char			 masil_view_valid;
 	int			 masil_view_known;
@@ -3476,6 +3477,8 @@ void	 server_kill_window(struct window *, int);
 void	 server_renumber_session(struct session *);
 void	 server_renumber_all(void);
 int	 server_link_window(struct session *,
+	     struct winlink *, struct session *, int, int, int, char **);
+int	 server_link_window_preserve_id(struct session *,
 	     struct winlink *, struct session *, int, int, int, char **);
 void	 server_unlink_window(struct session *, struct winlink *);
 void	 server_destroy_pane(struct window_pane *, int);

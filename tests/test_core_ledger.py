@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
+import fcntl
 import hashlib
 import json
 import os
+import pty
 import re
 from pathlib import Path
 import select
@@ -17,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from typing import Any
 import unittest
@@ -140,6 +144,46 @@ class Server:
 
     def __exit__(self, *_):
         self.close()
+
+
+@contextlib.contextmanager
+def attached_client(server: Server, session="main"):
+    before = set(server.text("list-clients", "-F", "#{client_name}").splitlines())
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    child = subprocess.Popen(
+        server.argv("attach-session", "-t", session),
+        env=server.env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        start_new_session=True,
+    )
+    os.close(slave)
+    try:
+        names: list[str] = []
+
+        def client_appeared():
+            current = set(
+                server.text("list-clients", "-F", "#{client_name}").splitlines(),
+            )
+            names[:] = sorted(current - before)
+            return len(names) == 1
+
+        wait_for(
+            client_appeared,
+            message="attached client did not appear",
+        )
+        yield master, child, names[0]
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        os.close(master)
 
 
 def receive_exact(connection: socket.socket, count: int) -> bytes:
@@ -412,6 +456,71 @@ class CoreLedger(unittest.TestCase):
 
         wait_for(connect, message="closed coordinator epoch was not released")
         return peers[0]
+
+    def focus_target(self, target: str, *, membership=True) -> dict[str, object]:
+        fields = self.server.text(
+            "display-message", "-p", "-t", target,
+            "#{masil_core_boot_id}\t#{pane_id}\t#{masil_pty_generation}\t"
+            "#{session_id}\t#{window_id}\t#{masil_workspace_link_id}",
+        ).rstrip("\n").split("\t")
+        if len(fields) != 6:
+            raise AssertionError(f"unexpected focus target state: {fields!r}")
+        boot, pane, generation, session, window, link = fields
+        result: dict[str, object] = {
+            "core_boot_id": boot,
+            "pane_id": pane,
+            "pty_generation": generation,
+        }
+        if membership:
+            result.update(
+                session_id=session,
+                window_id=window,
+                window_link_id=link,
+            )
+        return result
+
+    def client_state(self, name: str | None = None) -> dict[str, str]:
+        rows = self.server.text(
+            "list-clients", "-F",
+            "#{client_name}\t#{masil_client_id}\t#{masil_client_view_revision}\t"
+            "#{session_id}\t#{window_id}\t#{masil_workspace_link_id}\t#{pane_id}",
+        ).rstrip("\n").splitlines()
+        if name is not None:
+            rows = [row for row in rows if row.split("\t", 1)[0] == name]
+        self.assertEqual(len(rows), 1, rows)
+        fields = rows[0].split("\t")
+        self.assertEqual(len(fields), 7, fields)
+        keys = ("name", "client_id", "revision", "session_id", "window_id",
+                "window_link_id", "pane_id")
+        return dict(zip(keys, fields, strict=True))
+
+    def focus_payload(
+        self,
+        peer: Peer,
+        seq: int,
+        operation: str,
+        target: dict[str, object],
+        client: dict[str, str],
+        *,
+        revision: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "operation_key": action_key(operation),
+            "dispatch_ticket": {
+                "epoch": peer.hello["capabilities"]["dispatch_epoch"],
+                "seq": str(seq),
+            },
+            "payload_digest": sha256(f"focus:{operation}"),
+            "retain": False,
+            "target": target,
+            "preconditions": {"pane_dead": False},
+            "action": {
+                "kind": "focus",
+                "client_id": client["client_id"],
+                "expected_view_revision": revision or client["revision"],
+                "scope": "client",
+            },
+        }
 
     def test_hello_capability_and_format_gate(self):
         ordinary = Peer(self.bridge)
@@ -1095,6 +1204,302 @@ class CoreLedger(unittest.TestCase):
             self.assert_no_effect_after_server_sentinel(before, "input-off")
         finally:
             coordinator.close()
+
+    def test_focus_exact_cross_session_membership_and_legacy_target(self):
+        coordinator = self.coordinator()
+        self.server.run("new-session", "-d", "-s", "other", "/bin/cat")
+        self.server.run("link-window", "-s", "main:0", "-t", "other:4")
+        with attached_client(self.server):
+            try:
+                client = self.client_state()
+                exact = self.focus_target("other:4")
+                reply = coordinator.request(
+                    "guarded_action",
+                    **self.focus_payload(coordinator, 0, "cross-session", exact, client),
+                )
+                self.assertEqual(reply["result"], "applied", reply)
+                selected = self.client_state()
+                self.assertEqual(selected["session_id"], exact["session_id"])
+                self.assertEqual(selected["window_id"], exact["window_id"])
+                self.assertEqual(selected["window_link_id"], exact["window_link_id"])
+
+                legacy = self.focus_target("main:0", membership=False)
+                reply = coordinator.request(
+                    "guarded_action",
+                    **self.focus_payload(
+                        coordinator, 1, "legacy-pane-only", legacy, selected,
+                    ),
+                )
+                self.assertEqual(reply["result"], "applied", reply)
+                self.assertEqual(self.client_state()["pane_id"], legacy["pane_id"])
+            finally:
+                coordinator.close()
+
+    def test_focus_duplicate_link_identity_changes_view_revision(self):
+        coordinator = self.coordinator()
+        self.server.run("link-window", "-s", "main:0", "-t", "main:4")
+        with attached_client(self.server):
+            try:
+                first_link = self.focus_target("main:0")
+                duplicate = self.focus_target("main:4")
+                self.assertEqual(first_link["session_id"], duplicate["session_id"])
+                self.assertEqual(first_link["window_id"], duplicate["window_id"])
+                self.assertNotEqual(
+                    first_link["window_link_id"], duplicate["window_link_id"],
+                )
+
+                attached = self.client_state()
+                self.server.run(
+                    "switch-client", "-c", attached["name"], "-t", "main:4",
+                )
+                wait_for(
+                    lambda: self.client_state()["window_link_id"]
+                    == duplicate["window_link_id"],
+                    message="client did not select the duplicate winlink",
+                )
+                original = self.client_state()
+                self.server.run(
+                    "switch-client", "-c", original["name"], "-t", "main:0",
+                )
+                wait_for(
+                    lambda: self.client_state()["window_link_id"]
+                    == first_link["window_link_id"],
+                    message="client did not select the first winlink",
+                )
+                changed = self.client_state()
+                self.assertEqual(changed["session_id"], original["session_id"])
+                self.assertEqual(changed["window_id"], original["window_id"])
+                self.assertEqual(changed["pane_id"], original["pane_id"])
+                self.assertGreater(int(changed["revision"]), int(original["revision"]))
+
+                stale = self.focus_payload(
+                    coordinator, 0, "stale-link-only", duplicate, changed,
+                    revision=original["revision"],
+                )
+                self.assert_rejected(
+                    coordinator.request("guarded_action", **stale), "view_changed",
+                )
+                after = self.client_state()
+                self.assertEqual(after["window_link_id"], first_link["window_link_id"])
+                self.assertEqual(after["revision"], changed["revision"])
+
+                fresh = self.focus_payload(
+                    coordinator, 1, "exact-duplicate", duplicate, after,
+                )
+                reply = coordinator.request("guarded_action", **fresh)
+                self.assertEqual(reply["result"], "applied", reply)
+                self.assertEqual(
+                    self.client_state()["window_link_id"],
+                    duplicate["window_link_id"],
+                )
+            finally:
+                coordinator.close()
+
+    def test_focus_grouped_move_preserves_peer_revision_and_membership(self):
+        coordinator = self.coordinator()
+        self.server.run("new-window", "-d", "-t", "main:1", "/bin/cat")
+        self.server.run("new-session", "-d", "-s", "grouped", "-t", "main")
+        main_target = self.focus_target("main:0")
+        peer_target = self.focus_target("grouped:0")
+        self.assertEqual(main_target["window_id"], peer_target["window_id"])
+        self.assertNotEqual(
+            main_target["window_link_id"], peer_target["window_link_id"],
+        )
+        with attached_client(self.server, "main") as (_, _, main_name):
+            with attached_client(self.server, "grouped") as (_, _, peer_name):
+                try:
+                    main_before = self.client_state(main_name)
+                    peer_before = self.client_state(peer_name)
+                    self.server.run("move-window", "-s", "main:0", "-t", "main:2")
+
+                    moved_main = self.focus_target("main:2")
+                    moved_peer = self.focus_target("grouped:2")
+                    self.assertEqual(
+                        moved_main["window_link_id"],
+                        main_target["window_link_id"],
+                    )
+                    self.assertEqual(
+                        moved_peer["window_link_id"],
+                        peer_target["window_link_id"],
+                    )
+                    main_after = self.client_state(main_name)
+                    peer_after = self.client_state(peer_name)
+                    self.assertEqual(main_after["revision"], main_before["revision"])
+                    self.assertEqual(peer_after["revision"], peer_before["revision"])
+                    self.assertEqual(
+                        peer_after["window_link_id"],
+                        peer_target["window_link_id"],
+                    )
+
+                    main_reply = coordinator.request(
+                        "guarded_action",
+                        **self.focus_payload(
+                            coordinator, 0, "group-move-main", main_target,
+                            main_before, revision=main_before["revision"],
+                        ),
+                    )
+                    self.assertEqual(main_reply["result"], "applied", main_reply)
+                    peer_reply = coordinator.request(
+                        "guarded_action",
+                        **self.focus_payload(
+                            coordinator, 1, "group-move-peer", peer_target,
+                            peer_before, revision=peer_before["revision"],
+                        ),
+                    )
+                    self.assertEqual(peer_reply["result"], "applied", peer_reply)
+                finally:
+                    coordinator.close()
+
+    def test_focus_membership_survives_preserving_moves_and_rejects_relink(self):
+        coordinator = self.coordinator()
+        self.server.run("new-window", "-d", "-t", "main", "-n", "guard", "/bin/cat")
+        self.server.run("new-session", "-d", "-s", "other", "/bin/cat")
+        original = self.focus_target("main:0")
+        original_window = original["window_id"]
+        original_link = original["window_link_id"]
+        with attached_client(self.server):
+            try:
+                self.server.run("rename-window", "-t", "main:0", "renamed")
+                before_move = self.client_state()
+                self.server.run("move-window", "-s", "main:0", "-t", "main:5")
+                moved = self.focus_target("main:5")
+                self.assertEqual(moved["window_id"], original_window)
+                self.assertEqual(moved["window_link_id"], original_link)
+                after_move = self.client_state()
+                self.assertEqual(after_move["revision"], before_move["revision"])
+                self.assertEqual(after_move["window_link_id"], original_link)
+                reply = coordinator.request(
+                    "guarded_action",
+                    **self.focus_payload(
+                        coordinator, 0, "same-session-move", original, before_move,
+                        revision=before_move["revision"],
+                    ),
+                )
+                self.assertEqual(reply["result"], "applied", reply)
+
+                self.server.run("move-window", "-s", "main:5", "-t", "other:5")
+                before = self.client_state()
+                absent = self.focus_payload(
+                    coordinator, 1, "cross-session-absent", original, before,
+                )
+                self.assert_rejected(
+                    coordinator.request("guarded_action", **absent), "window_unlinked",
+                )
+                self.assertEqual(self.client_state(), before)
+
+                self.server.run("move-window", "-s", "other:5", "-t", "main:7")
+                returned = self.focus_target("main:7")
+                self.assertEqual(returned["window_link_id"], original_link)
+                client = self.client_state()
+                reply = coordinator.request(
+                    "guarded_action",
+                    **self.focus_payload(
+                        coordinator, 2, "move-away-return", original, client,
+                    ),
+                )
+                self.assertEqual(reply["result"], "applied", reply)
+
+                self.server.run("link-window", "-s", "main:7", "-t", "other:7")
+                self.server.run("unlink-window", "-t", "main:7")
+                self.server.run("link-window", "-s", "other:7", "-t", "main:9")
+                relinked = self.focus_target("main:9")
+                self.assertEqual(relinked["window_id"], original_window)
+                self.assertNotEqual(relinked["window_link_id"], original_link)
+                before = self.client_state()
+                stale_link = self.focus_payload(
+                    coordinator, 3, "relinked-stale", original, before,
+                )
+                self.assert_rejected(
+                    coordinator.request("guarded_action", **stale_link),
+                    "window_unlinked",
+                )
+                self.assertEqual(self.client_state(), before)
+            finally:
+                coordinator.close()
+
+    def test_focus_membership_target_schema_is_strict(self):
+        coordinator = self.coordinator()
+        with attached_client(self.server):
+            try:
+                client = self.client_state()
+                valid = self.focus_target("main:0")
+                malformed = [
+                    {"session_id": valid["session_id"]},
+                    {
+                        "session_id": valid["session_id"],
+                        "window_id": valid["window_id"],
+                    },
+                    {
+                        "session_id": "@0",
+                        "window_id": valid["window_id"],
+                        "window_link_id": valid["window_link_id"],
+                    },
+                    {
+                        "session_id": "$4294967296",
+                        "window_id": valid["window_id"],
+                        "window_link_id": valid["window_link_id"],
+                    },
+                    {
+                        "session_id": valid["session_id"],
+                        "window_id": "$0",
+                        "window_link_id": valid["window_link_id"],
+                    },
+                    {
+                        "session_id": valid["session_id"],
+                        "window_id": "@4294967296",
+                        "window_link_id": valid["window_link_id"],
+                    },
+                    {
+                        "session_id": valid["session_id"],
+                        "window_id": valid["window_id"],
+                        "window_link_id": "@1",
+                    },
+                    {
+                        "session_id": valid["session_id"],
+                        "window_id": valid["window_id"],
+                        "window_link_id": "l0",
+                    },
+                    {
+                        "session_id": valid["session_id"],
+                        "window_id": valid["window_id"],
+                        "window_link_id": "l18446744073709551616",
+                    },
+                    {
+                        "session_id": 0,
+                        "window_id": valid["window_id"],
+                        "window_link_id": valid["window_link_id"],
+                    },
+                ]
+                for index, fields in enumerate(malformed):
+                    with self.subTest(fields=fields):
+                        target = {
+                            key: value
+                            for key, value in valid.items()
+                            if key not in {"session_id", "window_id", "window_link_id"}
+                        }
+                        target.update(fields)
+                        request = self.focus_payload(
+                            coordinator, 0, f"invalid-membership-{index}", target, client,
+                        )
+                        self.assert_code(
+                            coordinator.request("guarded_action", **request),
+                            "invalid_target",
+                        )
+
+                ordinary = self.payload(
+                    coordinator, 0, "nonfocus-membership", [], retain=False,
+                )
+                ordinary["target"].update(
+                    session_id=valid["session_id"],
+                    window_id=valid["window_id"],
+                    window_link_id=valid["window_link_id"],
+                )
+                self.assert_code(
+                    coordinator.request("guarded_action", **ordinary),
+                    "invalid_target",
+                )
+            finally:
+                coordinator.close()
 
     def test_sigusr1_rebinds_removed_default_directory_without_losing_peers(self):
         bridge = self.bridge

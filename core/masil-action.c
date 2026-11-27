@@ -147,6 +147,10 @@ struct masil_action_target {
 	const char	*pane_id;
 	size_t		 pane_id_length;
 	uint64_t	 pty_generation;
+	int		 has_membership;
+	u_int		 session_id;
+	u_int		 window_id;
+	uint64_t	 window_link_id;
 };
 
 struct masil_action_preconditions {
@@ -926,6 +930,9 @@ masil_action_parse_ticket(yyjson_val *value, struct masil_action_ticket *ticket)
 	return (0);
 }
 
+static int masil_action_parse_id(const char *, size_t, char, u_int *);
+static int masil_action_parse_u64_id(const char *, size_t, char, uint64_t *);
+
 static int
 masil_action_parse_target(yyjson_val *value, struct masil_action_target *target)
 {
@@ -943,6 +950,56 @@ masil_action_parse_target(yyjson_val *value, struct masil_action_target *target)
 	    target->pane_id_length < 2 || target->pane_id_length > 32 ||
 	    memchr(target->pane_id, '\0', target->pane_id_length) != NULL)
 		return (-1);
+	return (0);
+}
+
+/* masil: membership focus names one exact session/window/winlink location. */
+static int
+masil_action_parse_focus_target(yyjson_val *value,
+    struct masil_action_target *target)
+{
+	static const char *const fields[] = {
+		"core_boot_id", "pane_id", "pty_generation", "session_id",
+		"window_id", "window_link_id"
+	};
+	yyjson_val	*session, *window, *link;
+	const char	*string;
+	size_t		 length;
+	int		 count;
+
+	if (masil_action_schema(value, fields, nitems(fields)) != 0 ||
+	    masil_action_parse_string(value, "core_boot_id", &target->core_boot_id,
+	    &target->core_boot_id_length) != 0 ||
+	    masil_action_parse_string(value, "pane_id", &target->pane_id,
+	    &target->pane_id_length) != 0 ||
+	    masil_action_parse_u64(yyjson_obj_get(value, "pty_generation"),
+	    &target->pty_generation) != 0 || target->core_boot_id_length == 0 ||
+	    target->pane_id_length < 2 || target->pane_id_length > 32 ||
+	    memchr(target->pane_id, '\0', target->pane_id_length) != NULL)
+		return (-1);
+	session = yyjson_obj_get(value, "session_id");
+	window = yyjson_obj_get(value, "window_id");
+	link = yyjson_obj_get(value, "window_link_id");
+	count = (session != NULL) + (window != NULL) + (link != NULL);
+	if (count == 0)
+		return (0);
+	if (count != 3 || !yyjson_is_str(session) || !yyjson_is_str(window) ||
+	    !yyjson_is_str(link))
+		return (-1);
+	string = yyjson_get_str(session);
+	length = yyjson_get_len(session);
+	if (masil_action_parse_id(string, length, '$', &target->session_id) != 0)
+		return (-1);
+	string = yyjson_get_str(window);
+	length = yyjson_get_len(window);
+	if (masil_action_parse_id(string, length, '@', &target->window_id) != 0)
+		return (-1);
+	string = yyjson_get_str(link);
+	length = yyjson_get_len(link);
+	if (masil_action_parse_u64_id(string, length, 'l',
+	    &target->window_link_id) != 0 || target->window_link_id == 0)
+		return (-1);
+	target->has_membership = 1;
 	return (0);
 }
 
@@ -1249,8 +1306,6 @@ masil_action_parse_launch(struct masil_action_data *action, yyjson_val *value)
 		return (-1);
 	return (0);
 }
-
-static int masil_action_parse_id(const char *, size_t, char, u_int *);
 
 /* masil: D1a focus arguments; restore_zoom names the zoomed window, pane and pty generation. */
 static int
@@ -1881,6 +1936,27 @@ masil_action_parse_id(const char *value, size_t length, char prefix,
 }
 
 static int
+masil_action_parse_u64_id(const char *value, size_t length, char prefix,
+    uint64_t *idp)
+{
+	uint64_t id = 0, digit;
+	size_t i;
+
+	if (length < 2 || value[0] != prefix)
+		return (-1);
+	for (i = 1; i < length; i++) {
+		if (value[i] < '0' || value[i] > '9')
+			return (-1);
+		digit = value[i] - '0';
+		if (id > (UINT64_MAX - digit) / 10)
+			return (-1);
+		id = id * 10 + digit;
+	}
+	*idp = id;
+	return (0);
+}
+
+static int
 masil_action_parse_pane_id(const char *value, size_t length, u_int *pane_id)
 {
 	return (masil_action_parse_id(value, length, '%', pane_id));
@@ -1890,6 +1966,31 @@ static int
 masil_action_parse_session_id(const char *value, size_t length, u_int *session_id)
 {
 	return (masil_action_parse_id(value, length, '$', session_id));
+}
+
+static int
+masil_action_resolve_focus_membership(const struct masil_action_target *target,
+    struct window_pane *wp, struct session **sp, struct winlink **wlp)
+{
+	struct session	*s;
+	struct winlink	*wl, *found = NULL;
+
+	s = session_find_by_id(target->session_id);
+	if (s == NULL)
+		return (-1);
+	RB_FOREACH(wl, winlinks, &s->windows) {
+		if (wl->masil_workspace_id != target->window_link_id)
+			continue;
+		if (found != NULL)
+			return (-1);
+		found = wl;
+	}
+	if (found == NULL || found->window == NULL ||
+	    found->window->id != target->window_id || wp->window != found->window)
+		return (-1);
+	*sp = s;
+	*wlp = found;
+	return (0);
 }
 
 static enum masil_action_reason
@@ -1934,6 +2035,8 @@ masil_action_check_focus_preconditions(const struct masil_action_request *reques
     struct window_pane **wpp)
 {
 	struct window_pane	*wp;
+	struct session		*s;
+	struct winlink		*wl;
 	u_int			 pane_id;
 
 	if (!masil_action_string_equal(masil_bridge_get_boot_id(),
@@ -1950,6 +2053,10 @@ masil_action_check_focus_preconditions(const struct masil_action_request *reques
 	if (wp->masil_generation_exhausted ||
 	    wp->masil_pty_generation != request->target.pty_generation)
 		return (MASIL_ACTION_REASON_PTY_GENERATION_CHANGED);
+	if (request->target.has_membership &&
+	    masil_action_resolve_focus_membership(&request->target, wp, &s,
+	    &wl) != 0)
+		return (MASIL_ACTION_REASON_WINDOW_UNLINKED);
 	*wpp = wp;
 	return (MASIL_ACTION_REASON_NONE);
 }
@@ -2717,13 +2824,21 @@ masil_action_apply_focus(const struct masil_action_request *request,
 			return (MASIL_ACTION_RESULT_REJECTED);
 		}
 	}
-	/* The session choice is the one switch-client -t %N would make. */
-	if (cmd_find_from_pane(&fs, wp, 0) != 0) {
-		*reason = MASIL_ACTION_REASON_WINDOW_UNLINKED;
-		return (MASIL_ACTION_RESULT_REJECTED);
+	if (request->target.has_membership) {
+		if (masil_action_resolve_focus_membership(&request->target, wp, &s,
+		    &wl) != 0) {
+			*reason = MASIL_ACTION_REASON_WINDOW_UNLINKED;
+			return (MASIL_ACTION_RESULT_REJECTED);
+		}
+	} else {
+		/* The legacy choice is the one switch-client -t %N would make. */
+		if (cmd_find_from_pane(&fs, wp, 0) != 0) {
+			*reason = MASIL_ACTION_REASON_WINDOW_UNLINKED;
+			return (MASIL_ACTION_RESULT_REJECTED);
+		}
+		s = fs.s;
+		wl = fs.wl;
 	}
-	s = fs.s;
-	wl = fs.wl;
 	w = wl->window;
 
 	TAILQ_FOREACH(other, &clients, entry) {
@@ -3233,8 +3348,12 @@ masil_action_guarded_request(uint64_t connection_epoch,
 			return (masil_action_response_error(response, response_size,
 			    request_id, request_id_length, "invalid_preconditions"));
 	} else {
-		if (masil_action_parse_target(yyjson_obj_get(root, "target"),
-		    &request.target) != 0)
+		if ((request.action.kind == MASIL_ACTION_FOCUS &&
+		    request.action.focus_args ?
+		    masil_action_parse_focus_target(yyjson_obj_get(root, "target"),
+		    &request.target) :
+		    masil_action_parse_target(yyjson_obj_get(root, "target"),
+		    &request.target)) != 0)
 			return (masil_action_response_error(response, response_size,
 			    request_id, request_id_length, "invalid_target"));
 		if ((request.action.kind == MASIL_ACTION_FOCUS &&

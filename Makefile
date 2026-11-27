@@ -32,6 +32,11 @@ test-ci: core agent
 	PYTHONPATH=tests python3 -m unittest -v \
 		test_compatibility.BasicContracts \
 		test_core_ledger.CoreLedger.test_replay_conflict_and_nonretained_receipts \
+		test_core_ledger.CoreLedger.test_focus_exact_cross_session_membership_and_legacy_target \
+		test_core_ledger.CoreLedger.test_focus_duplicate_link_identity_changes_view_revision \
+		test_core_ledger.CoreLedger.test_focus_grouped_move_preserves_peer_revision_and_membership \
+		test_core_ledger.CoreLedger.test_focus_membership_survives_preserving_moves_and_rejects_relink \
+		test_core_ledger.CoreLedger.test_focus_membership_target_schema_is_strict \
 		test_core_ledger.CoreLedger.test_pane_launch_reserved_empty_replays_exact_receipt_and_literal_argv \
 		test_core_ledger.CoreLedger.test_pane_launch_rejects_wrong_slot_stale_generation_and_live_target \
 		test_core_ledger.CoreLedger.test_pane_launch_staged_spec_uses_existing_reserved_pane \

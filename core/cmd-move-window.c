@@ -28,19 +28,6 @@
 
 static enum cmd_retval	cmd_move_window_exec(struct cmd *, struct cmdq_item *);
 
-static struct winlink *
-cmd_move_window_newest(struct session *s)
-{
-	struct winlink	*wl, *newest = NULL;
-
-	RB_FOREACH(wl, winlinks, &s->windows) {
-		if (newest == NULL ||
-		    wl->masil_workspace_id > newest->masil_workspace_id)
-			newest = wl;
-	}
-	return (newest);
-}
-
 const struct cmd_entry cmd_move_window_entry = {
 	.name = "move-window",
 	.alias = "movew",
@@ -78,11 +65,9 @@ cmd_move_window_exec(struct cmd *self, struct cmdq_item *item)
 	const char		*tflag = args_get(args, 't');
 	struct session		*src = source->s;
 	struct session		*dst;
-	struct winlink		*wl = source->wl, *dstwl, *peer_src, *peer_dst;
-	struct session_group	*group;
-	struct session		*peer;
+	struct winlink		*wl = source->wl;
 	char			*cause;
-	int			 idx, kflag, dflag, sflag, before;
+	int			 idx, kflag, dflag, sflag, before, retval;
 
 	if (args_has(args, 'r')) {
 		if (cmd_find_target(&target, item, tflag, CMD_FIND_SESSION,
@@ -115,30 +100,19 @@ cmd_move_window_exec(struct cmd *self, struct cmdq_item *item)
 			return (CMD_RETURN_ERROR);
 	}
 
-	if (server_link_window(src, wl, dst, idx, kflag, !dflag, &cause) != 0) {
+	if (cmd_get_entry(self) == &cmd_move_window_entry)
+		retval = server_link_window_preserve_id(src, wl, dst, idx, kflag,
+		    !dflag, &cause);
+	else
+		retval = server_link_window(src, wl, dst, idx, kflag, !dflag,
+		    &cause);
+	if (retval != 0) {
 		cmdq_error(item, "%s", cause);
 		free(cause);
 		return (CMD_RETURN_ERROR);
 	}
-	if (cmd_get_entry(self) == &cmd_move_window_entry) {
-		dstwl = cmd_move_window_newest(dst);
-		if (dstwl == NULL)
-			fatalx("move-window destination link missing");
-		dstwl->masil_workspace_id = wl->masil_workspace_id;
-		/* Attach temporarily duplicates the source in every grouped peer. */
-		if (src == dst && (group = session_group_contains(src)) != NULL) {
-			TAILQ_FOREACH(peer, &group->sessions, gentry) {
-				if (peer == src)
-					continue;
-				peer_src = winlink_find_by_index(&peer->windows, wl->idx);
-				peer_dst = winlink_find_by_index(&peer->windows, dstwl->idx);
-				if (peer_src != NULL && peer_dst != NULL &&
-				    peer_src->window == wl->window && peer_dst->window == wl->window)
-					peer_dst->masil_workspace_id = peer_src->masil_workspace_id;
-			}
-		}
+	if (cmd_get_entry(self) == &cmd_move_window_entry)
 		server_unlink_window(src, wl);
-	}
 
 	/*
 	 * Renumber the winlinks in the src session only, the destination
