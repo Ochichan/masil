@@ -38,6 +38,8 @@ const ERROR_LINES: usize = 5;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NavigationWorktree {
     pub(crate) id: i64,
+    pub(crate) repo_key: String,
+    pub(crate) registry_id: String,
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) repo_root: PathBuf,
@@ -48,13 +50,30 @@ pub(crate) struct NavigationWorktree {
 /// Known active worktrees, newest first, for read-only native navigation.
 /// This never creates or migrates the registry and never scans repositories.
 pub(crate) fn navigation_catalog() -> Result<(Vec<NavigationWorktree>, bool), String> {
-    let Some((rows, truncated)) = Registry::navigation_worktrees()? else {
+    map_catalog(Registry::navigation_worktrees()?)
+}
+
+/// Every retained worktree record for grouping durable references. Removed
+/// and failed rows remain explicit and are never treated as active targets.
+pub(crate) fn grouping_catalog() -> Result<(Vec<NavigationWorktree>, bool), String> {
+    map_catalog(Registry::grouping_worktrees()?)
+}
+
+fn map_catalog(
+    catalog: Option<registry::WorktreeCatalog>,
+) -> Result<(Vec<NavigationWorktree>, bool), String> {
+    let Some(catalog) = catalog else {
         return Ok((Vec::new(), false));
     };
+    let registry_id = catalog.registry_id;
     Ok((
-        rows.into_iter()
+        catalog
+            .rows
+            .into_iter()
             .map(|row| NavigationWorktree {
                 id: row.id,
+                repo_key: row.repo_key,
+                registry_id: registry_id.clone(),
                 name: row.name,
                 path: PathBuf::from(row.path),
                 repo_root: PathBuf::from(row.repo_root),
@@ -62,7 +81,7 @@ pub(crate) fn navigation_catalog() -> Result<(Vec<NavigationWorktree>, bool), St
                 state: row.state,
             })
             .collect(),
-        truncated,
+        catalog.truncated,
     ))
 }
 

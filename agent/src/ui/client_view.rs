@@ -67,7 +67,11 @@ impl UiState {
     fn of(app: &App) -> Self {
         Self {
             filter: app.filter,
-            selected: app.selected_id.clone().filter(|id| valid_selection(id)),
+            selected: app
+                .selected_id
+                .clone()
+                .or_else(|| app.latent_selected_id.clone())
+                .filter(|id| valid_selection(id)),
             scroll: app.list_scroll.min(MAX_SCROLL),
         }
     }
@@ -115,6 +119,12 @@ pub(super) struct ClientView {
 }
 
 impl ClientView {
+    /// Fixed once for this desk; sibling features must not resolve another
+    /// eligible client during their own initialization.
+    pub(super) fn persistence_profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     /// Finds the desk's client and what is kept for it. Returns the state,
     /// the client's own saved list view for the fleet (None: the server's),
     /// and a notice for the footer when nothing is kept.
@@ -250,7 +260,7 @@ impl ClientView {
             return;
         };
         match restore.selected.as_deref() {
-            Some(id) if listed(id) => app.selected_id = Some(id.to_owned()),
+            Some(id) if listed(id) => app.restore_agent_selection(id),
             Some(id) if connecting && !id.starts_with("local::") => return,
             _ => {}
         }

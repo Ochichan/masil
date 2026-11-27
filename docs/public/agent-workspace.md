@@ -42,7 +42,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-06 | 에이전트 대화 이력 찾아 재개 | W04 | delivered | Saved-reference/opt-in history public gate 103; focus boot correction validated by 24 Rust tests and three native navigation flows. |
 | M-07 | 통합 Go To | W04 | delivered | Exact membership, host scope, read-only project/worktree aliases, stable async palette; final public gate 111, palette 14 and coordinator 86 passed. |
 | M-08 | 최근 작업·뒤로/앞으로 | W04 | delivered | Profile-scoped Back/Forward/MRU, atomic namespace merge and stale-run skipping; public gate 113 and final release focused eight passed. |
-| M-09 | 프로젝트·worktree 묶음과 고정 | W04 | pending | — |
+| M-09 | 프로젝트·worktree 묶음과 고정 | W04 | delivered | Virtual groups, profile-scoped metadata/CAS and safe header selection; final public gate 114, real PTY profile/reopen flow and three legacy view tests passed. |
 | M-10 | 사용자·기기별 보기 유지 | W04 | pending | — |
 | M-11 | 응답 필요한 에이전트로 바로 이동 | W07 | pending | — |
 | M-12 | 작업 위치가 보이는 제목줄 | W04 | pending | — |
@@ -253,3 +253,15 @@ Stable terminal profiles keep the history in the existing operation store's UI J
 A navigation operation holds the desk's history guard from before focus through its confirmed receipt and save. It reads the expected durable revision before focus; another desk's intervening save causes a visible save failure without repeating the navigation. Failed persistence does not turn a completed focus into a retry. A subsequent operation reloads the durable revision. Recents are snapshotted when the palette opens, so background saves do not move the selected row.
 
 Validation: the public gate passed 113 tests. The navigation filter passed 24 Rust tests, preference tests passed 11, and the UI/native suite passed 176 (two existing ignored cases). A subsequent saved-scroll correction passed all nine client-view unit tests: restored scrolling now waits for populated viewport measurement instead of using the empty frame's one-row height. The final warning-free release passed five native navigation/history cases and three existing client-view PTY cases. They cover reconnection, Back/Forward, closed-work skipping, a replacement process in the same PTY, filter/selection restoration, exit-time saving and unstable profiles. A receipt-wait race in the replacement-process test was corrected to wait for its exact destination; that case then passed five consecutive development runs. M-08 is delivered.
+
+## Project and worktree groups
+
+The desk's command palette offers Group by project, Group by worktree and Ungrouped agents. A group header can be pinned, collapsed, renamed for display or reordered among pins. Enter or a mouse click toggles its disclosure; the context menu and palette expose the same actions. These actions change presentation metadata only. They do not rename or rearrange native windows, change worktree records, or restart agents.
+
+Local groups use the existing registry and the longest matching repository or active worktree path. Worktree keys include the registry instance, so replacing the registry cannot bind an old pin to a reused numeric ID. Remote groups use endpoint configuration fingerprints and never match local paths. Independent registry and endpoint read status distinguishes confirmed missing groups from temporarily unavailable catalogs. Forget removes only a missing group's saved pin and display preferences.
+
+Group metadata has its own version and compare-and-set revision inside the existing per-profile UI record. Desk, history and group writes preserve their sibling namespaces. The shared record is bounded to 16 KiB, including an 8 KiB group namespace with at most 32 preferences and 32 pins. A desk resolves its persistence profile once and shares that result with history and grouping. Unstable and compact clients keep group changes in memory.
+
+Collapsing a group retains the prior agent as a latent selection, while the active header cannot send agent commands. Expanding restores that selection. Go To can reveal an agent temporarily without changing the saved collapse preference. Passive inventory refreshes preserve the scrolled row; explicit navigation uses measured row heights to keep the selected row visible. Group menus and palette actions retain the original group identity and revision. Agent-scoped plugin panels close when their captured run or endpoint context changes.
+
+Validation: the warning-free release passed all 114 public tests. The UI suite passed 205 tests with two existing benchmarks ignored before the final rendering corrections; the final renderer and palette slices passed 25 and 15 tests. Store tests passed 13, registry tests 14 and pure group-state tests six. The real PTY test covers mode selection, collapse/expand, pin/rename, narrow rendering, separate profiles, collapsed reopen and unchanged native/worktree/agent identities. Three existing client-view PTY regressions also passed.

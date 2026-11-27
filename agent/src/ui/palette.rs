@@ -55,6 +55,10 @@ pub(super) enum Target {
         key: String,
     },
     Navigation(Box<NavigationTarget>),
+    GroupingMode {
+        mode: crate::managed::workspace_groups::GroupMode,
+        revision: u64,
+    },
     HistoryBack,
     HistoryForward,
     HistoryEntry {
@@ -63,6 +67,11 @@ pub(super) enum Target {
         locator: crate::managed::navigation_history::Locator,
     },
     Action(Action),
+    GroupAction {
+        key: String,
+        revision: u64,
+        action: Action,
+    },
     PluginPanel {
         plugin_id: String,
         panel_id: String,
@@ -1002,7 +1011,9 @@ impl Palette {
             } else {
                 " "
             };
-            let hint = if unavailable {
+            let current_choice = matches!(item.target, Target::GroupingMode { .. })
+                && item.hint == word(self.language, "Current", "현재");
+            let hint = if unavailable && !current_choice {
                 word(self.language, "unavailable", "지금은 불가")
             } else {
                 item.hint.as_str()
@@ -1378,6 +1389,31 @@ mod tests {
         let mut palette = Palette::new(Language::English, vec![ready], None);
         let (rows, _) = drawn(&mut palette, 60, 12);
         assert!(!rows.iter().any(|row| row.contains("unavailable")));
+    }
+
+    #[test]
+    fn the_current_grouping_choice_keeps_its_status_when_selected() {
+        for language in [Language::English, Language::Korean] {
+            let mut current = item(Kind::Action, "Group by project", false);
+            current.target = Target::GroupingMode {
+                mode: crate::managed::workspace_groups::GroupMode::Project,
+                revision: 0,
+            };
+            current.hint = word(language, "Current", "현재").into();
+            let mut palette = Palette::new(language, vec![current], None);
+            palette.query = "Group by project".into();
+            palette.rank();
+            let (rows, _) = drawn(&mut palette, 80, 14);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("Group by project") && !row.contains('▏'))
+                .unwrap();
+            assert!(
+                row.replace(' ', "")
+                    .contains(word(language, "Current", "현재"))
+            );
+            assert!(!row.contains("unavailable"));
+        }
     }
 
     #[test]

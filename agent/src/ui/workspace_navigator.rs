@@ -186,6 +186,8 @@ mod tests {
             notice: None,
             worktrees: vec![crate::worktree::NavigationWorktree {
                 id: 1,
+                repo_key: "repo".into(),
+                registry_id: "a".repeat(32),
                 name: "task".into(),
                 path: "/trees/task".into(),
                 repo_root: "/repo".into(),

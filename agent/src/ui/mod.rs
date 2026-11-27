@@ -15,8 +15,8 @@ mod inbox;
 mod input;
 mod managed;
 pub(crate) mod model;
-mod network;
 mod navigation_history;
+mod network;
 mod palette;
 pub(crate) mod plugin_view;
 mod preferences;
@@ -25,6 +25,7 @@ pub(crate) mod remote_onboarding;
 pub(crate) mod settings;
 mod terminal;
 mod view;
+mod workspace_grouping;
 mod workspace_navigator;
 
 use futures_util::StreamExt;

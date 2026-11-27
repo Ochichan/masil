@@ -29,6 +29,7 @@ pub(crate) mod stream;
 pub(crate) mod tokens;
 pub(crate) mod transfer;
 mod view;
+pub(crate) mod workspace_groups;
 
 use crate::{detection::Engine, native_ui, observation::now_ms, provider_support, providers};
 pub(crate) use cli::run;
@@ -49,7 +50,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) use store::validate_private_metadata;
 pub(crate) use view::{
-    CLIENT_FLAG, load_navigation_history, save_client_ui, save_navigation_history,
+    CLIENT_FLAG, load_navigation_history, load_workspace_groups, save_client_ui,
+    save_navigation_history, save_workspace_groups,
 };
 
 const META: &str = "@masil-managed-agent";

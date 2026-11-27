@@ -2,6 +2,7 @@
 
 use super::navigation_history::History;
 use super::operations::{Store, ViewChange, ViewPreference};
+use super::workspace_groups::State;
 use super::{Agent, Manager};
 use crate::providers;
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,9 @@ const STATES: [&str; 5] = ["idle", "working", "blocked", "unknown", "exited"];
 /// Selects the per-client view in `view` and `list` (D1, RL-12).
 pub(crate) const CLIENT_FLAG: &str = "--client-view";
 /// The longest agent UI state a client row keeps.
-const MAX_UI: usize = 4096;
+const MAX_UI: usize = super::operations::VIEW_UI_MAX;
 const NAVIGATION_HISTORY: &str = "navigation_history";
+const WORKSPACE_GROUPS: &str = "workspace_groups";
 const DESK_KEYS: [&str; 3] = ["filter", "selected", "scroll"];
 const UNSTABLE: &str = "client_profile_unstable: this terminal gives masil no stable identity; set MASIL_CLIENT_KEY in it before attaching";
 
@@ -166,7 +168,65 @@ fn navigation_history_from_preference(stored: Option<&ViewPreference>) -> Result
     History::parse(ui.get(NAVIGATION_HISTORY).cloned().unwrap_or(Value::Null))
 }
 
+pub(crate) fn load_workspace_groups(socket: &Path, profile: &str) -> Result<State, String> {
+    stable_profile(profile)?.ok_or(UNSTABLE)?;
+    let stored = Store::view_preference_readonly(socket, profile)?;
+    workspace_groups_from_preference(stored.as_ref())
+}
+
+pub(crate) fn save_workspace_groups(
+    socket: &Path,
+    profile: &str,
+    expected_revision: u64,
+    state: &State,
+) -> Result<(), String> {
+    stable_profile(profile)?.ok_or(UNSTABLE)?;
+    let mut store = Store::open(socket)?;
+    save_workspace_groups_in(
+        &mut store,
+        profile,
+        expected_revision,
+        state,
+        crate::observation::now_ms(),
+    )
+}
+
+fn save_workspace_groups_in(
+    store: &mut Store,
+    profile: &str,
+    expected_revision: u64,
+    state: &State,
+    now: u64,
+) -> Result<(), String> {
+    let next_revision = expected_revision
+        .checked_add(1)
+        .ok_or("revision_mismatch: workspace groups revision overflow")?;
+    let validated = State::parse(state.encode())?;
+    if validated.revision != next_revision {
+        return Err("revision_mismatch: workspace groups next revision is invalid".into());
+    }
+    store.merge_view_ui(profile, now, move |ui| {
+        let current = State::parse(ui.get(WORKSPACE_GROUPS).cloned().unwrap_or(Value::Null))?;
+        if current.revision != expected_revision {
+            return Err("revision_mismatch: workspace groups changed".into());
+        }
+        ui.insert(WORKSPACE_GROUPS.into(), validated.encode());
+        Ok(())
+    })
+}
+
+fn workspace_groups_from_preference(stored: Option<&ViewPreference>) -> Result<State, String> {
+    let Some(stored) = stored else {
+        return Ok(State::default());
+    };
+    let ui = parse_ui_object(&stored.ui)?;
+    State::parse(ui.get(WORKSPACE_GROUPS).cloned().unwrap_or(Value::Null))
+}
+
 fn parse_ui_object(encoded: &str) -> Result<serde_json::Map<String, Value>, String> {
+    if encoded.len() > MAX_UI {
+        return Err(format!("agent UI state exceeds {MAX_UI} bytes"));
+    }
     serde_json::from_str::<Value>(encoded)
         .map_err(|error| format!("invalid client UI state: {error}"))?
         .as_object()
@@ -627,6 +687,7 @@ fn pane_number(pane: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::workspace_groups::GroupMode;
     use super::*;
 
     fn ui_store() -> (std::path::PathBuf, Store) {
@@ -646,8 +707,14 @@ mod tests {
         history
     }
 
+    fn groups() -> State {
+        let mut state = State::default();
+        state.set_mode(0, GroupMode::Worktree).unwrap();
+        state
+    }
+
     #[test]
-    fn desk_and_navigation_merges_preserve_each_other_unknown_keys_and_view() {
+    fn desk_navigation_and_group_merges_preserve_every_namespace_and_view() {
         let (dir, mut store) = ui_store();
         let first = "0123456789abcdef";
         store
@@ -668,6 +735,7 @@ mod tests {
         )
         .unwrap();
         save_navigation_history_in(&mut store, first, 0, &history(1), 4).unwrap();
+        save_workspace_groups_in(&mut store, first, 0, &groups(), 5).unwrap();
         let row = store.view_preference(first).unwrap().unwrap();
         assert_eq!(row.view.as_deref(), Some("saved-view"));
         let ui = parse_ui_object(&row.ui).unwrap();
@@ -682,14 +750,19 @@ mod tests {
                 .revision,
             1
         );
+        assert_eq!(
+            State::parse(ui[WORKSPACE_GROUPS].clone()).unwrap().mode,
+            GroupMode::Worktree
+        );
 
         let second = "1123456789abcdef";
-        save_navigation_history_in(&mut store, second, 0, &history(1), 5).unwrap();
+        save_workspace_groups_in(&mut store, second, 0, &groups(), 6).unwrap();
+        save_navigation_history_in(&mut store, second, 0, &history(1), 7).unwrap();
         save_client_ui_in(
             &mut store,
             second,
             r#"{"filter":"idle","selected":null,"scroll":2}"#,
-            6,
+            8,
         )
         .unwrap();
         let second_ui =
@@ -700,6 +773,12 @@ mod tests {
                 .unwrap()
                 .revision,
             1
+        );
+        assert_eq!(
+            State::parse(second_ui[WORKSPACE_GROUPS].clone())
+                .unwrap()
+                .mode,
+            GroupMode::Worktree
         );
         assert_eq!(
             History::parse(
@@ -748,18 +827,78 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_corrupt_group_state_is_preserved_while_other_namespaces_merge() {
+        let (dir, mut store) = ui_store();
+        let profile = "0123456789abcdef";
+        save_workspace_groups_in(&mut store, profile, 0, &groups(), 1).unwrap();
+        let before = store.view_preference(profile).unwrap().unwrap().ui;
+        assert!(
+            save_workspace_groups_in(&mut store, profile, 0, &groups(), 2)
+                .unwrap_err()
+                .starts_with("revision_mismatch:")
+        );
+        assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, before);
+
+        let mut malformed = groups();
+        malformed.version = 99;
+        assert!(save_workspace_groups_in(&mut store, profile, 1, &malformed, 3).is_err());
+        assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, before);
+
+        let corrupt = r#"{"workspace_groups":{"version":99},"future":true}"#;
+        store
+            .set_view_preference(profile, &ViewChange::Ui(corrupt.into()), 4)
+            .unwrap();
+        assert!(save_workspace_groups_in(&mut store, profile, 0, &groups(), 5).is_err());
+        assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, corrupt);
+
+        save_client_ui_in(
+            &mut store,
+            profile,
+            r#"{"filter":"working","selected":null,"scroll":1}"#,
+            6,
+        )
+        .unwrap();
+        save_navigation_history_in(&mut store, profile, 0, &history(1), 7).unwrap();
+        let ui = parse_ui_object(&store.view_preference(profile).unwrap().unwrap().ui).unwrap();
+        assert_eq!(ui["workspace_groups"]["version"], 99);
+        assert_eq!(ui["future"], true);
+        assert_eq!(ui["filter"], "working");
+        assert_eq!(
+            History::parse(ui[NAVIGATION_HISTORY].clone())
+                .unwrap()
+                .revision,
+            1
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn oversized_merged_ui_fails_atomically() {
         let (dir, mut store) = ui_store();
         let profile = "0123456789abcdef";
-        let encoded = serde_json::to_string(&json!({"unknown": "x".repeat(4_050)})).unwrap();
+        let empty = serde_json::to_string(&json!({"unknown": ""}))
+            .unwrap()
+            .len();
+        let encoded =
+            serde_json::to_string(&json!({"unknown": "x".repeat(MAX_UI - empty - 1)})).unwrap();
         assert!(encoded.len() < MAX_UI);
         store
             .set_view_preference(profile, &ViewChange::Ui(encoded.clone()), 1)
             .unwrap();
-        assert!(save_navigation_history_in(&mut store, profile, 0, &history(1), 2).is_err());
+        assert!(save_workspace_groups_in(&mut store, profile, 0, &groups(), 2).is_err());
         assert_eq!(store.view_preference(profile).unwrap().unwrap().ui, encoded);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_ui_is_rejected_before_json_parsing() {
+        let encoded = "!".repeat(MAX_UI + 1);
+        assert_eq!(
+            parse_ui_object(&encoded).unwrap_err(),
+            format!("agent UI state exceeds {MAX_UI} bytes")
+        );
     }
 
     #[test]

@@ -127,6 +127,10 @@ enum DialogKind {
     },
     Resume(Agent),
     Rename(Agent),
+    RenameGroup {
+        key: String,
+        revision: u64,
+    },
     Draft(Agent),
     Prompt(Agent),
     Interrupt(Agent),
@@ -144,7 +148,10 @@ impl DialogKind {
     /// The agent a dialog acts on. The start dialog has none.
     fn agent(&self) -> Option<&Agent> {
         match self {
-            Self::Start { .. } | Self::CreatePluginWithAi | Self::PluginCommandArgs { .. } => None,
+            Self::Start { .. }
+            | Self::CreatePluginWithAi
+            | Self::PluginCommandArgs { .. }
+            | Self::RenameGroup { .. } => None,
             Self::Resume(agent)
             | Self::Rename(agent)
             | Self::Draft(agent)
@@ -323,6 +330,34 @@ impl Dialog {
                 word(language, "New name", "새 이름"),
                 format!("{}-resume", agent.name.chars().take(25).collect::<String>()),
                 32,
+            )],
+            focus: 0,
+            hits: Vec::new(),
+            hover: None,
+            pressed: None,
+        }
+    }
+
+    fn rename_group(group: &super::model::Group, language: Language) -> Self {
+        Self {
+            language,
+            kind: DialogKind::RenameGroup {
+                key: group.key.clone(),
+                revision: group.revision,
+            },
+            title: word(language, "Rename group display", "묶음 표시 이름 변경").into(),
+            note: word(
+                language,
+                "Leave empty to use the project or worktree name",
+                "비우면 프로젝트 또는 worktree 이름을 사용합니다",
+            )
+            .into(),
+            notice: None,
+            submit: word(language, "Save", "저장"),
+            fields: vec![Field::new(
+                word(language, "Display name", "표시 이름"),
+                group.label.clone(),
+                128,
             )],
             focus: 0,
             hits: Vec::new(),
@@ -597,6 +632,21 @@ impl Dialog {
                 name(usize::from(*endpoint_field))
             }
             DialogKind::Resume(_) | DialogKind::Rename(_) => name(0),
+            DialogKind::RenameGroup { .. } => {
+                if value(0).len() > 128 || value(0).chars().any(char::is_control) {
+                    Some((
+                        0,
+                        word(
+                            self.language,
+                            "Use at most 128 bytes without control characters",
+                            "제어 문자 없이 128바이트 이내로 입력하세요",
+                        )
+                        .into(),
+                    ))
+                } else {
+                    None
+                }
+            }
             DialogKind::CreatePluginWithAi => {
                 let provider = value(0).trim().to_ascii_lowercase();
                 if !matches!(
@@ -1253,6 +1303,8 @@ enum Work {
         Result<(Vec<crate::managed::find::NavigationTarget>, bool), String>,
     ),
     NavigationCatalog(u64, super::workspace_navigator::Catalog),
+    GroupsCatalog(super::workspace_grouping::Catalog),
+    GroupsSaved(super::workspace_grouping::Saved),
     Inbox(Result<crate::managed::inbox::InboxView, String>),
     /// A queue window's list, after a change when there was one.
     Queue(QueueMessage),
@@ -1261,7 +1313,7 @@ enum Work {
     /// A pager popup that could not open.
     Pager(Result<(), String>),
     /// A plugin panel render completed.
-    PluginPanel(Result<crate::plugin::ui_spec::UiDocument, String>),
+    PluginPanel(u64, Result<crate::plugin::ui_spec::UiDocument, String>),
     /// A plugin slash command completed.
     PluginCommand {
         plugin_id: String,
@@ -1377,6 +1429,7 @@ impl TargetIdentity {
 fn selected_identity(app: &App, agents: &HashMap<String, Agent>) -> Option<String> {
     app.selected_id
         .as_ref()
+        .or(app.latent_selected_id.as_ref())
         .and_then(|id| agents.get(id))
         .map(agent_identity)
 }
@@ -1522,7 +1575,19 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
         app.notify(notice);
     }
     client_view.restore_filter(&mut app);
-    let navigation = super::navigation_history::Navigation::open(&manager, options.compact).await;
+    let navigation = super::navigation_history::Navigation::open(
+        manager.native.socket.clone(),
+        client_view.persistence_profile().map(str::to_owned),
+    )
+    .await;
+    let mut groups = super::workspace_grouping::Grouping::open(
+        manager.native.socket.clone(),
+        client_view.persistence_profile().map(str::to_owned),
+    )
+    .await;
+    if let Err(error) = &groups.state {
+        app.notify(error.clone());
+    }
     let fleet = Arc::new(Fleet::new(manager)?.with_local_view(local_view));
     let mut fleet_updates = fleet.take_updates();
     // An inbox in another state directory is not the one the server writes.
@@ -1549,6 +1614,8 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
     let mut revision = 0_u64;
     let mut tasks = JoinSet::<Work>::new();
     let mut poll_pending = false;
+    let mut group_catalog_pending = false;
+    let mut group_catalog_checked: Option<Instant> = None;
     let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut dialog: Option<Dialog> = None;
@@ -1602,6 +1669,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
             let mut poll_result: Option<Result<FleetSnapshot, String>> = None;
             let effects = tokio::select! {
                 _ = poll.tick(), if !poll_pending => {
+                    invalidate_plugin_context(&mut app, &agents, &mut plugin_view);
                     let next_fp = crate::plugin::manifest::catalog_fingerprint();
                     if next_fp != plugin_fp {
                         plugin_fp = next_fp;
@@ -1622,6 +1690,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             view.mark_refresh_started(Instant::now());
                             spawn_plugin_panel(
                                 &mut tasks,
+                                view.request_id,
                                 view.plugin_id.clone(),
                                 panel_id,
                                 view.agent.clone(),
@@ -1638,6 +1707,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         view.mark_refresh_started(Instant::now());
                         spawn_plugin_panel(
                             &mut tasks,
+                            view.request_id,
                             view.plugin_id.clone(),
                             panel_id,
                             view.agent.clone(),
@@ -1673,6 +1743,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                 }
                 event = events.next() => match event {
                     Some(Ok(event)) => {
+                        invalidate_plugin_context(&mut app, &agents, &mut plugin_view);
                         let mut effects = Vec::new();
                         client_view.input(&app, &event);
                         let is_mouse_move = matches!(
@@ -1699,6 +1770,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     effects.extend(activate_palette(
                                         target,
                                         &navigation,
+                                        &mut groups,
                                         &mut app,
                                         &agents,
                                         fleet.clone(),
@@ -1737,6 +1809,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     if let Some(panel_id) = active.panel_id.clone() {
                                         spawn_plugin_panel(
                                             &mut tasks,
+                                            active.request_id,
                                             active.plugin_id.clone(),
                                             panel_id,
                                             active.agent.clone(),
@@ -1770,6 +1843,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     if let Some(panel_id) = panel_id {
                                         spawn_plugin_panel(
                                             &mut tasks,
+                                            active.request_id,
                                             plugin_id,
                                             panel_id,
                                             active.agent.clone(),
@@ -1805,7 +1879,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             let context = selected_agent(&app, &agents).map(crate::managed::find::agent_label);
                             palette = Some(Palette::new(
                                 app.language,
-                                palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation),
+                                palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation, &groups),
                                 context,
                             ));
                             let request_id = palette.as_ref().unwrap().request_id;
@@ -1873,12 +1947,15 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                 DialogResult::Cancel => dialog = None,
                                 DialogResult::Submit => {
                                     // Refused while open: the typed fields stay.
-                                    if let Some((field, reason)) = active.refusal() {
+                                    if matches!(&active.kind, DialogKind::PluginCommandArgs { agent: Some(agent), .. }
+                                        if !plugin_context_matches(Some(agent), selected_agent(&app, &agents))) {
+                                        active.notice = Some(word(app.language, "The agent context changed; reopen this command", "에이전트 문맥이 바뀌었습니다. 명령을 다시 여세요").into());
+                                    } else if let Some((field, reason)) = active.refusal() {
                                         active.focus = field;
                                         active.notice = Some(reason);
                                     } else {
                                         let submitted = dialog.take().expect("active dialog");
-                                        submit_dialog(submitted, fleet.clone(), &mut tasks, &mut app, &current_epoch);
+                                        submit_dialog(submitted, &mut groups, fleet.clone(), &mut tasks, &mut app, &current_epoch);
                                     }
                                 }
                             }
@@ -1929,7 +2006,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     app.inbox.open
                                         && app.inbox.selected_item().is_some_and(|item| &item.pane == pane && &item.run == run)
                                 } else {
-                                    !app.inbox.open && app.selected_id.as_ref() == Some(&agent.id)
+                                    !app.inbox.open && app.active_agent_id() == Some(agent.id.as_str())
                                 };
                                 let free = answering.is_none()
                                     && queueing.is_none()
@@ -1982,7 +2059,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                             && app.overlay.is_none()
                                             && app.focus != super::model::Focus::Search
                                             && !app.inbox.open
-                                            && app.selected_id.as_ref() == Some(&agent.id);
+                                            && app.active_agent_id() == Some(agent.id.as_str());
                                         if free {
                                             let reviewers = agents
                                                 .values()
@@ -2030,7 +2107,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                             && app.overlay.is_none()
                                             && app.focus != super::model::Focus::Search
                                             && !app.inbox.open
-                                            && app.selected_id.as_ref() == Some(&agent.id);
+                                            && app.active_agent_id() == Some(agent.id.as_str());
                                         if free {
                                             queueing = Some(QueueWindow::new(app.language, *agent, view));
                                         } else {
@@ -2067,8 +2144,21 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                 app.dirty = true;
                             }
                         }
-                        Ok(Work::PluginPanel(result)) => {
-                            if let Some(view) = &mut plugin_view {
+                        Ok(Work::GroupsCatalog(catalog)) => {
+                            group_catalog_pending = false;
+                            if let Some(error) = &catalog.error { app.notify(error.clone()); }
+                            groups.catalog(catalog);
+                            sync_group_projection(&mut app, &agents, &groups, &mut plugin_view);
+                        }
+                        Ok(Work::GroupsSaved(saved)) => {
+                            groups.finish(&saved);
+                            if let Some(key) = &saved.reveal_key { app.clear_group_reveal(key); }
+                            sync_group_projection(&mut app, &agents, &groups, &mut plugin_view);
+                            app.notify(saved.error.unwrap_or_else(|| word(app.language, "Group display saved", "묶음 표시 저장 완료").into()));
+                        }
+                        Ok(Work::PluginPanel(request_id, result)) => {
+                            if let Some(view) = &mut plugin_view
+                                && plugin_panel_current(view, request_id, selected_agent(&app, &agents)) {
                                 view.set_document(result);
                                 app.dirty = true;
                             }
@@ -2081,7 +2171,9 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             agent,
                             result,
                         }) => {
-                            match result {
+                            if !plugin_context_matches(agent.as_ref(), selected_agent(&app, &agents)) {
+                                app.notify(word(app.language, "The agent context changed; the plugin response was not opened", "에이전트 문맥이 바뀌어 플러그인 응답을 열지 않았습니다").into());
+                            } else { match result {
                                 Ok(out) => {
                                     if let Some(toast) = out.toast {
                                         app.notify(toast);
@@ -2106,6 +2198,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                             );
                                         }
                                     } else if let Some(draft) = out.draft
+                                        && agent.is_some()
                                         && let Some(selected) = selected_agent(&app, &agents)
                                     {
                                         let mut d = Dialog::prompt(selected, app.language);
@@ -2125,7 +2218,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     }
                                     app.notify(format!("Plugin error: {err}"));
                                 }
-                            }
+                            } }
                             app.dirty = true;
                         }
                         Err(error) => { poll_pending = false; app.finish_action(); app.notify(self::message(app.language, format!("Action failed: {error}"), format!("작업 실패: {error}"))); }
@@ -2149,7 +2242,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         let stable_projection = build_managed_projection(&list);
                         let next_selected_identity = app
                             .selected_id
-                            .as_ref()
+                            .as_ref().or(app.latent_selected_id.as_ref())
                             .and_then(|id| list.iter().find(|agent| &agent.id == id))
                             .or_else(|| list.first())
                             .map(agent_identity);
@@ -2278,8 +2371,9 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             last_projection = Some(stable_projection);
                         }
                         client_view.rows_shown(&mut app, local_ready);
+                        sync_group_projection(&mut app, &agents, &groups, &mut plugin_view);
                         if let Some(active) = &mut palette {
-                            active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation)
+                            active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation, &groups)
                                 .into_iter().filter(|item| item.kind == palette::Kind::Agent).collect());
                         }
                         current_epoch = epoch;
@@ -2294,6 +2388,13 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         if app.connected || app.connection_message.as_deref() != Some(&message) { app.set_connection(false, Some(message)); }
                     }
                 }
+            }
+
+            if !group_catalog_pending && group_catalog_checked.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5))
+                && groups.state.as_ref().is_ok_and(|state| state.mode != crate::managed::workspace_groups::GroupMode::Off) {
+                group_catalog_pending = true;
+                group_catalog_checked = Some(Instant::now());
+                tasks.spawn(async { Work::GroupsCatalog(super::workspace_grouping::load_catalog_async().await) });
             }
 
             // The inbox is read after each poll while it is on, and its switch
@@ -2337,7 +2438,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                     app.notify(message(app.language, "An action is pending; try again shortly".into(), "작업을 처리하고 있습니다. 잠시 후 다시 시도하세요".into()));
                     continue;
                 }
-                dispatch_effect(effect, &navigation, &mut dialog, &mut app, &agents, fleet.clone(), &mut tasks, owned_pane.as_deref(), &current_epoch, last_poll_ms);
+                dispatch_effect(effect, &navigation, &mut groups, &mut dialog, &mut app, &agents, fleet.clone(), &mut tasks, owned_pane.as_deref(), &current_epoch, last_poll_ms);
                 app.dirty = true;
             }
             client_view.tick(&mut app, Instant::now());
@@ -2379,6 +2480,7 @@ fn palette_items(
     agents: &HashMap<String, Agent>,
     catalog: Option<&crate::plugin::manifest::PluginCatalog>,
     navigation: &super::navigation_history::Navigation,
+    groups: &super::workspace_grouping::Grouping,
 ) -> Vec<palette::Item> {
     // The inbox view selects events, not agents: only its own actions.
     if app.managed && app.inbox.open {
@@ -2389,7 +2491,7 @@ fn palette_items(
                 label: action_label(app.language, action, false, false).to_owned(),
                 detail: String::new(),
                 hint: menu_shortcut(action).to_owned(),
-                target: palette::Target::Action(action),
+                target: palette_action_target(app, action),
                 enabled: app.action_enabled(action),
             })
             .collect();
@@ -2430,7 +2532,7 @@ fn palette_items(
                     .to_owned(),
                 detail: String::new(),
                 hint: menu_shortcut(action).to_owned(),
-                target: palette::Target::Action(action),
+                target: palette_action_target(app, action),
                 enabled: app.action_enabled(action),
             }),
     );
@@ -2661,6 +2763,7 @@ fn palette_items(
         enabled: true,
     });
     items.extend(navigation.items(app.language));
+    items.extend(group_mode_items(groups, app.language));
     items
 }
 
@@ -2689,6 +2792,24 @@ fn apply_plugin_catalog_theme(
     }
 }
 
+fn plugin_panel_current(
+    view: &PluginViewOverlay,
+    request_id: u64,
+    current: Option<&Agent>,
+) -> bool {
+    view.request_id == request_id && plugin_context_matches(view.agent.as_ref(), current)
+}
+
+fn plugin_context_matches(captured: Option<&Value>, current: Option<&Agent>) -> bool {
+    match captured {
+        None => true,
+        Some(captured) => current.is_some_and(|agent| {
+            captured.get("target_identity").and_then(Value::as_str)
+                == Some(palette_agent_identity(agent).as_str())
+        }),
+    }
+}
+
 fn agent_to_plugin_json(agent: &Agent, socket: &std::path::Path) -> Value {
     json!({
         "name": agent.name,
@@ -2699,11 +2820,13 @@ fn agent_to_plugin_json(agent: &Agent, socket: &std::path::Path) -> Value {
         "pane_id": agent.pane_id,
         "server_socket": socket.to_string_lossy(),
         "session_id": agent.session_id,
+        "target_identity": palette_agent_identity(agent),
     })
 }
 
 fn spawn_plugin_panel(
     tasks: &mut JoinSet<Work>,
+    request_id: u64,
     plugin_id: String,
     panel_id: String,
     agent: Option<Value>,
@@ -2737,7 +2860,7 @@ fn spawn_plugin_panel(
             Ok(Err(e)) => Err(e),
             Err(e) => Err(e.to_string()),
         };
-        Work::PluginPanel(res)
+        Work::PluginPanel(request_id, res)
     });
 }
 
@@ -2791,6 +2914,142 @@ fn spawn_plugin_command(
     });
 }
 
+fn sync_group_projection(
+    app: &mut App,
+    agents: &HashMap<String, Agent>,
+    groups: &super::workspace_grouping::Grouping,
+    plugin_view: &mut Option<PluginViewOverlay>,
+) {
+    app.set_groups(groups.project(agents, app.language));
+    invalidate_plugin_context(app, agents, plugin_view);
+}
+
+fn invalidate_plugin_context(
+    app: &mut App,
+    agents: &HashMap<String, Agent>,
+    plugin_view: &mut Option<PluginViewOverlay>,
+) {
+    if plugin_view.as_ref().is_some_and(|view| {
+        !plugin_context_matches(view.agent.as_ref(), selected_agent(app, agents))
+    }) {
+        *plugin_view = None;
+        app.notify(
+            word(
+                app.language,
+                "The agent context changed; its plugin panel was closed",
+                "에이전트 문맥이 바뀌어 해당 플러그인 패널을 닫았습니다",
+            )
+            .into(),
+        );
+    }
+}
+
+fn save_group_change(
+    groups: &mut super::workspace_grouping::Grouping,
+    revision: u64,
+    change: super::workspace_grouping::Change,
+    tasks: &mut JoinSet<Work>,
+    app: &mut App,
+) {
+    match groups.prepare(revision, change) {
+        Ok(save) => {
+            tasks.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || save.run())
+                    .await
+                    .unwrap_or_else(|error| super::workspace_grouping::Saved {
+                        state: None,
+                        error: Some(error.to_string()),
+                        reveal_key: None,
+                    });
+                Work::GroupsSaved(result)
+            });
+        }
+        Err(error) => app.notify(error),
+    }
+}
+
+fn palette_action_target(app: &App, action: Action) -> palette::Target {
+    if matches!(
+        action,
+        Action::CollapseGroup
+            | Action::ExpandGroup
+            | Action::PinGroup
+            | Action::UnpinGroup
+            | Action::RenameGroup
+            | Action::MoveGroupUp
+            | Action::MoveGroupDown
+            | Action::ForgetGroup
+    ) && let Some(group) = app.selected_group()
+    {
+        palette::Target::GroupAction {
+            key: group.key.clone(),
+            revision: group.revision,
+            action,
+        }
+    } else {
+        palette::Target::Action(action)
+    }
+}
+
+fn group_palette_effect(app: &mut App, key: &str, revision: u64, action: Action) -> Vec<Effect> {
+    if !app
+        .selected_group()
+        .is_some_and(|group| group.key == key && group.revision == revision)
+    {
+        app.notify(
+            word(
+                app.language,
+                "The group changed; reopen Go To",
+                "묶음이 바뀌었습니다. Go To를 다시 여세요",
+            )
+            .into(),
+        );
+        return Vec::new();
+    }
+    app.effect_for(action).into_iter().collect()
+}
+
+fn group_mode_items(
+    groups: &super::workspace_grouping::Grouping,
+    language: Language,
+) -> Vec<palette::Item> {
+    use crate::managed::workspace_groups::GroupMode;
+    let Ok(state) = &groups.state else {
+        return Vec::new();
+    };
+    [
+        (GroupMode::Off, "Ungrouped agents", "에이전트 묶지 않기"),
+        (GroupMode::Project, "Group by project", "프로젝트별로 묶기"),
+        (
+            GroupMode::Worktree,
+            "Group by worktree",
+            "worktree별로 묶기",
+        ),
+    ]
+    .into_iter()
+    .map(|(mode, en, ko)| palette::Item {
+        kind: palette::Kind::Action,
+        label: word(language, en, ko).into(),
+        detail: word(
+            language,
+            "Choose how agents are shown",
+            "에이전트 목록 표시 방식 선택",
+        )
+        .into(),
+        hint: if state.mode == mode {
+            word(language, "Current", "현재").into()
+        } else {
+            String::new()
+        },
+        enabled: state.mode != mode && !groups.saving,
+        target: palette::Target::GroupingMode {
+            mode,
+            revision: state.revision,
+        },
+    })
+    .collect()
+}
+
 async fn record_navigation(
     operation: super::navigation_history::Operation,
     from: Option<crate::managed::navigation_history::Visit>,
@@ -2839,6 +3098,7 @@ fn spawn_history_navigation(
 fn activate_palette(
     target: palette::Target,
     navigation: &super::navigation_history::Navigation,
+    groups: &mut super::workspace_grouping::Grouping,
     app: &mut App,
     agents: &HashMap<String, Agent>,
     fleet: Arc<Fleet>,
@@ -2956,8 +3216,23 @@ fn activate_palette(
             }
             Vec::new()
         }
+        palette::Target::GroupingMode { mode, revision } => {
+            save_group_change(
+                groups,
+                revision,
+                super::workspace_grouping::Change::Mode(mode),
+                tasks,
+                app,
+            );
+            Vec::new()
+        }
         palette::Target::Host { .. } => Vec::new(),
         palette::Target::Action(action) => app.effect_for(action).into_iter().collect(),
+        palette::Target::GroupAction {
+            key,
+            revision,
+            action,
+        } => group_palette_effect(app, &key, revision, action),
         palette::Target::PluginPanel {
             plugin_id,
             panel_id,
@@ -2976,6 +3251,10 @@ fn activate_palette(
             ));
             spawn_plugin_panel(
                 tasks,
+                plugin_view
+                    .as_ref()
+                    .expect("opened plugin panel")
+                    .request_id,
                 plugin_id,
                 panel_id,
                 agent_json,
@@ -3185,13 +3464,14 @@ fn activate_palette(
 }
 
 fn selected_agent<'a>(app: &App, agents: &'a HashMap<String, Agent>) -> Option<&'a Agent> {
-    app.selected_id.as_ref().and_then(|id| agents.get(id))
+    app.active_agent_id().and_then(|id| agents.get(id))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_effect(
     effect: Effect,
     navigation: &super::navigation_history::Navigation,
+    groups: &mut super::workspace_grouping::Grouping,
     dialog: &mut Option<Dialog>,
     app: &mut App,
     agents: &HashMap<String, Agent>,
@@ -3202,8 +3482,70 @@ fn dispatch_effect(
     last_poll_ms: u64,
 ) {
     let language = app.language;
+    if app.selected_group().is_some()
+        && matches!(
+            &effect,
+            Effect::Ack { .. }
+                | Effect::Navigate { .. }
+                | Effect::Inspect { .. }
+                | Effect::CopyId { .. }
+                | Effect::RenameAgent
+                | Effect::ResumeAgent
+                | Effect::PrepareDraft
+                | Effect::SendPrompt
+                | Effect::InterruptAgent
+                | Effect::ReadScreen
+                | Effect::CloseAgent
+                | Effect::Answer { .. }
+                | Effect::Queue { .. }
+                | Effect::Changes { .. }
+                | Effect::Dictate { .. }
+        )
+    {
+        app.notify(
+            word(
+                language,
+                "Select a visible agent first",
+                "먼저 보이는 에이전트를 선택하세요",
+            )
+            .into(),
+        );
+        return;
+    }
     let navigation = navigation.clone();
     match effect {
+        Effect::Group {
+            key,
+            revision,
+            action,
+        } => {
+            let Some(selected) = app
+                .selected_group()
+                .filter(|group| group.key == key && group.revision == revision)
+                .cloned()
+            else {
+                app.notify(
+                    word(
+                        language,
+                        "The group changed; select it again",
+                        "묶음이 바뀌었습니다. 다시 선택하세요",
+                    )
+                    .into(),
+                );
+                return;
+            };
+            if action == super::model::GroupAction::Rename {
+                *dialog = Some(Dialog::rename_group(&selected, language));
+            } else if action != super::model::GroupAction::Forget || selected.orphan {
+                save_group_change(
+                    groups,
+                    revision,
+                    super::workspace_grouping::Change::Action { key, action },
+                    tasks,
+                    app,
+                );
+            }
+        }
         Effect::NewAgent => {
             let endpoints = fleet.endpoint_ids().and_then(|ids| {
                 ids.into_iter()
@@ -3858,6 +4200,7 @@ fn submit_answer(
 
 fn submit_dialog(
     dialog: Dialog,
+    groups: &mut super::workspace_grouping::Grouping,
     fleet: Arc<Fleet>,
     tasks: &mut JoinSet<Work>,
     app: &mut App,
@@ -3870,6 +4213,16 @@ fn submit_dialog(
         .map(|field| field.value)
         .collect::<Vec<_>>();
     match dialog.kind {
+        DialogKind::RenameGroup { key, revision } => {
+            let label = values.first().filter(|value| !value.is_empty()).cloned();
+            save_group_change(
+                groups,
+                revision,
+                super::workspace_grouping::Change::Label { key, label },
+                tasks,
+                app,
+            );
+        }
         DialogKind::Start {
             default_endpoint,
             endpoint_field,
@@ -4169,6 +4522,141 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn group_focus_cannot_supply_a_latent_agent_to_plugin_callbacks() {
+        let agent = agent("builder", "idle");
+        let captured = agent_to_plugin_json(&agent, std::path::Path::new("/socket"));
+        let agents = HashMap::from([(agent.id.clone(), agent.clone())]);
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.rows.push(Observation::from_agent(&agent));
+        app.selected_id = Some(agent.id.clone());
+        app.set_groups(Some(vec![super::super::model::Group {
+            key: "local/project/p".into(),
+            label: "Project".into(),
+            detail: String::new(),
+            agent_ids: vec![agent.id.clone()],
+            collapsed: true,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        }]));
+        assert_eq!(app.latent_selected_id.as_deref(), Some("builder"));
+        assert!(selected_agent(&app, &agents).is_none());
+        assert!(!plugin_context_matches(
+            Some(&captured),
+            selected_agent(&app, &agents)
+        ));
+        assert!(app.select_id("builder"));
+        assert!(plugin_context_matches(
+            Some(&captured),
+            selected_agent(&app, &agents)
+        ));
+        let mut replacement = agent.clone();
+        replacement.run = "replacement".into();
+        assert!(!plugin_context_matches(Some(&captured), Some(&replacement)));
+    }
+
+    #[test]
+    fn palette_group_actions_refuse_replaced_headers_and_revisions() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        let group = super::super::model::Group {
+            key: "project/a".into(),
+            label: "A".into(),
+            detail: String::new(),
+            agent_ids: Vec::new(),
+            collapsed: false,
+            pinned: true,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        };
+        app.set_groups(Some(vec![group.clone()]));
+        let palette::Target::GroupAction {
+            key,
+            revision,
+            action,
+        } = palette_action_target(&app, Action::RenameGroup)
+        else {
+            panic!("unbound group action")
+        };
+        let mut replacement = group.clone();
+        replacement.key = "project/b".into();
+        app.set_groups(Some(vec![replacement]));
+        assert!(group_palette_effect(&mut app, &key, revision, action).is_empty());
+        let mut newer = group;
+        newer.revision = 2;
+        app.set_groups(Some(vec![newer]));
+        assert!(group_palette_effect(&mut app, &key, revision, action).is_empty());
+        assert!(!group_palette_effect(&mut app, &key, 2, action).is_empty());
+    }
+
+    #[test]
+    fn old_plugin_panel_results_cannot_fill_a_reopened_or_refreshed_view() {
+        let agent = agent("builder", "idle");
+        let captured = agent_to_plugin_json(&agent, std::path::Path::new("/socket"));
+        let open = || {
+            PluginViewOverlay::loading(
+                Language::English,
+                "plugin".into(),
+                Some("panel".into()),
+                None,
+                "Panel".into(),
+                Some(captured.clone()),
+            )
+        };
+        let first = open();
+        let mut second = open();
+        assert!(!plugin_panel_current(
+            &second,
+            first.request_id,
+            Some(&agent)
+        ));
+        let request = second.request_id;
+        assert!(plugin_panel_current(&second, request, Some(&agent)));
+        second.mark_refresh_started(Instant::now());
+        assert!(!plugin_panel_current(&second, request, Some(&agent)));
+        assert!(!plugin_panel_current(&second, second.request_id, None));
+    }
+
+    #[test]
+    fn changed_or_stale_run_closes_loading_and_open_agent_panels() {
+        let original = agent("builder", "idle");
+        let captured = agent_to_plugin_json(&original, std::path::Path::new("/socket"));
+        for stale in [false, true] {
+            let mut current = original.clone();
+            if stale {
+                current.stale = true;
+            } else {
+                current.run = "new-run".into();
+            }
+            let agents = HashMap::from([(current.id.clone(), current.clone())]);
+            let mut app = App::new(false, Language::English, Theme::Dark);
+            app.rows.push(Observation::from_agent(&current));
+            app.selected_id = Some(current.id.clone());
+            let mut panel = Some(PluginViewOverlay::loading(
+                Language::English,
+                "plugin".into(),
+                Some("panel".into()),
+                None,
+                "Panel".into(),
+                Some(captured.clone()),
+            ));
+            invalidate_plugin_context(&mut app, &agents, &mut panel);
+            assert!(panel.is_none());
+            let mut global = Some(PluginViewOverlay::loading(
+                Language::English,
+                "plugin".into(),
+                Some("global".into()),
+                None,
+                "Global".into(),
+                None,
+            ));
+            invalidate_plugin_context(&mut app, &agents, &mut global);
+            assert!(global.is_some());
+        }
     }
 
     /// The drawn rows and where the draw left the terminal cursor.

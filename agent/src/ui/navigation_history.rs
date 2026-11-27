@@ -4,7 +4,7 @@ use super::{
     palette::{Item, Kind, Target},
 };
 use crate::managed::{
-    Agent, Manager,
+    Agent,
     fleet::Fleet,
     navigation_history::{History, Locator, Visit},
 };
@@ -92,19 +92,8 @@ pub(super) async fn current_visit(native: &Context) -> Option<Visit> {
 }
 
 impl Navigation {
-    pub(super) async fn open(manager: &Manager, compact: bool) -> Self {
-        let (profile, error) = if compact {
-            (None, None)
-        } else {
-            match manager.client_view().await {
-                Ok(client) => (client.profile, None),
-                Err(error) => (None, Some(error)),
-            }
-        };
-        let socket = manager.native.socket.clone();
-        let history = if let Some(error) = error {
-            Err(error)
-        } else if let Some(profile) = profile.clone() {
+    pub(super) async fn open(socket: PathBuf, profile: Option<String>) -> Self {
+        let history = if let Some(profile) = profile.clone() {
             let socket = socket.clone();
             tokio::task::spawn_blocking(move || {
                 crate::managed::load_navigation_history(&socket, &profile)

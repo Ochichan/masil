@@ -110,6 +110,13 @@ fn sql(error: rusqlite::Error) -> String {
     format!("registry_unavailable: worktree registry: {error}")
 }
 
+fn valid_registry_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 pub(super) struct Registry {
     conn: Connection,
     dir: PathBuf,
@@ -187,6 +194,19 @@ pub(super) struct Worktree {
     pub(super) identity: Option<(u64, u64)>,
     pub(super) state: String,
     pub(super) created_ms: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct WorktreeCatalog {
+    pub(super) registry_id: String,
+    pub(super) rows: Vec<Worktree>,
+    pub(super) truncated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CatalogScope {
+    Active,
+    All,
 }
 
 impl Worktree {
@@ -368,14 +388,32 @@ impl Registry {
 
     /// Active worktrees for navigation, without creating, migrating, or
     /// writing the user-wide registry. `None` means no registry exists.
-    pub(super) fn navigation_worktrees() -> Result<Option<(Vec<Worktree>, bool)>, String> {
-        let Ok(base) = crate::managed::state_base() else {
-            return Ok(None);
-        };
-        Self::navigation_worktrees_in(&base.join("masil/worktrees"))
+    pub(super) fn navigation_worktrees() -> Result<Option<WorktreeCatalog>, String> {
+        let base = crate::managed::state_base()?;
+        Self::catalog_worktrees_in(&base.join("masil/worktrees"), CatalogScope::Active)
     }
 
-    fn navigation_worktrees_in(dir: &Path) -> Result<Option<(Vec<Worktree>, bool)>, String> {
+    /// All retained worktree records, including removed and failed ones, for
+    /// grouping records whose registry association must remain truthful.
+    pub(super) fn grouping_worktrees() -> Result<Option<WorktreeCatalog>, String> {
+        let base = crate::managed::state_base()?;
+        Self::catalog_worktrees_in(&base.join("masil/worktrees"), CatalogScope::All)
+    }
+
+    #[cfg(test)]
+    fn navigation_worktrees_in(dir: &Path) -> Result<Option<WorktreeCatalog>, String> {
+        Self::catalog_worktrees_in(dir, CatalogScope::Active)
+    }
+
+    #[cfg(test)]
+    fn grouping_worktrees_in(dir: &Path) -> Result<Option<WorktreeCatalog>, String> {
+        Self::catalog_worktrees_in(dir, CatalogScope::All)
+    }
+
+    fn catalog_worktrees_in(
+        dir: &Path,
+        scope: CatalogScope,
+    ) -> Result<Option<WorktreeCatalog>, String> {
         let directory = match fs::symlink_metadata(dir) {
             Ok(metadata)
                 if metadata.is_dir()
@@ -416,7 +454,7 @@ impl Registry {
         };
         crate::managed::validate_private_metadata(&metadata, "worktree registry")
             .map_err(|error| format!("registry_unavailable: {error}"))?;
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -427,23 +465,43 @@ impl Registry {
         conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
             .map_err(sql)?;
         Self::validate_navigation_reader(&conn)?;
-
-        let mut statement = conn
-            .prepare(&format!(
-                "SELECT {WORKTREE_COLUMNS} FROM worktrees
-                 WHERE state IN {ACTIVE} ORDER BY id DESC LIMIT ?1"
-            ))
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(sql)?;
-        let rows = statement
-            .query_map([NAVIGATION_LIMIT as i64 + 1], worktree_row)
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
+        let registry_id: String = tx
+            .query_row(
+                "SELECT value FROM meta WHERE name = 'registry_id'",
+                [],
+                |row| row.get(0),
+            )
             .map_err(sql)?;
+        if !valid_registry_id(&registry_id) {
+            return Err("registry_unavailable: worktree registry id is invalid".into());
+        }
+        let where_clause = match scope {
+            CatalogScope::Active => format!("WHERE state IN {ACTIVE}"),
+            CatalogScope::All => String::new(),
+        };
+        let rows = {
+            let mut statement = tx
+                .prepare(&format!(
+                    "SELECT {WORKTREE_COLUMNS} FROM worktrees
+                     {where_clause} ORDER BY id DESC LIMIT ?1"
+                ))
+                .map_err(sql)?;
+            statement
+                .query_map([NAVIGATION_LIMIT as i64 + 1], worktree_row)
+                .map_err(sql)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql)?
+        };
         let truncated = rows.len() > NAVIGATION_LIMIT;
-        Ok(Some((
-            rows.into_iter().take(NAVIGATION_LIMIT).collect(),
+        tx.commit().map_err(sql)?;
+        Ok(Some(WorktreeCatalog {
+            registry_id,
+            rows: rows.into_iter().take(NAVIGATION_LIMIT).collect(),
             truncated,
-        )))
+        }))
     }
 
     fn validate_navigation_reader(conn: &Connection) -> Result<(), String> {
@@ -1564,9 +1622,11 @@ mod tests {
         assert!(Registry::navigation_worktrees_in(&dir).unwrap().is_none());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         let registry = Registry::open_in(registry_dir).unwrap();
+        let registry_id = registry.registry_id().unwrap();
         for (name, state, created) in [
             ("older", "ready", 10),
             ("gone", "removed", 20),
+            ("broken", "failed", 25),
             ("newer", "creating", 30),
         ] {
             registry
@@ -1589,17 +1649,86 @@ mod tests {
         }
         drop(registry);
 
-        let (rows, truncated) = Registry::navigation_worktrees_in(&dir).unwrap().unwrap();
-        assert!(!truncated);
+        let active = Registry::navigation_worktrees_in(&dir).unwrap().unwrap();
+        assert!(!active.truncated);
+        assert_eq!(active.registry_id, registry_id);
         assert_eq!(
-            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            active
+                .rows
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
             ["newer", "older"]
         );
-        assert_eq!(rows[0].repo_root, "/repo");
-        assert_eq!(rows[0].path, "/worktrees/newer");
-        assert_eq!(rows[0].branch, "branch-newer");
-        assert_eq!(rows[0].state, "creating");
+        assert_eq!(active.rows[0].repo_key, "repo-key");
+        assert_eq!(active.rows[0].repo_root, "/repo");
+        assert_eq!(active.rows[0].path, "/worktrees/newer");
+        assert_eq!(active.rows[0].branch, "branch-newer");
+        assert_eq!(active.rows[0].state, "creating");
+
+        let all = Registry::grouping_worktrees_in(&dir).unwrap().unwrap();
+        assert_eq!(all.registry_id, registry_id);
+        assert_eq!(
+            all.rows
+                .iter()
+                .map(|row| (row.name.as_str(), row.state.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("newer", "creating"),
+                ("broken", "failed"),
+                ("gone", "removed"),
+                ("older", "ready")
+            ]
+        );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn catalog_instance_is_stable_and_distinguishes_recreated_numeric_ids() {
+        let make = |label: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "masil-wt-instance-{label}-{}",
+                crate::managed::nonce().unwrap()
+            ));
+            let registry_dir = crate::managed::private_directory(&dir).unwrap();
+            let registry = Registry::open_in(registry_dir).unwrap();
+            registry
+                .conn
+                .execute(
+                    "INSERT INTO worktrees(repo_common_dir, repo_key, repo_root, name, branch,
+                       path, state, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ready', 1)",
+                    params![
+                        "/repo/.git",
+                        "repo-key",
+                        "/repo",
+                        "same-name",
+                        "same-branch",
+                        "/worktrees/same-name",
+                    ],
+                )
+                .unwrap();
+            drop(registry);
+            dir
+        };
+        let first_dir = make("first");
+        let second_dir = make("second");
+
+        let first = Registry::navigation_worktrees_in(&first_dir)
+            .unwrap()
+            .unwrap();
+        let repeated = Registry::navigation_worktrees_in(&first_dir)
+            .unwrap()
+            .unwrap();
+        let second = Registry::navigation_worktrees_in(&second_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.registry_id, repeated.registry_id);
+        assert_ne!(first.registry_id, second.registry_id);
+        assert_eq!(first.rows[0].id, 1);
+        assert_eq!(second.rows[0].id, 1);
+
+        let _ = fs::remove_dir_all(first_dir);
+        let _ = fs::remove_dir_all(second_dir);
     }
 
     #[test]
@@ -1650,10 +1779,10 @@ mod tests {
         }
         tx.commit().unwrap();
         drop(registry);
-        let (rows, truncated) = Registry::navigation_worktrees_in(&dir).unwrap().unwrap();
-        assert!(truncated);
-        assert_eq!(rows.len(), NAVIGATION_LIMIT);
-        assert_eq!(rows[0].name, "worktree-512");
+        let catalog = Registry::navigation_worktrees_in(&dir).unwrap().unwrap();
+        assert!(catalog.truncated);
+        assert_eq!(catalog.rows.len(), NAVIGATION_LIMIT);
+        assert_eq!(catalog.rows[0].name, "worktree-512");
 
         let registry = Registry::open_in(dir.canonicalize().unwrap()).unwrap();
         registry

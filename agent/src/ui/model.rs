@@ -1,6 +1,6 @@
 use ratatui::layout::Rect;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -109,6 +109,11 @@ pub enum Effect {
     InterruptAgent,
     ReadScreen,
     CloseAgent,
+    Group {
+        key: String,
+        revision: u64,
+        action: GroupAction,
+    },
     /// Open the request dialog for this agent's pending requests.
     Answer {
         id: String,
@@ -148,6 +153,29 @@ pub enum Effect {
         pane: String,
         run: String,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Group {
+    pub key: String,
+    pub label: String,
+    pub detail: String,
+    pub agent_ids: Vec<String>,
+    pub collapsed: bool,
+    pub pinned: bool,
+    pub orphan: bool,
+    pub unresolved: bool,
+    pub revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupAction {
+    SetCollapsed(bool),
+    SetPinned(bool),
+    Rename,
+    MoveUp,
+    MoveDown,
+    Forget,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -209,6 +237,14 @@ pub(crate) enum Action {
     Inbox,
     /// Focus the oldest unseen inbox event's pane.
     NextUnseen,
+    CollapseGroup,
+    ExpandGroup,
+    PinGroup,
+    UnpinGroup,
+    RenameGroup,
+    MoveGroupUp,
+    MoveGroupDown,
+    ForgetGroup,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,6 +257,7 @@ pub(crate) enum HitTarget {
     Search,
     ClearSearch,
     Row { id: String, revision: String },
+    Group { key: String, revision: u64 },
     Action(Action),
     Divider,
     ListTrack,
@@ -237,6 +274,12 @@ pub(crate) enum HitTarget {
     InboxRow(i64),
     InboxTrack,
     InboxThumb,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ListRow {
+    Group(usize),
+    Agent(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -470,6 +513,13 @@ pub struct App {
     pub(crate) rows: Vec<Observation>,
     pub(crate) details: BTreeMap<String, Value>,
     pub(crate) selected_id: Option<String>,
+    pub(crate) selected_group: Option<String>,
+    pub(crate) latent_selected_id: Option<String>,
+    /// The group whose parked agent should regain focus after it becomes
+    /// visible. `None` distinguishes intentional expanded-header focus.
+    pub(crate) latent_restore_group: Option<String>,
+    pub(crate) groups: Option<Vec<Group>>,
+    pub(crate) group_reveals: HashSet<String>,
     pub(crate) filter: Filter,
     pub(crate) search: String,
     pub(crate) search_cursor: usize,
@@ -485,6 +535,7 @@ pub struct App {
     pub(crate) inspector_scroll: usize,
     pub(crate) help_scroll: usize,
     pub(crate) list_page: usize,
+    pub(crate) selection_needs_reveal: bool,
     pub(crate) inspector_page: usize,
     pub(crate) help_page: usize,
     pub(crate) inspector_lines: usize,
@@ -539,6 +590,11 @@ impl App {
             rows: Vec::new(),
             details: BTreeMap::new(),
             selected_id: None,
+            selected_group: None,
+            latent_selected_id: None,
+            latent_restore_group: None,
+            groups: None,
+            group_reveals: HashSet::new(),
             filter: Filter::All,
             search: String::new(),
             search_cursor: 0,
@@ -554,6 +610,7 @@ impl App {
             inspector_scroll: 0,
             help_scroll: 0,
             list_page: 1,
+            selection_needs_reveal: false,
             inspector_page: 1,
             help_page: 1,
             inspector_lines: 0,
@@ -616,10 +673,19 @@ impl App {
         mut rows: Vec<Observation>,
     ) {
         let epoch_changed = !self.epoch.is_empty() && self.epoch != next_epoch;
+        let previous_top = self
+            .visual_rows()
+            .get(self.list_scroll)
+            .map(|row| self.list_row_key(row));
         let previous_ids = self.filtered_ids();
+        let previous_selected = self
+            .selected_id
+            .clone()
+            .or_else(|| self.latent_selected_id.clone());
         let previous_position = self
             .selected_id
             .as_ref()
+            .or(self.latent_selected_id.as_ref())
             .and_then(|id| previous_ids.iter().position(|candidate| candidate == id))
             .unwrap_or(0);
         if !self.managed {
@@ -644,21 +710,32 @@ impl App {
         let current_ids = self.filtered_ids();
         if current_ids != previous_ids {
             self.drag = None;
+            if self
+                .pressed
+                .as_ref()
+                .is_some_and(|pressed| matches!(&pressed.target, HitTarget::Group { .. }))
+            {
+                self.pressed = None;
+                self.last_click = None;
+            }
         }
-        if !self
-            .selected_id
+        if previous_selected
             .as_ref()
-            .is_some_and(|id| current_ids.contains(id))
+            .is_some_and(|id| !self.rows.iter().any(|row| row.id == *id))
         {
             self.selected_id = current_ids
                 .get(previous_position.min(current_ids.len().saturating_sub(1)))
                 .cloned();
+            self.latent_selected_id = None;
+            self.latent_restore_group = None;
+            self.selected_group = None;
             // The menu was opened for the row that left; its items must not
             // act on the row that took its place.
             if self.overlay == Some(Overlay::Context) {
                 self.overlay = None;
             }
         }
+        self.reconcile_group_selection();
         if epoch_changed {
             self.cancel_interactions();
             self.overlay = None;
@@ -679,7 +756,19 @@ impl App {
             self.pressed = None;
             self.last_click = None;
         }
-        self.reveal_selection();
+        if self.groups.is_some() && !epoch_changed {
+            if let Some(top) = previous_top {
+                if let Some(index) = self
+                    .visual_rows()
+                    .iter()
+                    .position(|row| self.list_row_key(row) == top)
+                {
+                    self.list_scroll = index;
+                }
+            }
+        } else {
+            self.reveal_selection();
+        }
         self.dirty = true;
     }
 
@@ -720,10 +809,31 @@ impl App {
             self.search_cursor = 0;
             self.search_view_start = 0;
         }
+        self.selected_group = None;
+        self.latent_selected_id = None;
+        self.latent_restore_group = None;
         self.selected_id = Some(id.to_owned());
+        if let Some(key) = self.group_key_for_agent(id) {
+            self.group_reveals.insert(key.to_owned());
+        }
         self.reveal_selection();
         self.dirty = true;
         true
+    }
+
+    /// Restore passive saved identity without overriding a persisted collapse.
+    pub(crate) fn restore_agent_selection(&mut self, id: &str) {
+        self.selected_group = None;
+        self.latent_selected_id = None;
+        self.latent_restore_group = None;
+        self.selected_id = Some(id.to_owned());
+        self.group_reveals.clear();
+        // ClientView restores before applying the newly listed observations.
+        // Reconcile now only when the current projection already contains it.
+        if self.rows.iter().any(|row| row.id == id) {
+            self.reconcile_group_selection();
+        }
+        self.dirty = true;
     }
 
     pub fn notify(&mut self, message: String) {
@@ -744,8 +854,98 @@ impl App {
     }
 
     pub(crate) fn selected(&self) -> Option<&Observation> {
-        let id = self.selected_id.as_ref()?;
+        let id = self.active_agent_id()?;
         self.rows.iter().find(|row| &row.id == id)
+    }
+
+    pub(crate) fn selected_group(&self) -> Option<&Group> {
+        let key = self.selected_group.as_deref()?;
+        self.groups.as_ref()?.iter().find(|group| group.key == key)
+    }
+
+    fn selected_group_index(&self) -> Option<usize> {
+        let key = self.selected_group.as_deref()?;
+        self.groups
+            .as_ref()?
+            .iter()
+            .position(|group| group.key == key)
+    }
+
+    pub(crate) fn active_agent_id(&self) -> Option<&str> {
+        let id = self.selected_id.as_deref()?;
+        (self.selected_group.is_none() && self.agent_is_visible(id)).then_some(id)
+    }
+
+    pub(crate) fn set_groups(&mut self, groups: Option<Vec<Group>>) {
+        if self.groups == groups {
+            self.reconcile_group_selection();
+            return;
+        }
+        let menu_identity = self
+            .selected_group()
+            .map(|group| (group.key.clone(), group.revision));
+        let selected_key = self.selected_group.clone();
+        let was_collapsed = selected_key.as_ref().and_then(|key| {
+            self.groups
+                .as_ref()?
+                .iter()
+                .find(|group| group.key == *key)
+                .map(|group| group.collapsed)
+        });
+        let top = self
+            .visual_rows()
+            .get(self.list_scroll)
+            .map(|row| self.list_row_key(row));
+        self.groups = groups;
+        if let (Some(key), Some(was_collapsed)) = (selected_key.as_ref(), was_collapsed)
+            && let Some(is_collapsed) = self
+                .groups
+                .as_ref()
+                .and_then(|groups| groups.iter().find(|group| group.key == *key))
+                .map(|group| group.collapsed)
+            && was_collapsed != is_collapsed
+            && self.latent_belongs_to_group(key)
+        {
+            self.latent_restore_group = Some(key.clone());
+        }
+        if self.groups.is_none() {
+            self.group_reveals.clear();
+        } else if let Some(groups) = &self.groups {
+            self.group_reveals
+                .retain(|key| groups.iter().any(|group| group.key == *key));
+        }
+        self.reconcile_group_selection();
+        if self.overlay == Some(Overlay::Context)
+            && menu_identity
+                != self
+                    .selected_group()
+                    .map(|group| (group.key.clone(), group.revision))
+        {
+            self.overlay = None;
+        }
+        if let Some(top) = top {
+            if let Some(position) = self
+                .visual_rows()
+                .iter()
+                .position(|row| self.list_row_key(row) == top)
+            {
+                self.list_scroll = position;
+            }
+        }
+        self.cancel_interactions();
+        self.inspector_cache = None;
+        self.dirty = true;
+    }
+
+    pub(crate) fn group_is_collapsed(&self, group: &Group) -> bool {
+        group.collapsed && !self.group_reveals.contains(&group.key)
+    }
+
+    pub(crate) fn clear_group_reveal(&mut self, key: &str) {
+        self.group_reveals.remove(key);
+        self.reconcile_group_selection();
+        self.reveal_selection();
+        self.dirty = true;
     }
 
     pub(crate) fn filtered_ids(&self) -> Vec<String> {
@@ -766,15 +966,172 @@ impl App {
             .collect()
     }
 
-    pub(crate) fn filtered_count(&self) -> usize {
-        let query = SearchQuery::new(&self.search);
-        self.rows
-            .iter()
-            .filter(|row| self.matches_with(row, &query))
-            .count()
+    pub(crate) fn visual_rows(&self) -> Vec<ListRow> {
+        let indices = self.filtered_indices();
+        let Some(groups) = &self.groups else {
+            return indices.into_iter().map(ListRow::Agent).collect();
+        };
+        let mut claimed = HashSet::new();
+        let mut result = Vec::new();
+        for (group_index, group) in groups.iter().enumerate() {
+            let agents = indices
+                .iter()
+                .copied()
+                .filter(|index| group.agent_ids.contains(&self.rows[*index].id))
+                .filter(|index| claimed.insert(self.rows[*index].id.clone()))
+                .collect::<Vec<_>>();
+            if agents.is_empty() && !group.pinned && !group.orphan && !group.unresolved {
+                continue;
+            }
+            result.push(ListRow::Group(group_index));
+            if !self.group_is_collapsed(group) {
+                result.extend(agents.into_iter().map(ListRow::Agent));
+            }
+        }
+        result.extend(
+            indices
+                .into_iter()
+                .filter(|index| claimed.insert(self.rows[*index].id.clone()))
+                .map(ListRow::Agent),
+        );
+        result
     }
 
-    fn is_filtered_id(&self, id: &str) -> bool {
+    pub(crate) fn list_row_key(&self, row: &ListRow) -> String {
+        match row {
+            ListRow::Group(index) => format!("group:{}", self.groups.as_ref().unwrap()[*index].key),
+            ListRow::Agent(index) => format!("agent:{}", self.rows[*index].id),
+        }
+    }
+
+    pub(crate) fn select_list_row(&mut self, row: &ListRow) {
+        match row {
+            ListRow::Group(index) => {
+                let key = self.groups.as_ref().unwrap()[*index].key.clone();
+                self.focus_group(&key);
+            }
+            ListRow::Agent(index) => {
+                let id = self.rows[*index].id.clone();
+                self.focus_agent(&id);
+            }
+        }
+    }
+
+    pub(crate) fn focus_agent(&mut self, id: &str) {
+        self.selected_group = None;
+        self.latent_selected_id = None;
+        self.latent_restore_group = None;
+        self.selected_id = Some(id.to_owned());
+    }
+
+    pub(crate) fn focus_group(&mut self, key: &str) {
+        let selected_belongs = self
+            .selected_id
+            .as_deref()
+            .is_some_and(|id| self.agent_belongs_to_group(id, key));
+        let latent_belongs = self.latent_belongs_to_group(key);
+        if selected_belongs {
+            self.latent_selected_id = self.selected_id.take();
+        } else if !latent_belongs {
+            self.selected_id = None;
+            self.latent_selected_id = None;
+        }
+        self.latent_restore_group = None;
+        self.selected_group = Some(key.to_owned());
+    }
+
+    fn group_key_for_agent(&self, id: &str) -> Option<&str> {
+        self.groups.as_ref()?.iter().find_map(|group| {
+            group
+                .agent_ids
+                .iter()
+                .any(|candidate| candidate == id)
+                .then_some(group.key.as_str())
+        })
+    }
+
+    fn agent_belongs_to_group(&self, id: &str, key: &str) -> bool {
+        self.groups.as_ref().is_some_and(|groups| {
+            groups
+                .iter()
+                .find(|group| group.key == key)
+                .is_some_and(|group| group.agent_ids.iter().any(|candidate| candidate == id))
+        })
+    }
+
+    fn latent_belongs_to_group(&self, key: &str) -> bool {
+        self.latent_selected_id
+            .as_deref()
+            .is_some_and(|id| self.agent_belongs_to_group(id, key))
+    }
+
+    fn agent_is_visible(&self, id: &str) -> bool {
+        self.visual_rows()
+            .iter()
+            .any(|row| matches!(row, ListRow::Agent(index) if self.rows[*index].id == id))
+    }
+
+    fn reconcile_group_selection(&mut self) {
+        let old_group = self.selected_group.clone();
+        if self.groups.is_none() {
+            self.selected_group = None;
+            if old_group.is_some() && self.overlay == Some(Overlay::Context) {
+                self.overlay = None;
+            }
+            if self.selected_id.is_none() {
+                self.selected_id = self.latent_selected_id.take();
+            }
+            self.latent_restore_group = None;
+            if self.selected_id.is_none() {
+                self.selected_id = self.filtered_ids().into_iter().next();
+            }
+            if self
+                .selected_id
+                .as_ref()
+                .is_some_and(|id| !self.is_filtered_id(id))
+            {
+                self.selected_id = self.filtered_ids().into_iter().next();
+            }
+            return;
+        }
+        if let Some(id) = self.selected_id.clone() {
+            if !self.agent_is_visible(&id) {
+                if let Some(key) = self.group_key_for_agent(&id).map(str::to_owned) {
+                    self.latent_selected_id = Some(id);
+                    self.latent_restore_group = Some(key.clone());
+                    self.selected_id = None;
+                    self.selected_group = Some(key);
+                }
+            }
+        } else if let Some(id) = self.latent_selected_id.clone() {
+            let key = self.group_key_for_agent(&id).map(str::to_owned);
+            if self.agent_is_visible(&id) && key.as_ref() == self.latent_restore_group.as_ref() {
+                self.selected_id = Some(id);
+                self.latent_selected_id = None;
+                self.latent_restore_group = None;
+                self.selected_group = None;
+            } else if let Some(key) = key {
+                self.selected_group = Some(key);
+            }
+        }
+        let visual = self.visual_rows();
+        let selected_group_visible = self.selected_group.as_ref().is_some_and(|key| {
+            visual.iter().any(|row| {
+                matches!(row, ListRow::Group(index) if self.groups.as_ref().unwrap()[*index].key == *key)
+            })
+        });
+        if self.selected_id.is_none() && !selected_group_visible {
+            self.selected_group = None;
+            if let Some(first) = visual.first() {
+                self.select_list_row(first);
+            }
+        }
+        if old_group != self.selected_group && self.overlay == Some(Overlay::Context) {
+            self.overlay = None;
+        }
+    }
+
+    pub(crate) fn is_filtered_id(&self, id: &str) -> bool {
         let query = SearchQuery::new(&self.search);
         self.rows
             .iter()
@@ -818,9 +1175,9 @@ impl App {
                     && row.pty_generation.is_some()
                     && !self.epoch.is_empty()
             }),
-            Action::Details => self.selected_id.is_some() && !self.epoch.is_empty(),
+            Action::Details => self.active_agent_id().is_some() && !self.epoch.is_empty(),
             Action::CopyId => {
-                self.selected_id.is_some()
+                self.active_agent_id().is_some()
                     && self.connected
                     && self.native_available
                     && !self.epoch.is_empty()
@@ -871,6 +1228,28 @@ impl App {
             }
             Action::Inbox => self.managed,
             Action::NextUnseen => self.managed && self.inbox.oldest_unseen().is_some(),
+            Action::CollapseGroup => self
+                .selected_group()
+                .is_some_and(|group| !self.group_is_collapsed(group)),
+            Action::ExpandGroup => self
+                .selected_group()
+                .is_some_and(|group| self.group_is_collapsed(group)),
+            Action::PinGroup => self.selected_group().is_some_and(|group| !group.pinned),
+            Action::UnpinGroup => self.selected_group().is_some_and(|group| group.pinned),
+            Action::RenameGroup => self.selected_group().is_some(),
+            Action::MoveGroupUp => self.selected_group_index().is_some_and(|index| {
+                self.groups.as_ref().is_some_and(|groups| {
+                    groups[index].pinned && groups[..index].iter().any(|group| group.pinned)
+                })
+            }),
+            Action::MoveGroupDown => self.selected_group_index().is_some_and(|index| {
+                self.groups.as_ref().is_some_and(|groups| {
+                    groups[index].pinned && groups[index + 1..].iter().any(|group| group.pinned)
+                })
+            }),
+            Action::ForgetGroup => self
+                .selected_group()
+                .is_some_and(|group| group.orphan && !group.unresolved),
         }
     }
 
@@ -901,12 +1280,12 @@ impl App {
                 self.details_open = true;
                 self.focus = Focus::Inspector;
                 Effect::Inspect {
-                    id: self.selected_id.clone()?,
+                    id: self.active_agent_id()?.to_owned(),
                     epoch: self.epoch.clone(),
                 }
             }
             Action::CopyId => Effect::CopyId {
-                value: self.selected_id.clone()?,
+                value: self.active_agent_id()?.to_owned(),
                 epoch: self.epoch.clone(),
             },
             Action::Expand => Effect::Expand,
@@ -940,6 +1319,32 @@ impl App {
                 self.dirty = true;
                 return effect;
             }
+            action @ (Action::CollapseGroup
+            | Action::ExpandGroup
+            | Action::PinGroup
+            | Action::UnpinGroup
+            | Action::RenameGroup
+            | Action::MoveGroupUp
+            | Action::MoveGroupDown
+            | Action::ForgetGroup) => {
+                let group = self.selected_group()?;
+                let group_action = match action {
+                    Action::CollapseGroup => GroupAction::SetCollapsed(true),
+                    Action::ExpandGroup => GroupAction::SetCollapsed(false),
+                    Action::PinGroup => GroupAction::SetPinned(true),
+                    Action::UnpinGroup => GroupAction::SetPinned(false),
+                    Action::RenameGroup => GroupAction::Rename,
+                    Action::MoveGroupUp => GroupAction::MoveUp,
+                    Action::MoveGroupDown => GroupAction::MoveDown,
+                    Action::ForgetGroup => GroupAction::Forget,
+                    _ => unreachable!(),
+                };
+                Effect::Group {
+                    key: group.key.clone(),
+                    revision: group.revision,
+                    action: group_action,
+                }
+            }
         };
         self.toast = None;
         self.dirty = true;
@@ -954,25 +1359,8 @@ impl App {
     }
 
     pub(crate) fn clamp_selection_and_scroll(&mut self) {
-        let query = SearchQuery::new(&self.search);
-        let mut count = 0usize;
-        let mut first_index = None;
-        let mut has_selected = false;
-        for (index, row) in self.rows.iter().enumerate() {
-            if !self.matches_with(row, &query) {
-                continue;
-            }
-            if first_index.is_none() {
-                first_index = Some(index);
-            }
-            if self.selected_id.as_deref() == Some(row.id.as_str()) {
-                has_selected = true;
-            }
-            count += 1;
-        }
-        if !has_selected {
-            self.selected_id = first_index.map(|index| self.rows[index].id.clone());
-        }
+        self.reconcile_group_selection();
+        let count = self.visual_rows().len();
         let max = count.saturating_sub(self.list_page.max(1));
         self.list_scroll = self.list_scroll.min(max);
         self.inspector_scroll = self.inspector_scroll.min(
@@ -985,20 +1373,22 @@ impl App {
     }
 
     pub(crate) fn reveal_selection(&mut self) {
+        self.selection_needs_reveal = true;
         self.clamp_selection_and_scroll();
-        let query = SearchQuery::new(&self.search);
-        let mut selected = 0usize;
-        let mut position = 0usize;
-        for row in &self.rows {
-            if !self.matches_with(row, &query) {
-                continue;
-            }
-            if self.selected_id.as_deref() == Some(row.id.as_str()) {
-                selected = position;
-                break;
-            }
-            position += 1;
-        }
+        let selected = self
+            .visual_rows()
+            .iter()
+            .position(|row| match row {
+                ListRow::Group(index) => self
+                    .selected_group
+                    .as_ref()
+                    .is_some_and(|key| self.groups.as_ref().unwrap()[*index].key == *key),
+                ListRow::Agent(index) => self
+                    .selected_id
+                    .as_ref()
+                    .is_some_and(|id| self.rows[*index].id == *id),
+            })
+            .unwrap_or(0);
         if selected < self.list_scroll {
             self.list_scroll = selected;
         } else if selected >= self.list_scroll + self.list_page.max(1) {
@@ -1130,5 +1520,143 @@ mod managed_tests {
         app.apply_snapshot(snapshot("another-daemon"));
         assert!(app.toast.is_none());
         assert!(app.ack_in_flight.is_none());
+    }
+
+    fn group(key: &str, ids: &[&str], collapsed: bool) -> Group {
+        Group {
+            key: key.into(),
+            label: key.into(),
+            detail: format!("detail for {key}"),
+            agent_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            collapsed,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 7,
+        }
+    }
+
+    #[test]
+    fn collapsed_catalog_moves_active_selection_to_header_and_keeps_latent_identity() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(json!({
+            "epoch":"boot","revision":"1","observations":[row("alpha", true)]
+        }));
+        app.set_groups(Some(vec![group("project/a", &["alpha"], true)]));
+
+        assert_eq!(app.active_agent_id(), None);
+        assert_eq!(
+            app.selected_group().map(|group| group.key.as_str()),
+            Some("project/a")
+        );
+        assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
+        assert!(!app.action_enabled(Action::GoToPane));
+        assert!(!app.action_enabled(Action::ReadScreen));
+    }
+
+    #[test]
+    fn explicit_selection_transiently_reveals_collapsed_group() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(json!({
+            "epoch":"boot","revision":"1","observations":[row("alpha", true)]
+        }));
+        app.set_groups(Some(vec![group("project/a", &["alpha"], true)]));
+
+        assert!(app.select_id("alpha"));
+        assert_eq!(app.active_agent_id(), Some("alpha"));
+        assert!(app.group_reveals.contains("project/a"));
+        app.clear_group_reveal("project/a");
+        assert_eq!(app.active_agent_id(), None);
+        assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn grouped_agents_follow_observation_order_and_unassigned_agents_remain() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.set_managed();
+        app.apply_snapshot(json!({
+            "epoch":"boot","revision":"1",
+            "observations":[row("beta", true),row("alpha", true),row("other", true)]
+        }));
+        app.set_groups(Some(vec![group("project/a", &["alpha", "beta"], false)]));
+        let keys = app
+            .visual_rows()
+            .iter()
+            .map(|row| app.list_row_key(row))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "group:project/a",
+                "agent:beta",
+                "agent:alpha",
+                "agent:other"
+            ]
+        );
+    }
+
+    #[test]
+    fn async_group_reorder_preserves_header_identity_and_top_anchor() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(json!({
+            "epoch":"boot","revision":"1","observations":[row("alpha", true),row("beta", true)]
+        }));
+        app.set_groups(Some(vec![
+            group("one", &["alpha"], false),
+            group("two", &["beta"], false),
+        ]));
+        app.selected_group = Some("two".into());
+        app.selected_id = None;
+        app.list_scroll = 2;
+        app.set_groups(Some(vec![
+            group("two", &["beta"], false),
+            group("one", &["alpha"], false),
+        ]));
+        assert_eq!(
+            app.selected_group().map(|group| group.key.as_str()),
+            Some("two")
+        );
+        assert_eq!(
+            app.list_row_key(&app.visual_rows()[app.list_scroll]),
+            "group:two"
+        );
+    }
+
+    #[test]
+    fn unresolved_group_cannot_emit_forget_but_confirmed_orphan_can() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        let mut missing = group("missing", &[], true);
+        missing.orphan = true;
+        missing.unresolved = true;
+        app.set_groups(Some(vec![missing.clone()]));
+        assert!(!app.action_enabled(Action::ForgetGroup));
+
+        missing.unresolved = false;
+        app.set_groups(Some(vec![missing]));
+        assert!(app.action_enabled(Action::ForgetGroup));
+        assert_eq!(
+            app.effect_for(Action::ForgetGroup),
+            Some(Effect::Group {
+                key: "missing".into(),
+                revision: 7,
+                action: GroupAction::Forget,
+            })
+        );
+    }
+
+    #[test]
+    fn passive_restore_never_reveals_a_collapsed_group() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(json!({
+            "epoch":"boot","revision":"1","observations":[row("alpha", true)]
+        }));
+        app.set_groups(Some(vec![group("project/a", &["alpha"], true)]));
+        app.group_reveals.insert("project/a".into());
+
+        app.restore_agent_selection("alpha");
+        assert!(app.group_reveals.is_empty());
+        assert_eq!(app.active_agent_id(), None);
+        assert_eq!(app.selected_group.as_deref(), Some("project/a"));
+        assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
     }
 }

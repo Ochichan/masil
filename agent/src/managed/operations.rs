@@ -369,7 +369,8 @@ CREATE TABLE view_preferences (
 const VIEW_PREFERENCES_MAX: i64 = 64;
 /// A client row unused this long is dropped.
 const VIEW_PREFERENCES_KEEP_MS: u64 = 90 * 24 * 60 * 60 * 1000;
-const VIEW_UI_MAX: usize = 4_096;
+/// Aggregate JSON budget shared by independent per-client UI namespaces.
+pub(super) const VIEW_UI_MAX: usize = 16_384;
 
 /// One client's stored view preferences.
 #[derive(Clone, Debug, PartialEq, Eq)]
