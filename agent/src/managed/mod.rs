@@ -15,6 +15,7 @@ pub(crate) mod fleet;
 pub(crate) mod inbox;
 mod integration;
 pub(crate) mod links;
+pub(crate) mod location;
 pub(crate) mod navigation_history;
 mod notifications;
 mod observe;
@@ -976,6 +977,7 @@ pub(crate) struct Agent {
 pub(crate) struct Manager {
     pub native: native_ui::Context,
     engine: Engine,
+    pub(crate) locations: location::Publisher,
     cache: Mutex<HashMap<String, (String, Arc<Evidence>)>>,
     /// Set only in the coordinator, whose Manager lives across ticks.
     resident: Option<resident::Resident>,
@@ -1015,6 +1017,7 @@ impl Manager {
         Ok(Self {
             native: native_ui::Context { socket, client },
             engine: Engine::load()?,
+            locations: location::Publisher::default(),
             cache: Mutex::new(HashMap::new()),
             resident: None,
             lock_wait: std::time::Duration::ZERO,
@@ -1040,6 +1043,7 @@ impl Manager {
                 client: None,
             },
             engine,
+            locations: location::Publisher::default(),
             cache: Mutex::new(HashMap::new()),
             resident: None,
             lock_wait: std::time::Duration::ZERO,
@@ -1995,7 +1999,9 @@ impl Manager {
                 .filter(|agent| agent.bridge_watchable())
                 .map(|agent| agent.pane_id.clone()),
         );
+        let location_write = !read_only && self.locations.publish(self, &agents).await;
         let had_secondary = captured_any
+            || location_write
             || (!read_only && (!tracked_groups.is_empty() || !epoch_groups.is_empty()));
         Ok((
             agents,

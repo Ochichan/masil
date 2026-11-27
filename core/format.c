@@ -2497,6 +2497,17 @@ format_cb_masil_bridge_socket(__unused struct format_tree *ft)
 	return (xstrdup(masil_bridge_get_socket_path()));
 }
 
+/* Canonical foreground provider, independent of retained managed metadata. */
+static void *
+format_cb_masil_pane_agent_id(struct format_tree *ft)
+{
+	const char	*id;
+
+	if (ft->wp == NULL || (id = masil_agent_id(ft->wp->fd)) == NULL)
+		return (xstrdup(""));
+	return (xstrdup(id));
+}
+
 /* Callback for masil_pane_agent_name. */
 static void *
 format_cb_masil_pane_agent_name(struct format_tree *ft)
@@ -4035,6 +4046,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "masil_osc_progress", FORMAT_TABLE_STRING,
 	  format_cb_masil_osc_progress
+	},
+	{ "masil_pane_agent_id", FORMAT_TABLE_STRING,
+	  format_cb_masil_pane_agent_id
 	},
 	{ "masil_pane_agent_name", FORMAT_TABLE_STRING,
 	  format_cb_masil_pane_agent_name

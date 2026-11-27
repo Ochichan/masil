@@ -79,6 +79,7 @@ static const struct masil_agent_executable masil_agent_executables[] = {
 	{ "hermes", "Hermes" },
 	{ "hermes-agent", "Hermes" },
 	{ "kilo", "Kilo Code" },
+	{ ".kilo", "Kilo Code" },
 	{ "kilo-code", "Kilo Code" },
 	{ "qodercli", "Qoder CLI" },
 	{ "qoderclicn", "Qoder CLI" },
@@ -439,4 +440,22 @@ masil_agent_name(int fd)
 done:
 	masil_agent_argv_free(&args);
 	return (label);
+}
+
+/* The first executable for each label is its canonical provider identifier. */
+const char *
+masil_agent_id(int fd)
+{
+	const char	*label;
+	size_t		 i;
+
+	label = masil_agent_name(fd);
+
+	if (label == NULL)
+		return (NULL);
+	for (i = 0; i < nitems(masil_agent_executables); i++) {
+		if (strcmp(masil_agent_executables[i].label, label) == 0)
+			return (masil_agent_executables[i].name);
+	}
+	return (NULL);
 }

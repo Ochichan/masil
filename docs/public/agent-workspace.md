@@ -2,6 +2,8 @@
 
 This work implements the approved 44-feature workspace plan. The native terminal and provider UI remain the execution surface. Changes ship in tested, reviewable commits. This ledger records delivered behavior, not merely available helper functions.
 
+The user requested a pause at the M-12 checkpoint on 2026-11-28. M-13 implementation has not started. On resumption, retain the open M-01 interrupted-layout and M-02 discovery-limit acceptance gaps alongside the remaining feature cards.
+
 ## Product contracts
 
 - Last-work restoration defaults on, with a persistent settings opt-out and a layout-only mode. Explicit commands, control clients, `-f`, and core-only installations retain their native behavior.
@@ -45,7 +47,7 @@ This work implements the approved 44-feature workspace plan. The native terminal
 | M-09 | 프로젝트·worktree 묶음과 고정 | W04 | delivered | Virtual groups, profile-scoped metadata/CAS and safe header selection; final public gate 114, real PTY profile/reopen flow and three legacy view tests passed. |
 | M-10 | 사용자·기기별 보기 유지 | W04 | delivered | Versioned namespace/CAS, density, passive row-anchor restore and bounded exit; final public gate 119, UI224, state8/store15 and three legacy view regressions passed. |
 | M-11 | 응답 필요한 에이전트로 바로 이동 | W07 | delivered | Incident-bound paging/traversal, cancellation and conditional read; public gate 120, UI244, store55, inbox4, native21, coordinator35, fleet9 and six legacy inbox tests passed. |
-| M-12 | 작업 위치가 보이는 제목줄 | W04 | pending | — |
+| M-12 | 작업 위치가 보이는 제목줄 | W04 | delivered | Identity-guarded host/agent/project/branch/cwd titles; public gate 123, location23, UI245, resident48, fleet9 and real PTY rendering passed. |
 | M-13 | 작성 중 프롬프트 자동 보존 | W05 | pending | — |
 | M-14 | 편집 가능한 후속 프롬프트 대기열 | W05 | pending | — |
 | M-15 | 자주 쓰는 지시·명령 프리셋 | W05 | pending | — |
@@ -294,3 +296,17 @@ Only one attention traversal runs at a time. Later deliberate selection cancels 
 Single-event read actions verify the displayed incident transactionally. In attention mode, mark-all uses the captured page snapshot ceiling rather than only the first 100 displayed records. Confirmation captures both the sequence fence and store instance, so a replacement store cannot consume an old confirmation. Reading is separate from resolving or approving a provider request.
 
 Validation: the final warning-free release passed all 120 public regressions, including the 106-incident PTY flow. Rust suites passed 244 UI tests (two pre-existing ignored), 55 operation-store, four inbox, 21 native UI, 35 coordinator and nine fleet tests. Six existing inbox UI regressions also passed. Independent review corrections cover offline rows, cancelled connection bookkeeping, bounded exit, empty-page reversal and stale rows during mode changes. M-11 is delivered.
+
+## Workspace location titles checkpoint
+
+Pane borders now show a host and agent identity before optional project, branch and working-directory text. Local enrichment comes from bounded Git discovery; remote paths remain display text and never enter local Git or filesystem lookup. The selected agent's desk inspector uses the same cell-aware formatting. Compact, normal, wide and full variants preserve Unicode graphemes and bound individual input fields.
+
+Derived titles live in separate pane options. Masil never writes `pane_title` or renames a window for this feature. A custom pane title remains authoritative, with a host prefix. Native templates style-quote manual titles, commands, paths and derived labels, so strings resembling jobs or control-region markup remain text. Optional float controls yield room to the location on narrow enriched borders; the existing pane menu retains the action.
+
+Local publication and rendering check server boot, PTY generation, current foreground provider/process, managed metadata and cwd. The new `masil_pane_agent_id` format reads the current process rather than retained registration metadata. Runtime-wrapper changes therefore hide obsolete labels. The core also recognizes Kilo's `.kilo` compiled child. Remote connection labels bind to the existing connection marker and local pane identity, and refresh when a connection is created or reused. They remain last-observed context after the desk closes; no new remote poller is started.
+
+The local cache retains at most 128 entries and four pending jobs, with a 30-second positive/negative TTL. Git subprocesses share a 500 ms deadline and a 16 KiB output bound. Completion and expiry schedule an identity-only display refresh, without screen capture or tracked-state changes just to update a title. The resident's answers-only scope also applies to this refresh. Short-lived CLI commands only use cached information or a cwd fallback; they never admit background filesystem discovery that could delay their exit.
+
+Managed entrypoints normally enable the existing resident. If background watching is disabled and no desk is open, project/branch enrichment is unavailable. A plain native pane that never started a coordinator still shows local host, provider-or-command and cwd through native formats. This fallback starts no service. When Git is missing, unavailable or detached, the title omits unsupported metadata or identifies the detached state instead of inventing a branch.
+
+Validation: the warning-free release passed all 123 public regressions. Rust suites passed 23 location, 245 UI (two existing ignored), 48 resident and nine fleet tests. Nine legacy title tests and the final-release real PTY rendering case passed. Coverage includes 34/80/120-column layouts, Korean and oversized graphemes, manual titles containing format-like text, stale ownership, no-desk branch changes and native fallback without a coordinator. Test teardown now waits for private-socket helpers to finish their final writes before removing the fixture directory; the final portability correction passed six focused cases, including a helper executable path with spaces and an apostrophe. M-12 is delivered, and implementation is paused here at the user's request.

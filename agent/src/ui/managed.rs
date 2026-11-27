@@ -2317,6 +2317,14 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         // Before the guards below: they and the epoch must see
                         // the restored agent.
                         client_view.restore_selection(&mut app, |id| list.iter().any(|agent| agent.id == id), local_ready, connecting);
+                        let locations = list.iter().map(|agent| (
+                            agent.id.clone(), fleet.local.locations.context(agent, !agent.stale)
+                        )).collect();
+                        if app.locations != locations {
+                            app.locations = locations;
+                            app.details_version = app.details_version.wrapping_add(1);
+                            app.inspector_cache = None; app.dirty = true;
+                        }
                         let stable_projection = build_managed_projection(&list);
                         let next_selected_identity = app
                             .selected_id

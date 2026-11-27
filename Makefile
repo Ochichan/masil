@@ -91,6 +91,8 @@ test-ci: core agent
 		test_workspace_groups \
 		test_workspace_views \
 		test_workspace_attention \
+		test_workspace_titles.WorkspaceTitles.test_no_desk_agent_publishes_git_titles_and_external_branch_changes \
+		test_workspace_titles.WorkspaceTitles.test_never_managed_provider_and_command_use_native_fallback_only \
 		test_remote_links.RemoteLinks.test_disconnect_ends_the_stream_and_starts_nothing_there
 
 # Every tests/test_*.py runs, so a new suite is never left out. A failure

@@ -1326,9 +1326,18 @@ pub(crate) async fn watch(
             let candidate = tokio::time::Instant::now() + interval;
             let deadline =
                 next_tick.map_or(candidate, |at: tokio::time::Instant| at.min(candidate));
+            let deadline = manager
+                .locations
+                .cache
+                .next_deadline()
+                .map(tokio::time::Instant::from_std)
+                .map_or(deadline, |location| {
+                    deadline.min(location.max(tokio::time::Instant::now() + Duration::from_secs(1)))
+                });
             next_tick = Some(deadline);
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {}
+                _ = manager.locations.wake.notified() => {}
                 _ = control.wake.notified() => {
                     // Several pokes in a burst make one pass. A healthy bridge
                     // already coalesces screen changes in the core and event
@@ -1395,6 +1404,11 @@ pub(crate) async fn watch(
         let answers_only = control.answers_only.load(Ordering::SeqCst);
         if let Some(resident) = &manager.resident {
             resident.set_answers_only(answers_only);
+        }
+        if manager.locations.cache.take_dirty() || manager.locations.cache.refresh_due() {
+            // Display metadata gets its own identity-only pass. It must not
+            // manufacture screen observations merely because Git completed.
+            let _ = manager.refresh_location_titles().await;
         }
         if answers_only != last_answers_only {
             // The set of panes to watch changed: look at all of them again.

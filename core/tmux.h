@@ -2721,6 +2721,7 @@ void	 masil_workspace_session_closed(struct session *);
 
 /* masil-agent-name.c */
 const char	*masil_agent_name(int);
+const char	*masil_agent_id(int);
 
 void	start_cfg(void);
 int	load_cfg(const char *, struct client *, struct cmdq_item *,

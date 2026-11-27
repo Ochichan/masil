@@ -58,6 +58,36 @@ class Server:
         try:
             self.run('kill-server', check=False)
         finally:
+            # kill-server can return before the resident finishes its final writes.
+            # Do not remove its private data directory while it is still running.
+            sockets = {str(self.socket), str(self.socket.resolve())}
+            deadline = time.monotonic() + 10
+            while True:
+                processes = subprocess.run(
+                    ['ps', '-axww', '-o', 'pid=,comm='], check=True, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
+                helpers = set()
+                for line in processes.stdout.splitlines():
+                    fields = line.strip().split(None, 1)
+                    if len(fields) == 2 and Path(fields[1]).name == 'masil-agent':
+                        helpers.add(fields[0])
+                processes = subprocess.run(
+                    ['ps', '-axww', '-o', 'pid=,args='], check=True, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
+                active = False
+                for line in processes.stdout.splitlines():
+                    fields = line.split()
+                    # ps args are unquoted. The fixture's socket has no spaces;
+                    # executable identity comes from comm, not parsing argv[0].
+                    if fields and fields[0] in helpers and sockets.intersection(fields[1:]):
+                        active = True
+                        break
+                if not active:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError('private server helpers did not exit: '
+                                         + str(self.socket))
+                time.sleep(.05)
             self.temp.cleanup()
 
 
@@ -94,6 +124,23 @@ def attached(server):
 
 class BasicContracts(unittest.TestCase):
     """Public core contracts that do not need the upstream comparison build."""
+
+    def test_cleanup_waits_for_private_helper_final_write(self):
+        server = Server(MASIL)
+        with server:
+            helper_dir = server.path / "helper's path"
+            helper_dir.mkdir()
+            executable = helper_dir / 'masil-agent'
+            executable.symlink_to(sys.executable)
+            helper = subprocess.Popen(
+                [str(executable), '-c',
+                 'import pathlib,sys,time; time.sleep(.3); '
+                 'pathlib.Path(sys.argv[1]).with_name("final-write").write_text("done")',
+                 str(server.socket.resolve())],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self.addCleanup(helper.communicate, timeout=3)
+        self.assertEqual(helper.wait(timeout=3), 0)
+        self.assertFalse(server.path.exists())
 
     def test_default_inventory_and_prefix(self):
         with Server(MASIL) as server:

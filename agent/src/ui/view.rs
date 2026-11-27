@@ -265,6 +265,7 @@ pub(crate) struct InspectorCache {
 /// One logical inspector entry before wrapping to the current width.
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {
+    Location(crate::managed::location::DisplayContext),
     Banner(String),
     Title(String),
     Heading(String),
@@ -1618,6 +1619,9 @@ impl App {
             entries.push(Entry::Gap);
         }
         entries.push(Entry::Title(row.id.clone()));
+        if let Some(location) = self.locations.get(&row.id) {
+            entries.push(Entry::Location(location.clone()));
+        }
         let activity_tone = if !self.connected || row.is_unavailable() {
             Tone::Muted
         } else {
@@ -1838,6 +1842,9 @@ impl App {
                             .add_modifier(Modifier::BOLD),
                     )
                 })),
+                Entry::Location(location) => {
+                    lines.push(Line::styled(location.render(width), muted))
+                }
                 Entry::Title(text) => lines.extend(wrap(text, width).into_iter().map(|line| {
                     Line::styled(
                         line,
@@ -3036,6 +3043,48 @@ mod tests {
         app.set_native_available(true);
         terminal.draw(|frame| app.draw(frame)).unwrap();
         app
+    }
+
+    #[test]
+    fn location_context_stays_cell_bounded_without_replacing_state_or_actions() {
+        for width in [34u16, 80, 120] {
+            let mut app = App::new(false, Language::English, Theme::Dark);
+            app.managed = true;
+            app.apply_snapshot(snapshot());
+            app.set_connection(true, None);
+            app.set_native_available(true);
+            let id = app.rows[0].id.clone();
+            app.select_id(&id);
+            app.locations.insert(
+                id.clone(),
+                crate::managed::location::DisplayContext {
+                    agent: "builder".into(),
+                    host: "edge".into(),
+                    project: Some("한글프로젝트".repeat(8)),
+                    branch: Some("feature/작업".into()),
+                    cwd: "/remote/긴경로/".repeat(20),
+                },
+            );
+            let entries = app.inspector_entries();
+            let lines = App::format_inspector_entries(
+                &entries,
+                width as usize,
+                Palette::for_theme(Theme::Dark),
+            );
+            let text = lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(text.iter().any(|line| line.starts_with("edge/builder")));
+            assert!(text.iter().any(|line| line.contains("Activity")));
+            assert!(text.iter().all(|line| cell_width(line) <= width as usize));
+            assert_eq!(app.selected_id.as_deref(), Some(id.as_str()));
+        }
     }
 
     #[test]

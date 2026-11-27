@@ -856,6 +856,15 @@ impl Fleet {
                 }
             }
         };
+        super::location::publish_remote(
+            &self.local,
+            agent,
+            &boot,
+            &pane,
+            &generation,
+            &format!("{marker}:{generation}:{lease}"),
+        )
+        .await;
         // A window found may be one another open created a moment ago and
         // is still verifying: it gets the same wait as one created here.
         let verified = tokio::time::timeout(Duration::from_secs(10), async {
