@@ -831,6 +831,89 @@ class ManagedRestore(_ManagedAgents):
             os.close(fd)
         self.assertEqual(len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()), 2)
 
+    def test_interrupted_layout_resume_waits_for_a_close_the_core_has_not_recorded(self):
+        self.interrupted_startup(product=True)
+        # A slow helper keeps the close in the core's queue while resume starts.
+        agent = self.server.text('show-options', '-gv', '@masil-agent').strip()
+        slow = self.server.path / 'slow-agent'
+        slow.write_text(f'#!/bin/sh\nsleep 3\nexec {agent} "$@"\n')
+        slow.chmod(0o755)
+        self.server.run('set-option', '-g', '@masil-agent', str(slow))
+        try:
+            tag = self.server.text('display-message', '-p', '-t', 'main:1', '#{@masil-restore-binding}').strip()
+            layout = self.session_cli('report')['layout']
+            self.server.run('kill-window', '-t', 'main:1')
+            self.assertEqual(self.server.text('display-message', '-p', '#{masil_workspace_closes_pending}').strip(), '1')
+            self.assertFalse(closure_recorded(self.server, 'binding', tag))
+            result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        finally:
+            self.server.run('set-option', '-g', '@masil-agent', agent)
+        self.assertEqual((result['stage'], result['created'], result['resumed']), ('ready', 2, 0), result)
+        self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F', '#{window_index}').split(),
+                         ['0', '5'])
+        self.assertEqual(self.cli('list')['agents'], [])
+
+    def test_interrupted_layout_does_not_bring_back_a_closed_session_after_server_exit(self):
+        saved, _ = self.interrupted_startup(product=True)
+        session = self.server.text('display-message', '-p', '-t', 'main:', '#{session_id}').strip()
+        self.server.run('new-session', '-d', '-s', 'user', '/bin/sh')
+        self.server.run('kill-session', '-t', 'main')
+        wait_for(lambda: closure_recorded(self.server, 'session', session), timeout=5)
+        wait_for(lambda: self.server.text('display-message', '-p', '#{masil_workspace_closes_pending}').strip() == '0',
+                 timeout=5)
+        self.server.run('kill-server', check=False)
+        wait_for(lambda: not server_alive(self.server), timeout=5)
+        subprocess.run([str(MASIL), '-S', str(self.server.socket), 'start-server'],
+                       env=self.env, check=True, capture_output=True, timeout=10)
+        # main:5 was never created; it does not bring main back.
+        restored = self.session_cli('startup')
+        self.assertEqual(restored['stage'], 'empty', restored)
+        self.assertEqual(self.server.run('list-sessions', check=False).stdout, '')
+
+    def test_layout_resume_menu_keeps_every_client_where_it_was(self):
+        import select
+        self.interrupted_startup()
+        self.server.run('set-environment', '-g', 'PATH', self.env['PATH'])
+        self.server.run('new-session', '-d', '-s', 'user', '/bin/sh')
+        self.server.run('new-window', '-d', '-t', 'user:', '/bin/sh')
+        self.server.run('send-keys', '-t', 'user:0', '-l', 'unsent words')
+        wait_for(lambda: 'unsent words' in self.server.text('capture-pane', '-p', '-t', 'user:0'), 4)
+        clients = [start_client(self.server, '-f', '/dev/null', 'attach-session', '-t', target)
+                   for target in ('main:0', 'user:1')]
+        try:
+            wait_for(lambda: len(client_sessions(self.server).splitlines()) == 2)
+            def positions():
+                return dict(line.split('\t', 1) for line in self.server.text(
+                    'list-clients', '-F',
+                    '#{client_name}\t#{client_session}:#{window_index}:#{pane_id}').splitlines())
+            before = positions()
+            main_client = next(name for name, value in before.items() if value.startswith('main:'))
+            master = clients[0][0]
+            output = bytearray()
+            def visible(text):
+                while select.select([master], [], [], 0)[0]:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+                return text.encode() in output
+            self.session_cli('--client', main_client, 'report-menu', '1', check=False)
+            try:
+                wait_for(lambda: visible('Finish layout restore'))
+            except AssertionError as error:
+                visible('')
+                raise AssertionError(output[-3000:].decode(errors='replace')) from error
+            os.write(master, b'l')
+            wait_for(lambda: self.session_cli('report')['layout'] is None, 10)
+            self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F', '#{window_index}').split(),
+                             ['0', '1', '5'])
+            wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 6)
+            self.assertEqual(positions(), before)
+            self.assertIn('unsent words', self.server.text('capture-pane', '-p', '-t', 'user:0'))
+        finally:
+            for master, child in clients:
+                stop_client(master, child)
+
     def test_autosave_captures_every_native_reference_past_the_management_bound(self):
         # Agent management bounds agent panes, not shells: plain shells take
         # the server past 64 panes and every agent stays managed.

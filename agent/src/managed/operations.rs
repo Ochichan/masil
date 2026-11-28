@@ -1830,6 +1830,42 @@ impl Store {
             .collect())
     }
 
+    /// Slots of `digest` bound in a boot whose session a person closed in
+    /// that boot, and every slot bound in each boot.
+    pub(crate) fn workspace_closed_sessions(
+        &self,
+        source: &str,
+        digest: &str,
+    ) -> Result<
+        (
+            std::collections::HashSet<(String, usize)>,
+            std::collections::HashSet<(String, usize)>,
+        ),
+        String,
+    > {
+        let pairs = |query: &str| -> Result<std::collections::HashSet<(String, usize)>, String> {
+            let mut statement = self.conn.prepare(query).map_err(sql)?;
+            statement
+                .query_map(params![source, digest], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+                })
+                .map_err(sql)?
+                .collect::<Result<_, _>>()
+                .map_err(sql)
+        };
+        Ok((
+            pairs(
+                "SELECT DISTINCT b.boot,b.slot FROM workspace_bindings b
+            JOIN workspace_closures c ON c.source=b.source AND c.boot=b.boot
+              AND c.kind='session' AND c.target=b.session_id
+            WHERE b.source=?1 AND b.snapshot=?2",
+            )?,
+            pairs(
+                "SELECT DISTINCT boot,slot FROM workspace_bindings WHERE source=?1 AND snapshot=?2",
+            )?,
+        ))
+    }
+
     /// Slots of `digest` closed in `boot`, bound or not, and the session
     /// each slot bound in `boot` was created in.
     pub(crate) fn workspace_boot_closures(

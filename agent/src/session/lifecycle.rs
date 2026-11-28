@@ -66,6 +66,52 @@ pub(super) fn capture_fence(server: &Server) -> Result<(String, u64), String> {
     Ok((values[0].to_owned(), seq))
 }
 
+/// Whether the core still holds explicit closes it has not recorded, and the
+/// last close sequence it assigned.
+pub(super) fn close_state(server: &Server) -> Result<(bool, u64), String> {
+    let state = masil(
+        server,
+        &[
+            "display-message",
+            "-p",
+            "#{masil_workspace_closes_pending}\u{1f}#{masil_workspace_close_sequence}",
+        ],
+    )?;
+    let values = fields(state.trim_end_matches('\n'), 2).ok_or("invalid workspace close state")?;
+    let pending = match values[0] {
+        "0" => false,
+        "1" => true,
+        // A server started by an older core cannot say; it is not waited for.
+        "" => false,
+        _ => return Err("invalid workspace close state".into()),
+    };
+    let seq = values[1]
+        .parse::<u64>()
+        .map_err(|_| "invalid workspace close sequence")?;
+    Ok((pending, seq))
+}
+
+/// Wait until every close the core has queued is in the store, and return
+/// the close sequence at that point. A close the store has not seen would
+/// make a pane look missing rather than closed. Call it before taking the
+/// storage lock: the helper that records closes needs that lock.
+pub(super) fn settled_closes(server: &Server) -> Result<u64, String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (pending, seq) = close_state(server)?;
+        if !pending {
+            return Ok(seq);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                "closes_pending: workspace closes are still being recorded; retry the layout resume"
+                    .into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Bind every restored pane, not just native slots, to its immutable source.
 /// A close before the next autosave must also exclude that source on restart.
 pub(super) type Binding = (String, i64, String, String, String, String, String);
@@ -190,6 +236,27 @@ pub(super) fn filtered(
     // of its window, restore had just created that window and the person
     // closed it, so none of the window comes back.
     let tagged = store.workspace_closed_tags(&source.server_key, digest)?;
+    // A person closed a session restore made. The slots of that saved
+    // session the boot never created, such as windows an interrupted helper
+    // had not reached, do not come back on their own.
+    let (session_closed, bound) = store.workspace_closed_sessions(&source.server_key, digest)?;
+    let mut unmade = std::collections::HashSet::new();
+    let mut next = 0;
+    for session in &snapshot.sessions {
+        let count: usize = session.windows.iter().map(|w| w.panes.len()).sum();
+        let range = next..next + count;
+        let boots: std::collections::HashSet<&str> = session_closed
+            .iter()
+            .filter(|(_, slot)| range.contains(slot))
+            .map(|(boot, _)| boot.as_str())
+            .collect();
+        unmade.extend(range.clone().filter(|&slot| {
+            boots
+                .iter()
+                .any(|boot| !bound.contains(&((*boot).to_owned(), slot)))
+        }));
+        next += count;
+    }
     let contains =
         |kind: &str, target: &str| closed.contains(&(kind.to_owned(), target.to_owned()));
     let mut slot = 0;
@@ -202,7 +269,8 @@ pub(super) fn filtered(
                     && !contains("pane", &pane.origin)
                     && !contains("linkpane", &format!("{}:{}", window.link, pane.origin))
                     && !slots.contains(&slot)
-                    && !tagged.contains(&slot);
+                    && !tagged.contains(&slot)
+                    && !unmade.contains(&slot);
                 slot += 1;
                 keep
             });

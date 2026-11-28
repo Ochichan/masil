@@ -2459,6 +2459,13 @@ format_cb_masil_workspace_close_sequence(__unused struct format_tree *ft)
 	    (unsigned long long)masil_workspace_close_sequence));
 }
 
+/* True while an explicit workspace close is not yet recorded. */
+static void *
+format_cb_masil_workspace_closes_pending(__unused struct format_tree *ft)
+{
+	return (format_printf("%d", masil_workspace_closes_pending()));
+}
+
 /* Stable identity for a session/window link. */
 static void *
 format_cb_masil_workspace_link_id(struct format_tree *ft)
@@ -4064,6 +4071,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "masil_workspace_close_sequence", FORMAT_TABLE_STRING,
 	  format_cb_masil_workspace_close_sequence
+	},
+	{ "masil_workspace_closes_pending", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_closes_pending
 	},
 	{ "masil_workspace_exiting", FORMAT_TABLE_STRING,
 	  format_cb_masil_workspace_exiting

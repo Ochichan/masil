@@ -219,6 +219,7 @@ pub(super) fn run(
     }
     let _startup_guard = recovery::startup_lock(socket)?
         .ok_or("startup_running: workspace startup or another layout resume is still running")?;
+    let closes = lifecycle::settled_closes(server)?;
     let storage_guard = recovery::storage_lock(socket)?
         .ok_or("workspace storage is busy; retry the layout resume")?;
     let boot = masil(server, &["display-message", "-p", "#{masil_core_boot_id}"])?;
@@ -272,6 +273,13 @@ pub(super) fn run(
         next += count;
     }
     let live = inventory(server)?;
+    // A close after the wait is not in the store yet, and its pane is
+    // already missing from the inventory: it would look never created.
+    if lifecycle::close_state(server)? != (false, closes) {
+        return Err(
+            "closes_pending: a workspace close arrived during the layout resume; retry it".into(),
+        );
+    }
     let before: HashSet<String> = live.iter().map(|p| p.pane.clone()).collect();
     let mut names: HashSet<String> = masil(server, &["list-sessions", "-F", "#{session_name}"])?
         .lines()
