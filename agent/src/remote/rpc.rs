@@ -3727,9 +3727,16 @@ fn literal_keys_call(target: &str, run: Option<&str>, key: &str) -> Vec<String> 
 /// The error code for a failed literal command: whether the text may have
 /// reached the pane decides whether sending it again is safe.
 fn literal_error_code(error: &str) -> &'static str {
+    // `run_blocking_agent` relays the CLI's stderr, which puts
+    // `masil-agent: error[CODE]: ` before the message `classify` reads.
+    let message = error
+        .strip_prefix("masil-agent: error[")
+        .and_then(|rest| rest.split_once("]: "))
+        .map_or(error, |(_, message)| message);
     if error.starts_with("literal_partial:") {
         "literal_partial"
-    } else if crate::managed::failure::classify(error).0 == crate::managed::failure::Class::Unknown
+    } else if crate::managed::failure::classify(message).0
+        == crate::managed::failure::Class::Unknown
     {
         // Any unknown-outcome code, not only `outcome_unknown`: the text
         // may have been typed.
@@ -4164,6 +4171,21 @@ mod tests {
         assert_eq!(literal_error_code("literal_partial: x"), "literal_partial");
         assert_eq!(literal_error_code("outcome_unknown: x"), "outcome_unknown");
         assert_eq!(literal_error_code("identity_mismatch: x"), "prompt_failed");
+        // The CLI's stderr, as `run_blocking_agent` relays it.
+        assert_eq!(
+            literal_error_code("masil-agent: error[wait_timeout]: wait_timeout: no reply"),
+            "outcome_unknown"
+        );
+        assert_eq!(
+            literal_error_code(
+                "masil-agent: error[api_timeout]: store_unavailable: api_timeout: busy"
+            ),
+            "outcome_unknown"
+        );
+        assert_eq!(
+            literal_error_code("masil-agent: error[identity_mismatch]: identity_mismatch: x"),
+            "prompt_failed"
+        );
         for text in ["/model\nopus", "!ls\r", "!ls\tx", "/x\u{1b}[201~"] {
             let error = literal_command_text(text).unwrap_err();
             assert!(error.starts_with("invalid_argument:"), "{text:?}: {error}");
