@@ -3,7 +3,7 @@
 - 기준일: 2026-11-28
 - 기준 브랜치: `feat/agent-workspace`
 - 제품 코드 기준 커밋: `718c2a5`
-- 상태: M-12까지 구현·검증·커밋한 뒤 사용자 요청으로 일시 중단. 2026-11-28 재개 후 M-02, M-01 완료
+- 상태: M-12까지 구현·검증·커밋한 뒤 사용자 요청으로 일시 중단. 2026-11-28 재개 후 M-02, M-01 완료. 2026-11-29 M-13 완료
 
 이 문서는 지금까지 구현한 사용자 기능, 검증 근거, 남은 작업, 다음 작업자가 알아야 할 실행 경계를 정리한다. 이 문서를 작성하면서 제품 구현을 다시 시작하지 않았다. 아래의 재개 순서와 미확정 설계는 다음 구현을 위한 제안이다.
 
@@ -20,7 +20,7 @@
 
 ## 1. 현재 위치
 
-승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-01부터 M-12까지 12개다. M-02와 M-01은 재개 후 2026-11-28에 완료했다. M-13부터 M-44까지 32개는 이 계획의 완료 기준으로 아직 미완료다.
+승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-01부터 M-13까지 13개다. M-02와 M-01은 재개 후 2026-11-28에, M-13은 2026-11-29에 완료했다. M-14부터 M-44까지 31개는 이 계획의 완료 기준으로 아직 미완료다.
 
 미완료가 기존 기능 자체의 부재를 뜻하지는 않는다. 큐, worktree, 파일 diff, 알림, 모바일 연결, 음성 입력 등의 기반은 이미 있다. 이번 계획은 이 기반을 사용자 진입점, 상태 보존, 충돌 처리, 원격 식별자와 연결하고 완료 조건을 검증하는 작업이다. 기능 개수만으로 남은 개발 시간을 산정하지 않는다.
 
@@ -253,7 +253,11 @@ masil-agent session policy
     - held: 목록에 없는 run의 초안 수를 composer chip으로 보이고, sheet에서 "여기로 가져오기"(이 run에 글이 없을 때만)와 확인 후 지우기를 제공한다. 읽을 수 없는 행도 같은 sheet에서 지운다.
     - 검증: `mobile`에서 `npm run typecheck` 통과, `npx vitest run` 85개 통과(1개 skip, 초안 테스트 33개). 적대적 리뷰 지적 7건과 재확인에서 나온 2건(나가 있는 전송이 세션을 붙잡지 않음, 화면에 없는 세션의 저장 실패를 성공으로 보고)을 반영했다.
     - 남은 한계: 실제 기기나 simulator에서 확인하지 않았다. 다른 휴대폰이나 TUI와 초안을 동기화하지 않는다. AgentRow에 boot·generation이 없어 run만 비교한다. 연결이 끊긴 host의 agent 목록이 오래되면 실행 중인 다른 agent의 초안도 held로 보일 수 있다.
-  - 남은 단계: 재시작·저장 실패·충돌·run 교체·unknown delivery fixture를 묶는 완료 확인은 6단계다. 실제 PTY에서 TUI 흐름을 확인하는 테스트와 모바일 기기 확인은 아직 없다.
+  - 2026-11-29 6단계 완료 확인: 재시작, 저장 실패, 충돌, run 교체, 결과 불명 다섯 경우를 TUI와 Android emulator에서 확인했다.
+    - TUI: 로컬 전용 PTY 테스트 `tests/test_composer_drafts.py` 6개가 3회 연속 통과했다. desk를 끝내고 다시 열면 글이 남고 전송·초안 준비 dialog가 같은 글을 본다. store 파일을 읽기 전용으로 바꾸면 "Draft not saved"가 보이고 권한을 되돌린 다음 입력이 저장된다. 두 desk가 같은 초안을 열면 나중에 쓴 쪽에 충돌 안내가 보이고 먼저 저장한 글이 남는다. run을 바꾸면 새 run의 dialog는 비어 있고 팔레트의 "Use held draft of"로만 옮겨진다. "Discard held draft of"는 확인 뒤에만 지운다. 결과 불명은 store 행의 `send_unknown`을 직접 넣어 만들었고, 다시 열면 `agent operation resolve` 안내가 보이며 agent 입력은 늘지 않는다. `tests/`는 `.gitignore` 규칙상 로컬 전용이고 이 테스트는 추적하지 않는 `test_managed_ui.py`에 기대므로 커밋하지 않았다.
+    - 모바일: 격리한 masil server·relay·`remote daemon`과 가짜 codex agent에 release APK를 pairing해 확인했다. 앱을 강제 종료한 뒤 다시 열어도 글이 남았다. 열린 composer 아래에서 DB 행의 revision을 올리면 다음 저장에서 충돌 안내가 보이고 행은 바뀌지 않았다. DB 파일을 읽기 전용으로 바꾸고 앱을 열면 저장 실패가 보였다. daemon을 SIGSTOP한 채 보내면 60초 뒤 결과 불명 안내가 보였고, daemon을 재개하자 밀린 요청이 실제로 agent에 도착했다(`INPUTS:1`). 다시 보내기는 확인 dialog를 띄웠고, 취소하고 앱을 재시작해도 경고가 남았으며 agent 입력은 1회였다. agent를 닫고 다시 시작하면 composer가 비고 보류 초안 chip이 보였다. "여기로 가져오기"는 행을 새 pane·run으로 옮기고 결과 불명 표시를 유지했다. 확인한 재전송이 전달되자 행이 지워졌다. 보류 초안 "지우기"는 확인 뒤에만 지웠다.
+    - 확인 중 고친 것: 보류 초안 sheet의 버튼이 Android navigation bar에 가려졌다. `AgentOptionsSheet`처럼 하단 safe-area inset을 padding에 더해 고쳤고 emulator에서 다시 확인했다. literal 명령의 `literal_error_code`는 CLI stderr의 `masil-agent: error[CODE]: ` 접두 때문에 unknown 분류를 놓쳐 `prompt_failed`를 돌려줬다. 접두를 떼고 분류하도록 고쳤다(모바일은 이미 `error[CODE]`를 읽으므로 동작은 같았다).
+    - 남은 한계: iOS는 확인하지 않았다(이 환경에서 simulator에 입력을 보낼 도구가 없다). 모바일 저장 실패 안내는 native 오류 문장을 그대로 보인다. 읽기 전용 상태에서 열린 DB 연결은 권한이 돌아와도 앱을 다시 열 때까지 저장하지 못한다. TUI 결과 불명은 실제 전송 경로가 아니라 저장 행으로 만들었다. 6.1의 기존 한계(run만 비교, 기기간 동기화 없음, 오래된 목록의 held 표시)는 그대로다.
 
 ### 6.2 모바일 초안과 첨부
 
@@ -281,7 +285,7 @@ masil-agent session policy
 3. TUI 자동 저장·재열기와 buffer 복사를 연결한다. provider TUI 입력은 읽지 않는다. (2026-11-29 구현, 미커밋. 6.1 참고)
 4. enqueue/send receipt와 초안 삭제를 연결한다. 늦은 응답이 더 최신 revision을 지우지 않게 한다. (2026-11-29 TUI 전송 receipt 구현, 미커밋. TUI에는 글을 enqueue하는 입력창이 없어 enqueue 연결은 M-14와 함께 한다.)
 5. 모바일 저장, host 전환, offline 재시작, 첨부 owner, 늦은 음성 결과를 연결한다. (2026-11-29 구현, 미커밋. 6.1 참고)
-6. 재시작·저장 실패·다른 client 충돌·run 교체·unknown delivery fixture를 통과한 뒤 기능을 완료 처리한다.
+6. 재시작·저장 실패·다른 client 충돌·run 교체·unknown delivery fixture를 통과한 뒤 기능을 완료 처리한다. (2026-11-29 TUI PTY와 Android emulator에서 확인하고 완료 처리. 6.1 참고)
 
 주요 파일: [ui/managed.rs](/Users/ochi/Documents/Projects/masil/agent/src/ui/managed.rs), [operations.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/operations.rs), [managed/prompt.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/prompt.rs), [managed/queue.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/queue.rs), [AgentDetailScreen.tsx](/Users/ochi/Documents/Projects/masil/mobile/src/screens/AgentDetailScreen.tsx).
 
@@ -289,7 +293,7 @@ masil-agent session policy
 
 아래는 원래 승인한 기능 카드의 사용자 결과, 실행 단계, 완료 조건을 정리한 목록이다. 모두 아직 미완료다. “현재 기반”은 원래 계획에서 조사한 재사용 후보이며, 기반 존재만으로 해당 기능을 완료 처리하지 않는다. 파일 링크는 현재 존재 여부를 확인했지만, 실제 수정 범위는 착수 시 다시 정해야 한다.
 
-### M-13. 작성 중 프롬프트 자동 보존
+### M-13. 작성 중 프롬프트 자동 보존 (2026-11-29 완료, 6.1 참고)
 
 사용자 결과: 다른 pane으로 이동하거나 Masil을 다시 열어도 작성 중 문장과 첨부가 남는다.
 
@@ -1122,7 +1126,7 @@ env -u LIBRARY_PATH cargo test --locked --manifest-path agent/Cargo.toml managed
 
 - [ ] 현재 branch, HEAD, 작업 트리와 다른 작업자의 변경을 확인한다. 이 문서의 `718c2a5`는 제품 checkpoint이며 영구적인 최신 HEAD를 뜻하지 않는다.
 - [ ] 이번에 재개할 기능 범위를 정하고 해당 카드의 완료 조건을 읽는다. 사용자 중단 요청은 새 재개 요청 전까지 유지한다.
-- [ ] M-01 실제 PTY 메뉴·focus 확인, M-13 전송 경계의 미해결 상태를 확인한다. M-01 interrupted layout과 M-02 discovery-limit은 구현했다.
+- [ ] M-13 초안 모델(6.1)을 M-14·M-16·M-31·M-43이 그대로 쓰는지 확인한다. M-01·M-02·M-13은 완료했다.
 - [ ] 저장 데이터의 소유자, identity, revision, 보관·삭제 조건을 먼저 정한다.
 - [ ] 사용자가 보는 동작과 실패·충돌·unknown 처리까지 같은 구현 범위에 포함한다.
 - [ ] 새 공개 테스트의 추적 여부와 gate 포함 여부를 확인한다.
