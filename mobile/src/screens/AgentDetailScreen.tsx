@@ -359,7 +359,6 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
         target: agent.pane || agent.name,
         run: agent.run,
         text,
-        force_keys: true,
       });
       nudgeSync();
     } catch (e) {

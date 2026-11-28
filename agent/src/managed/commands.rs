@@ -95,7 +95,7 @@ pub(crate) const VERBS: &[Verb] = &[
     },
     Verb {
         name: "send-keys",
-        usage: "masil-agent agent [--socket MASIL_SOCKET] send-keys TARGET KEY...",
+        usage: "masil-agent agent [--socket MASIL_SOCKET] send-keys TARGET [--run RUN] KEY...",
         remote: true,
     },
     Verb {

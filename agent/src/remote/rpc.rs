@@ -555,23 +555,27 @@ async fn dispatch_authenticated(
             .await;
             let allow_raw_slash =
                 text.trim_start().starts_with('/') || text.trim_start().starts_with('!');
+            let run = params["run"].as_str().filter(|s| !s.is_empty());
             if allow_raw_slash {
                 // Human mobile control explicitly allows slash/shell commands directly into live TUI.
-                let pane_id = match resolve_pane_target(socket.as_deref(), &params).await {
-                    Ok(p) => p,
-                    Err(e) => return RpcResponse::err(id, &kind, "prompt_failed", e),
-                };
-                match send_text_and_enter_to_pane(socket.as_deref(), &pane_id, &text, true).await {
-                    Ok(()) => RpcResponse::ok(
+                match send_literal_command(socket.clone(), &target, run, &text).await {
+                    Ok(delivered) => RpcResponse::ok(
                         id,
                         &kind,
-                        json!({"delivered": true, "mode": "direct_human_keys", "pane": pane_id}),
+                        json!({
+                            "delivered": true,
+                            "mode": "direct_human_keys",
+                            "stage": "keys_delivered",
+                            "provider_accepted": false,
+                            "pane": delivered["pane_id"],
+                            "run": delivered["run"],
+                        }),
                     ),
-                    Err(e) => RpcResponse::err(id, &kind, "prompt_failed", e),
+                    Err(e) => RpcResponse::err(id, &kind, literal_error_code(&e), e),
                 }
             } else {
                 let mut args = vec!["prompt".into(), target.clone(), text.clone()];
-                if let Some(run) = params["run"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(run) = run {
                     args.push("--run".into());
                     args.push(run.to_owned());
                 }
@@ -582,23 +586,9 @@ async fn dispatch_authenticated(
                 )
                 .await
                 {
+                    // A failed prompt may have been delivered, so no other
+                    // path sends it again.
                     Ok(val) => RpcResponse::ok(id, &kind, val),
-                    Err(err) if params["force_keys"].as_bool().unwrap_or(false) => {
-                        let pane_id = match resolve_pane_target(socket.as_deref(), &params).await {
-                            Ok(p) => p,
-                            Err(e) => return RpcResponse::err(id, &kind, "prompt_failed", e),
-                        };
-                        match send_text_and_enter_to_pane(socket.as_deref(), &pane_id, &text, true)
-                            .await
-                        {
-                            Ok(()) => RpcResponse::ok(
-                                id,
-                                &kind,
-                                json!({"delivered": true, "mode": "fallback_keys", "pane": pane_id, "note": err}),
-                            ),
-                            Err(e) => RpcResponse::err(id, &kind, "prompt_failed", e),
-                        }
-                    }
                     Err(e) => RpcResponse::err(id, &kind, "prompt_failed", e),
                 }
             }
@@ -3703,6 +3693,81 @@ async fn send_key_sequence_paced(
     send_raw_bytes_to_pane(socket, pane_id, keys.as_bytes()).await
 }
 
+/// The most characters the core sends as one literal key argument.
+const LITERAL_COMMAND_CHARS: usize = 64;
+
+/// A slash or shell command goes to the live TUI as one line of keys.
+fn literal_command_text(text: &str) -> Result<(), String> {
+    if text.chars().any(char::is_control) {
+        return Err(
+            "invalid_argument: a slash or shell command is sent as one line of keys \
+             and cannot contain a newline, tab or other control character"
+                .into(),
+        );
+    }
+    if text.chars().count() > LITERAL_COMMAND_CHARS {
+        return Err(format!(
+            "invalid_argument: a slash or shell command is sent as keys and can be at most \
+             {LITERAL_COMMAND_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
+/// One guarded `send-keys` call, refused when `run` no longer runs there.
+fn literal_keys_call(target: &str, run: Option<&str>, key: &str) -> Vec<String> {
+    let mut args = vec!["send-keys".to_owned(), target.to_owned()];
+    if let Some(run) = run {
+        args.extend(["--run".to_owned(), run.to_owned()]);
+    }
+    args.push(key.to_owned());
+    args
+}
+
+/// The error code for a failed literal command: whether the text may have
+/// reached the pane decides whether sending it again is safe.
+fn literal_error_code(error: &str) -> &'static str {
+    if error.starts_with("literal_partial:") {
+        "literal_partial"
+    } else if crate::managed::failure::classify(error).0 == crate::managed::failure::Class::Unknown
+    {
+        // Any unknown-outcome code, not only `outcome_unknown`: the text
+        // may have been typed.
+        "outcome_unknown"
+    } else {
+        "prompt_failed"
+    }
+}
+
+/// Types `text`, then presses Enter in the run that received it. Both keys
+/// go through the managed identity guard; the receipt is the text's.
+async fn send_literal_command(
+    socket: Option<String>,
+    target: &str,
+    run: Option<&str>,
+    text: &str,
+) -> Result<Value, String> {
+    literal_command_text(text)?;
+    let typed = run_blocking_agent(socket.clone(), literal_keys_call(target, run, text)).await?;
+    let partial = |error: &str| {
+        format!(
+            "literal_partial: the command text was typed and Enter may not have been sent \
+             ({error}); check the pane before sending it again"
+        )
+    };
+    let (Some(pane), Some(typed_run)) = (
+        typed["pane_id"].as_str().filter(|s| !s.is_empty()),
+        typed["run"].as_str().filter(|s| !s.is_empty()),
+    ) else {
+        return Err(partial("the keys receipt names no pane and run"));
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    run_blocking_agent(socket, literal_keys_call(pane, Some(typed_run), "Enter"))
+        .await
+        .map_err(|error| partial(&error))?;
+    Ok(typed)
+}
+
 async fn send_text_and_enter_to_pane(
     socket: Option<&str>,
     pane_id: &str,
@@ -4076,6 +4141,33 @@ mod tests {
         assert_eq!(map_key_token("Down"), "\x1b[B");
         assert_eq!(map_key_token("C-c"), "\x03");
         assert_eq!(map_key_token("y"), "y");
+    }
+
+    #[test]
+    fn literal_commands_name_the_run_and_stay_on_one_line() {
+        assert_eq!(
+            literal_keys_call("%4", Some("run-7"), "/status"),
+            ["send-keys", "%4", "--run", "run-7", "/status"]
+        );
+        assert_eq!(
+            literal_keys_call("agy-4", None, "Enter"),
+            ["send-keys", "agy-4", "Enter"]
+        );
+        assert!(literal_command_text("/model opus").is_ok());
+        assert!(literal_command_text("!ls -la ~/한국어").is_ok());
+        assert!(literal_command_text(&format!("/{}", "가".repeat(63))).is_ok());
+        assert!(
+            literal_command_text(&format!("/{}", "가".repeat(64)))
+                .unwrap_err()
+                .contains("at most 64 characters")
+        );
+        assert_eq!(literal_error_code("literal_partial: x"), "literal_partial");
+        assert_eq!(literal_error_code("outcome_unknown: x"), "outcome_unknown");
+        assert_eq!(literal_error_code("identity_mismatch: x"), "prompt_failed");
+        for text in ["/model\nopus", "!ls\r", "!ls\tx", "/x\u{1b}[201~"] {
+            let error = literal_command_text(text).unwrap_err();
+            assert!(error.starts_with("invalid_argument:"), "{text:?}: {error}");
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use super::{
     answer::{AnswerDialog, Outcome},
+    composer_draft::{Book, Link, Saving, Sent},
     i18n::action_label,
     model::{Action, App, Effect, Language, Observation, Overlay, Theme},
     palette::{self, Palette, PaletteResult},
@@ -150,6 +151,11 @@ enum DialogKind {
     Prompt(Agent),
     Interrupt(Agent),
     Close(Agent),
+    /// Discards a held or unreadable draft at the revision listed.
+    DiscardDraft {
+        id: String,
+        revision: u64,
+    },
     CreatePluginWithAi,
     PluginCommandArgs {
         plugin_id: String,
@@ -164,6 +170,7 @@ impl DialogKind {
     fn agent(&self) -> Option<&Agent> {
         match self {
             Self::Start { .. }
+            | Self::DiscardDraft { .. }
             | Self::CreatePluginWithAi
             | Self::PluginCommandArgs { .. }
             | Self::RenameGroup { .. } => None,
@@ -249,6 +256,8 @@ struct Dialog {
     hits: Vec<(Rect, DialogHit)>,
     hover: Option<DialogHit>,
     pressed: Option<DialogHit>,
+    /// The stored draft this composer keeps its text in (M-13).
+    draft: Option<Link>,
 }
 
 enum DialogResult {
@@ -322,6 +331,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -350,6 +360,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -378,6 +389,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -410,6 +422,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -435,6 +448,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -464,6 +478,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -505,6 +520,33 @@ impl Dialog {
         )
     }
 
+    /// Confirms discarding a stored draft that no listed run owns.
+    fn discard_draft(id: String, revision: u64, owner: Option<&str>, language: Language) -> Self {
+        Self::confirm(
+            language,
+            DialogKind::DiscardDraft { id, revision },
+            match owner {
+                Some(owner) => message(
+                    language,
+                    format!("Discard the held draft of {owner}?"),
+                    format!("{owner}의 보류 초안을 지울까요?"),
+                ),
+                None => word(
+                    language,
+                    "Discard the draft this version cannot read?",
+                    "이 버전이 읽을 수 없는 초안을 지울까요?",
+                )
+                .into(),
+            },
+            word(
+                language,
+                "Its text is removed from this terminal's drafts. Nothing is sent.",
+                "이 터미널의 초안에서 글을 지웁니다. 아무것도 보내지 않습니다.",
+            ),
+            word(language, "Discard", "지우기"),
+        )
+    }
+
     fn create_plugin_with_ai(language: Language) -> Self {
         Self {
             language,
@@ -539,6 +581,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -576,6 +619,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -598,6 +642,7 @@ impl Dialog {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            draft: None,
         }
     }
 
@@ -699,6 +744,9 @@ impl Dialog {
         // A notice is about the last key or paste only.
         if matches!(event, Event::Key(_) | Event::Paste(_)) {
             self.notice = None;
+            if let Some(link) = &mut self.draft {
+                link.edited = Some(Instant::now());
+            }
         }
         match event {
             Event::Key(key) => self.key(key),
@@ -1320,6 +1368,17 @@ enum Work {
     NavigationCatalog(u64, super::workspace_navigator::Catalog),
     GroupsCatalog(super::workspace_grouping::Catalog),
     GroupsSaved(super::workspace_grouping::Saved),
+    /// A composer's draft save finished. `serial` names the composer.
+    DraftSaved {
+        serial: u64,
+        text: String,
+        saving: Saving,
+    },
+    /// A held draft was moved to this agent's run, or was not.
+    DraftAdopted {
+        agent: Box<Agent>,
+        result: Result<crate::managed::composer_drafts::Draft, String>,
+    },
     Inbox(u64, Result<crate::managed::inbox::InboxView, String>),
     AttentionPage(u64, Result<crate::managed::inbox::AttentionPage, String>),
     AttentionFocus(super::attention_navigation::Completion),
@@ -1605,6 +1664,32 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
     if let Err(error) = &groups.state {
         app.notify(error.clone());
     }
+    let book = {
+        let socket = manager.native.socket.clone();
+        let profile = client_view.persistence_profile().map(str::to_owned);
+        Arc::new(
+            tokio::task::spawn_blocking(move || Book::open(socket, profile))
+                .await
+                .map_err(|error| format!("draft store task failed: {error}"))?,
+        )
+    };
+    if let Some(error) = book.error() {
+        let text = crate::managed::failure::human(&error);
+        app.notify(message(
+            app.language,
+            format!("Saved drafts could not be read: {text}"),
+            format!("저장된 초안을 읽지 못했습니다: {text}"),
+        ));
+    } else if !book.damaged().is_empty() {
+        app.notify(
+            word(
+                app.language,
+                "Some saved drafts cannot be read; discard them from the command palette",
+                "읽을 수 없는 저장 초안이 있습니다. 명령 팔레트에서 지우세요",
+            )
+            .into(),
+        );
+    }
     let fleet = Arc::new(Fleet::new(manager)?.with_local_view(local_view));
     let mut fleet_updates = fleet.take_updates();
     // An inbox in another state directory is not the one the server writes.
@@ -1807,6 +1892,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                         owned_pane.as_deref(),
                                         &current_epoch,
                                         &mut dialog,
+                                        &book,
                                         &mut plugin_view,
                                         &mut plugin_catalog,
                                         &mut plugin_fp,
@@ -1908,7 +1994,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             let context = selected_agent(&app, &agents).map(crate::managed::find::agent_label);
                             palette = Some(Palette::new(
                                 app.language,
-                                palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation, &groups),
+                                palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation, &groups, &book),
                                 context,
                             ));
                             let request_id = palette.as_ref().unwrap().request_id;
@@ -1973,7 +2059,12 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             }
                             match outcome {
                                 DialogResult::None => {}
-                                DialogResult::Cancel => dialog = None,
+                                DialogResult::Cancel => {
+                                    // The conflict note said what Esc keeps.
+                                    if let Some(closed) = dialog.take() {
+                                        let _ = close_draft(closed, &book, &mut tasks);
+                                    }
+                                }
                                 DialogResult::Submit => {
                                     // Refused while open: the typed fields stay.
                                     if matches!(&active.kind, DialogKind::PluginCommandArgs { agent: Some(agent), .. }
@@ -1984,7 +2075,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                         active.notice = Some(reason);
                                     } else {
                                         let submitted = dialog.take().expect("active dialog");
-                                        submit_dialog(submitted, &mut groups, fleet.clone(), &mut tasks, &mut app, &current_epoch);
+                                        submit_dialog(submitted, &mut groups, fleet.clone(), &book, &mut tasks, &mut app, &current_epoch);
                                     }
                                 }
                             }
@@ -2226,6 +2317,38 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             groups.catalog(catalog);
                             sync_group_projection(&mut app, &agents, &groups, &mut plugin_view);
                         }
+                        Ok(Work::DraftSaved { serial, text, saving }) => {
+                            let notice = draft_notice(app.language, &saving);
+                            if let Some(active) = dialog.as_mut()
+                                && let Some(link) = active.draft.as_mut().filter(|link| link.serial == serial)
+                            {
+                                let was = link.conflict;
+                                link.settle(&text, &saving);
+                                if link.conflict && !was {
+                                    active.note = format!("{} {}", draft_conflict_text(app.language), active.note);
+                                } else if let Some(notice) = notice {
+                                    active.notice = Some(notice);
+                                }
+                                app.dirty = true;
+                            } else if let Some(notice) = notice {
+                                app.notify(notice);
+                            }
+                        }
+                        Ok(Work::DraftAdopted { agent, result }) => match result {
+                            Ok(_) if dialog.is_none() && answering.is_none() && queueing.is_none()
+                                && changing.is_none() && palette.is_none() && listed(&agent, &agents) => {
+                                dialog = Some(attach_draft(Dialog::prompt(&agent, app.language), &book, &agent));
+                                app.dirty = true;
+                            }
+                            Ok(_) => {
+                                let label = crate::managed::find::agent_label(&agent);
+                                app.notify(message(app.language, format!("Held draft moved to {label}; open its prompt to use it"), format!("보류 초안을 {label}(으)로 옮겼습니다. 프롬프트를 열어 쓰세요")));
+                            }
+                            Err(error) => {
+                                let text = crate::managed::failure::human(&error);
+                                app.notify(message(app.language, format!("Held draft not moved: {text}"), format!("보류 초안을 옮기지 못했습니다: {text}")));
+                            }
+                        },
                         Ok(Work::GroupsSaved(saved)) => {
                             groups.finish(&saved);
                             if let Some(key) = &saved.reveal_key { app.clear_group_reveal(key); }
@@ -2277,7 +2400,14 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                         && agent.is_some()
                                         && let Some(selected) = selected_agent(&app, &agents)
                                     {
-                                        let mut d = Dialog::prompt(selected, app.language);
+                                        // A saved draft of this run is not replaced by plugin text.
+                                        let mut d = if book.bound(selected).is_some() {
+                                            let mut d = Dialog::prompt(selected, app.language);
+                                            d.note = format!("{} {}", word(app.language, "This agent's saved draft stays as it is; this text is not saved.", "이 에이전트의 저장된 초안은 그대로 둡니다. 이 글은 저장하지 않습니다."), d.note);
+                                            d
+                                        } else {
+                                            attach_draft(Dialog::prompt(selected, app.language), &book, selected)
+                                        };
                                         if let Some(f) = d.fields.first_mut() {
                                             f.value = draft;
                                             f.cursor = f.grapheme_count();
@@ -2408,7 +2538,13 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                             && !listed(agent, &agents)
                         {
                             dropped = Some(crate::managed::find::agent_label(agent));
-                            dialog = None;
+                            // Its text stays, held, until adopted or discarded,
+                            // unless another composer had changed that draft.
+                            if let Some(closed) = dialog.take()
+                                && close_draft(closed, &book, &mut tasks)
+                            {
+                                app.notify(word(app.language, "The closed prompt's text was not kept: another composer had changed this agent's draft", "닫힌 프롬프트의 글은 남기지 못했습니다. 다른 입력창이 이 에이전트의 초안을 바꿨습니다").into());
+                            }
                         }
                         if let Some(active) = &answering {
                             // An agent the saved view hides can be answered from
@@ -2462,7 +2598,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         }
                         sync_group_projection(&mut app, &agents, &groups, &mut plugin_view);
                         if let Some(active) = &mut palette {
-                            active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation, &groups)
+                            active.refresh_agents(palette_items(&app, &agents, plugin_catalog.as_ref(), &navigation, &groups, &book)
                                 .into_iter().filter(|item| item.kind == palette::Kind::Agent).collect());
                         }
                         current_epoch = epoch;
@@ -2571,12 +2707,19 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                     app.notify(message(app.language, "An action is pending; try again shortly".into(), "작업을 처리하고 있습니다. 잠시 후 다시 시도하세요".into()));
                     continue;
                 }
-                dispatch_effect(effect, &navigation, &mut groups, &mut dialog, &mut app, &agents, fleet.clone(), &mut tasks, owned_pane.as_deref(), &current_epoch, last_poll_ms);
+                dispatch_effect(effect, &navigation, &mut groups, &mut dialog, &book, &mut app, &agents, fleet.clone(), &mut tasks, owned_pane.as_deref(), &current_epoch, last_poll_ms);
                 app.dirty = true;
+            }
+            if let Some(active) = dialog.as_mut() {
+                autosave_draft(active, &book, &mut tasks, Instant::now());
             }
             client_view.rows_shown(&mut app, view_local_ready, groups.catalog_settled(),
                 groups.anchor_absence_confirmed(client_view.pending_anchor()), view_connecting);
             client_view.tick(&mut app, Instant::now());
+        }
+        // A composer open when the desk ends keeps its text.
+        if let Some(closed) = dialog.take() {
+            flush_draft(closed, &book).await;
         }
         Ok(0)
     }.await;
@@ -2652,6 +2795,7 @@ fn palette_items(
     catalog: Option<&crate::plugin::manifest::PluginCatalog>,
     navigation: &super::navigation_history::Navigation,
     groups: &super::workspace_grouping::Grouping,
+    book: &Book,
 ) -> Vec<palette::Item> {
     // The inbox view selects events, not agents: only its own actions.
     if app.managed && app.inbox.open {
@@ -2961,6 +3105,79 @@ fn palette_items(
             target: palette::Target::Action(action),
         }),
     );
+    items.extend(draft_items(app, agents, book));
+    items
+}
+
+/// Held drafts to adopt into the selected agent or discard, and stored
+/// drafts this version cannot read, to discard.
+fn draft_items(app: &App, agents: &HashMap<String, Agent>, book: &Book) -> Vec<palette::Item> {
+    let language = app.language;
+    let selected = selected_agent(app, agents).filter(|agent| !agent.stale);
+    let free = selected.filter(|agent| book.bound(agent).is_none());
+    let mut items = Vec::new();
+    for draft in book.held(agents.values()) {
+        let owner = draft.owner.label.clone();
+        let preview = super::composer_draft::preview(&draft.body);
+        items.push(palette::Item {
+            kind: palette::Kind::Action,
+            label: message(
+                language,
+                format!("Use held draft of {owner}"),
+                format!("{owner}의 보류 초안 쓰기"),
+            ),
+            detail: preview.clone(),
+            hint: match (selected, free) {
+                (None, _) => word(language, "Select an agent", "에이전트 선택 필요").into(),
+                (Some(_), None) => word(language, "Agent has a draft", "초안 있음").into(),
+                (Some(agent), Some(_)) => message(
+                    language,
+                    format!("Into {}", crate::managed::find::agent_label(agent)),
+                    format!("{}(으)로", crate::managed::find::agent_label(agent)),
+                ),
+            },
+            target: palette::Target::AdoptDraft {
+                id: draft.id.clone(),
+                revision: draft.revision,
+            },
+            enabled: free.is_some(),
+        });
+        items.push(palette::Item {
+            kind: palette::Kind::Action,
+            label: message(
+                language,
+                format!("Discard held draft of {owner}"),
+                format!("{owner}의 보류 초안 지우기"),
+            ),
+            detail: preview,
+            hint: String::new(),
+            target: palette::Target::DiscardDraft {
+                id: draft.id,
+                revision: draft.revision,
+                owner: Some(owner),
+            },
+            enabled: true,
+        });
+    }
+    for damaged in book.damaged() {
+        items.push(palette::Item {
+            kind: palette::Kind::Action,
+            label: word(
+                language,
+                "Discard unreadable draft",
+                "읽을 수 없는 초안 지우기",
+            )
+            .into(),
+            detail: crate::managed::failure::human(&damaged.error).to_owned(),
+            hint: String::new(),
+            target: palette::Target::DiscardDraft {
+                id: damaged.id,
+                revision: damaged.revision,
+                owner: None,
+            },
+            enabled: true,
+        });
+    }
     items
 }
 
@@ -3303,6 +3520,7 @@ fn activate_palette(
     owned_pane: Option<&str>,
     expected_boot: &str,
     dialog: &mut Option<Dialog>,
+    book: &Arc<Book>,
     plugin_view: &mut Option<PluginViewOverlay>,
     plugin_catalog: &mut Option<crate::plugin::manifest::PluginCatalog>,
     plugin_fp: &mut String,
@@ -3424,6 +3642,51 @@ fn activate_palette(
             Vec::new()
         }
         palette::Target::Host { .. } => Vec::new(),
+        palette::Target::AdoptDraft { id, revision } => {
+            match selected_agent(app, agents).filter(|agent| !agent.stale) {
+                None => app.notify(
+                    word(
+                        language,
+                        "Select the agent to give the held draft to",
+                        "보류 초안을 받을 에이전트를 먼저 선택하세요",
+                    )
+                    .into(),
+                ),
+                Some(agent) if book.bound(agent).is_some() => app.notify(
+                    word(
+                        language,
+                        "This agent already has a draft; send or empty it first",
+                        "이 에이전트에 이미 초안이 있습니다. 먼저 보내거나 비우세요",
+                    )
+                    .into(),
+                ),
+                Some(agent) => {
+                    let (book, agent) = (book.clone(), agent.clone());
+                    tasks.spawn_blocking(move || {
+                        let owner = crate::managed::composer_drafts::Owner::for_agent(&agent);
+                        let result = book.adopt(&id, revision, &owner);
+                        Work::DraftAdopted {
+                            agent: Box::new(agent),
+                            result,
+                        }
+                    });
+                }
+            }
+            Vec::new()
+        }
+        palette::Target::DiscardDraft {
+            id,
+            revision,
+            owner,
+        } => {
+            *dialog = Some(Dialog::discard_draft(
+                id,
+                revision,
+                owner.as_deref(),
+                language,
+            ));
+            Vec::new()
+        }
         palette::Target::Action(action) => app.effect_for(action).into_iter().collect(),
         palette::Target::GroupAction {
             key,
@@ -3712,6 +3975,7 @@ fn dispatch_effect(
     navigation: &super::navigation_history::Navigation,
     groups: &mut super::workspace_grouping::Grouping,
     dialog: &mut Option<Dialog>,
+    book: &Book,
     app: &mut App,
     agents: &HashMap<String, Agent>,
     fleet: Arc<Fleet>,
@@ -3818,12 +4082,20 @@ fn dispatch_effect(
         }
         Effect::PrepareDraft => {
             if let Some(agent) = selected_agent(app, agents).filter(|agent| !agent.stale) {
-                *dialog = Some(Dialog::draft(agent, app.language));
+                *dialog = Some(attach_draft(
+                    Dialog::draft(agent, app.language),
+                    book,
+                    agent,
+                ));
             }
         }
         Effect::SendPrompt => {
             if let Some(agent) = selected_agent(app, agents).filter(|agent| !agent.stale) {
-                *dialog = Some(Dialog::prompt(agent, app.language));
+                *dialog = Some(attach_draft(
+                    Dialog::prompt(agent, app.language),
+                    book,
+                    agent,
+                ));
             }
         }
         Effect::InterruptAgent => {
@@ -4351,6 +4623,206 @@ fn open_answers(agent: Agent, value: Value, app: &mut App) -> Option<AnswerDialo
     Some(AnswerDialog::new(language, agent, requests))
 }
 
+/// Ties a composer to its run's stored draft and opens it with that text.
+fn attach_draft(mut dialog: Dialog, book: &Book, agent: &Agent) -> Dialog {
+    let language = dialog.language;
+    if !book.keeps() {
+        dialog.note = format!(
+            "{} {}",
+            dialog.note,
+            word(
+                language,
+                "This terminal keeps no drafts: set MASIL_CLIENT_KEY in it before attaching.",
+                "이 터미널은 초안을 보관하지 않습니다. 붙기 전에 MASIL_CLIENT_KEY를 설정하세요.",
+            )
+        );
+        return dialog;
+    }
+    let stored = book.bound(agent);
+    if let Some(error) = book.error() {
+        let text = crate::managed::failure::human(&error);
+        dialog.note = message(
+            language,
+            format!("Saved drafts could not be read: {text}. {}", dialog.note),
+            format!("저장된 초안을 읽지 못했습니다: {text}. {}", dialog.note),
+        );
+    }
+    if let Some(key) = stored
+        .as_ref()
+        .and_then(|draft| draft.send_unknown.as_deref())
+    {
+        let warning = if key.is_empty() {
+            word(
+                language,
+                "The last send of this draft has an unknown outcome: check the pane before sending it again.",
+                "이 초안의 마지막 전송 결과를 모릅니다. 다시 보내기 전에 pane을 확인하세요.",
+            )
+            .to_owned()
+        } else {
+            message(
+                language,
+                format!(
+                    "The last send of this draft has an unknown outcome: check the pane, then `agent operation resolve {key}`, before sending it again."
+                ),
+                format!(
+                    "이 초안의 마지막 전송 결과를 모릅니다. 다시 보내기 전에 pane을 보고 `agent operation resolve {key}`로 정하세요."
+                ),
+            )
+        };
+        dialog.note = format!("{warning} {}", dialog.note);
+    }
+    if stored.is_none() && !book.damaged().is_empty() {
+        dialog.note = format!(
+            "{} {}",
+            dialog.note,
+            word(
+                language,
+                "Some saved drafts cannot be read; if this one cannot be saved, discard them from the command palette.",
+                "읽을 수 없는 저장 초안이 있습니다. 이 글을 저장하지 못하면 명령 팔레트에서 그 초안을 지우세요.",
+            )
+        );
+    }
+    let link = Link::new(
+        crate::managed::composer_drafts::Owner::for_agent(agent),
+        stored
+            .as_ref()
+            .map(|draft| draft.body.clone())
+            .unwrap_or_default(),
+    );
+    book.open_composer(link.serial, stored.as_ref());
+    if let Some(field) = dialog.fields.first_mut() {
+        field.value = link.saved.clone();
+        field.cursor = field.grapheme_count();
+    }
+    dialog.draft = Some(link);
+    dialog
+}
+
+fn composer_text(fields: &[Field]) -> &str {
+    fields.first().map_or("", |field| field.value.as_str())
+}
+
+/// Starts a save of `text` for a composer.
+fn save_draft(link: &mut Link, text: &str, book: &Arc<Book>, tasks: &mut JoinSet<Work>) {
+    link.in_flight = true;
+    let (book, owner, text, serial) = (
+        book.clone(),
+        link.owner.clone(),
+        text.to_owned(),
+        link.serial,
+    );
+    let order = super::composer_draft::next_serial();
+    tasks.spawn_blocking(move || {
+        let saving = book.save(order, serial, &owner, &text);
+        Work::DraftSaved {
+            serial,
+            text,
+            saving,
+        }
+    });
+}
+
+/// Saves an open composer's text once its last edit has settled.
+fn autosave_draft(dialog: &mut Dialog, book: &Arc<Book>, tasks: &mut JoinSet<Work>, now: Instant) {
+    let text = composer_text(&dialog.fields);
+    if let Some(link) = dialog.draft.as_mut()
+        && link.due(text, now)
+    {
+        let text = text.to_owned();
+        save_draft(link, &text, book, tasks);
+    }
+}
+
+/// Saves what a closing composer has not saved yet. True when it held
+/// text that cannot be saved because another composer changed the draft.
+fn close_draft(dialog: Dialog, book: &Arc<Book>, tasks: &mut JoinSet<Work>) -> bool {
+    let text = composer_text(&dialog.fields).to_owned();
+    let Some(mut link) = dialog.draft else {
+        return false;
+    };
+    if link.unsaved(&text) {
+        save_draft(&mut link, &text, book, tasks);
+    }
+    link.conflict && text != link.saved && !text.trim().is_empty()
+}
+
+/// Saves an open composer's text as the desk ends, waiting a short while.
+async fn flush_draft(dialog: Dialog, book: &Arc<Book>) {
+    let text = composer_text(&dialog.fields).to_owned();
+    if let Some(link) = dialog.draft
+        && link.unsaved(&text)
+    {
+        let book = book.clone();
+        let order = super::composer_draft::next_serial();
+        let save =
+            tokio::task::spawn_blocking(move || book.save(order, link.serial, &link.owner, &text));
+        let _ = tokio::time::timeout(Duration::from_secs(3), save).await;
+    }
+}
+
+/// Saves a submitted composer's text before it is used, so a failed or
+/// unknown send leaves it in the draft. None when the composer keeps no
+/// draft or another composer changed it.
+async fn keep_draft(book: &Arc<Book>, link: Option<&Link>, text: &str) -> Option<Saving> {
+    let link = link.filter(|link| !link.conflict)?;
+    let (book, owner, text, composer) = (
+        book.clone(),
+        link.owner.clone(),
+        text.to_owned(),
+        link.serial,
+    );
+    let order = super::composer_draft::next_serial();
+    tokio::task::spawn_blocking(move || book.save(order, composer, &owner, &text))
+        .await
+        .ok()
+}
+
+/// Adds a failed draft save to an action's receipt or error.
+fn with_draft_failure(
+    language: Language,
+    result: Result<ActionResult, String>,
+    saved: Option<&Saving>,
+) -> Result<ActionResult, String> {
+    let Some(Saving::Failed(error)) = saved else {
+        return result;
+    };
+    let text = crate::managed::failure::human(error);
+    let note = message(
+        language,
+        format!(" The draft was not saved: {text}"),
+        format!(" 초안은 저장하지 못했습니다: {text}"),
+    );
+    match result {
+        Ok(ActionResult::Receipt(receipt)) => Ok(ActionResult::Receipt(receipt + &note)),
+        Err(error) => Err(error + &note),
+        other => other,
+    }
+}
+
+/// What a finished save should tell the person, if anything.
+fn draft_notice(language: Language, saving: &Saving) -> Option<String> {
+    match saving {
+        Saving::Failed(error) => {
+            let text = crate::managed::failure::human(error);
+            Some(message(
+                language,
+                format!("Draft not saved: {text}"),
+                format!("초안을 저장하지 못했습니다: {text}"),
+            ))
+        }
+        Saving::Conflict(_) => Some(draft_conflict_text(language).into()),
+        Saving::Kept { .. } | Saving::Cleared | Saving::Superseded | Saving::Off => None,
+    }
+}
+
+fn draft_conflict_text(language: Language) -> &'static str {
+    word(
+        language,
+        "Another composer changed this agent's draft, so this text is no longer saved. Enter uses this text; Esc closes and keeps the other draft.",
+        "다른 입력창이 이 에이전트의 초안을 바꿔서 이 글은 더 저장하지 않습니다. Enter는 이 글을 쓰고, Esc는 닫고 다른 초안을 남깁니다.",
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_answer(
     agent: Agent,
@@ -4400,11 +4872,13 @@ fn submit_dialog(
     dialog: Dialog,
     groups: &mut super::workspace_grouping::Grouping,
     fleet: Arc<Fleet>,
+    book: &Arc<Book>,
     tasks: &mut JoinSet<Work>,
     app: &mut App,
     current_epoch: &str,
 ) {
     let language = app.language;
+    let link = dialog.draft;
     let values = dialog
         .fields
         .into_iter()
@@ -4516,9 +4990,12 @@ fn submit_dialog(
             let text = values.first().cloned().unwrap_or_default();
             let epoch = current_epoch.to_owned();
             let target = TargetIdentity::for_agent(&agent);
+            let book = book.clone();
             tasks.spawn(async move {
+                // Copying to the buffer is not a send: the draft stays.
+                let saved = keep_draft(&book, link.as_ref(), &text).await;
                 let result = fleet.draft(&agent, &text).await.map(|_| ActionResult::Receipt(message(language, "Draft prepared in tmux buffer masil-agent-draft; it was not pasted or submitted".into(), "tmux 버퍼 masil-agent-draft에 초안을 준비했습니다. 붙여넣거나 전송하지 않았습니다".into())));
-                action_message(epoch, Some(target), result)
+                action_message(epoch, Some(target), with_draft_failure(language, result, saved.as_ref()))
             });
         }
         DialogKind::Prompt(agent) => {
@@ -4527,12 +5004,82 @@ fn submit_dialog(
             let mut target = TargetIdentity::for_agent(&agent);
             app.start_prompt();
             target.prompt = Some(app.prompt_serial);
+            let book = book.clone();
             tasks.spawn(async move {
-                let result = fleet
-                    .prompt(&agent, &text)
-                    .await
-                    .map(|value| ActionResult::Receipt(prompt_receipt(language, &value)));
-                action_message(epoch, Some(target), result)
+                // The draft holds this text until delivery is confirmed.
+                let saved = keep_draft(&book, link.as_ref(), &text).await;
+                let kept = match &saved {
+                    Some(Saving::Kept { id, revision }) => Some((id.clone(), *revision)),
+                    _ => None,
+                };
+                // Marked unknown before it goes, so a desk that quits or
+                // crashes mid-send still warns on its next start.
+                if let Some((id, _)) = &kept {
+                    let (book, id) = (book.clone(), id.clone());
+                    let _ =
+                        tokio::task::spawn_blocking(move || book.set_unknown(&id, Some(""))).await;
+                }
+                let result = fleet.prompt(&agent, &text).await;
+                if let Some((id, revision)) = kept {
+                    let sent = match &result {
+                        Ok(value) => super::composer_draft::sent_stage(
+                            value["stage"].as_str().unwrap_or_default(),
+                        ),
+                        Err(error) if outcome_is_unknown(error) => Sent::Unknown,
+                        Err(_) => Sent::NotDelivered,
+                    };
+                    match sent {
+                        // A newer revision, written while this was sent, stays,
+                        // without the mark this send left on it.
+                        Sent::Delivered => {
+                            let book = book.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if book.discard(&id, revision).is_err() {
+                                    let _ = book.set_unknown(&id, None);
+                                }
+                            })
+                            .await;
+                        }
+                        // Kept in the store, so a restarted desk still warns.
+                        Sent::Unknown => {
+                            let key = match &result {
+                                Ok(value) => value["operation_key"].as_str().map(str::to_owned),
+                                Err(error) => operation_key(error).map(str::to_owned),
+                            }
+                            .unwrap_or_default();
+                            let book = book.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                book.set_unknown(&id, Some(&key))
+                            })
+                            .await;
+                        }
+                        Sent::NotDelivered => {
+                            let book = book.clone();
+                            let _ =
+                                tokio::task::spawn_blocking(move || book.set_unknown(&id, None))
+                                    .await;
+                        }
+                    }
+                }
+                let result =
+                    result.map(|value| ActionResult::Receipt(prompt_receipt(language, &value)));
+                action_message(
+                    epoch,
+                    Some(target),
+                    with_draft_failure(language, result, saved.as_ref()),
+                )
+            });
+        }
+        DialogKind::DiscardDraft { id, revision } => {
+            let epoch = current_epoch.to_owned();
+            let book = book.clone();
+            tasks.spawn_blocking(move || {
+                let result = book.discard(&id, revision).map(|()| {
+                    ActionResult::Receipt(
+                        word(language, "Draft discarded", "초안을 지웠습니다").into(),
+                    )
+                });
+                action_message(epoch, None, result)
             });
         }
         DialogKind::Interrupt(agent) => {

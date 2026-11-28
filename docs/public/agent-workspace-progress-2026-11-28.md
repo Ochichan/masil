@@ -230,6 +230,22 @@ masil-agent session policy
 - 기존 operation store를 확장하고 client profile, endpoint identity, draft 자체 ID, revision, bound run을 명시하는 안이 적합하다. 기존 queue row나 view_preferences를 초안 저장소처럼 재해석하지 않는다.
 - 재시작 전후 모든 agent를 식별하는 일반적인 stable logical ID는 확정되지 않았다. 이름·pane·cwd로 새 run에 자동 연결하지 않는다. 이전 run의 초안은 held 상태로 보여주고 사용자가 명시적으로 복사·선택하는 보수적 설계를 우선 검토한다.
 - 정확한 schema, 보관 한도, 보존 기간, held 초안 UI와 logical identity 연결 규칙은 아직 결정하지 않았다.
+- 2026-11-28 2단계 구현(미커밋, 호출하는 곳 없음): [composer_drafts.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/composer_drafts.rs)와 operation store의 `composer_drafts` feature table로 다음을 정했다.
+  - 소유: TUI가 쓰는 로컬 store에 client profile별로 둔다. 원격 endpoint agent의 초안도 같은 로컬 store에 `endpoint_key`로 구분해 둔다. 한 profile은 `(endpoint_key, run)`마다 초안 하나를 가진다. 초안 ID는 store가 만든 nonce다. profile이 `unstable`이면 저장하지 않고 `client_profile_unstable`을 돌려준다.
+  - bound/held: 저장한 endpoint_key·pane·boot·generation·run 다섯 값이 현재 목록의 agent와 모두 같을 때만 bound다. 이름·cwd·provider는 비교하지 않는다. held 상태는 저장하지 않고 목록과 비교해 정한다. held 초안은 `adopt`로만 새 run에 옮기며, 대상 run에 다른 초안이 있으면 거부한다.
+  - revision: 모든 save·discard·adopt는 composer가 읽은 `(id, revision)`을 CAS로 확인한다. 어긋나면 `draft_conflict`를 돌려주고 아무것도 바꾸지 않는다. 같은 run에 base 없이 두 번째 초안을 만들려 해도 `draft_conflict`다. 내용이 빈 composer를 저장하면 초안을 지운다. 이미 사라진 초안을 비우는 저장은 성공(`Cleared`)이고, 이미 사라진 초안의 discard도 성공이다.
+  - 보존: 기간으로 지우지 않는다. 본문은 보내거나 비우거나 discard할 때까지 남는다(queue의 D8과 같다). 한도는 본문 128 KiB, 첨부 경로 16개(각 4096 byte), profile당 64개·2 MiB, store 전체 256개·8 MiB다. 한도를 넘는 저장은 `draft_quota`로 거부하고 기존 초안을 밀어내지 않는다.
+  - 실패와 miss: `load`는 store 파일이나 table이 없을 때만 빈 목록이다. server socket이 없거나 store를 읽지 못하면 `store_unavailable` 오류다. 행 하나의 column 타입·UTF-8·revision·첨부 JSON이 잘못되면 그 행만 `damaged`로 따로 보고한다. save·adopt는 손상 행을 `draft_damaged`로 거부해 덮어쓰지 않고, discard는 허용한다. 알려진 한계: 외부에서 id를 텍스트가 아닌 값으로 바꾼 행은 id로 discard할 수 없다. Masil은 이런 행을 쓰지 않는다.
+  - 2026-11-29 추가: 마지막 전송 결과를 모르는 초안은 `send_unknown` column에 operation key(없으면 빈 문자열)를 남긴다. 텍스트가 아니므로 revision을 올리지 않고, 그 사이 글을 고쳤어도 id로 기록한다. TUI는 보내기 직전에 빈 표시를 먼저 쓰므로, 전송 도중 desk가 끝나거나 죽어도 다음 시작에 경고가 남는다. 전달 확인이면 초안을 지우고(더 새 revision이 남으면 표시만 지운다), 미전달 확인이면 표시를 지운다. 다른 run으로 adopt해도 표시는 유지한다. 이전 run이 이미 받았을 수 있기 때문이다.
+  - 2026-11-29 3·4단계 구현(미커밋): [ui/composer_draft.rs](/Users/ochi/Documents/Projects/masil/agent/src/ui/composer_draft.rs)와 [ui/managed.rs](/Users/ochi/Documents/Projects/masil/agent/src/ui/managed.rs)에서 다음을 연결했다.
+    - TUI의 프롬프트 전송 dialog와 초안 준비(tmux buffer) dialog는 같은 run의 초안 하나를 공유한다. 각 dialog는 열 때 읽은 `(id, revision)`을 Book에 등록하고, 저장은 desk의 최신 사본이 아니라 그 revision으로 CAS를 건다. 그래서 같은 desk의 두 dialog도 서로 덮어쓰지 않는다. 열 때 저장된 글을 채우고, 마지막 입력 0.7초 뒤(desk의 1초 poll 주기에 맞춰 늦으면 2초 안팎), Esc로 닫을 때, agent가 목록에서 빠져 dialog가 닫힐 때, desk가 끝날 때(최대 3초 대기) 저장한다. 저장소 호출은 blocking thread에서 하나씩 돌고, 요청 순서 번호보다 오래된 저장은 쓰지 않는다.
+    - 프롬프트 전송은 보낼 글을 먼저 저장하고, receipt가 `delivered`·`native_accepted`·`user_confirmed_delivered`일 때만 그 revision으로 지운다. `not_delivered`나 일반 실패는 초안을 남긴다. 결과 불명은 초안을 남기고 `send_unknown`을 기록하며, 다음에 열면 note에 `agent operation resolve KEY` 안내를 보인다. 자동 재전송은 없다. buffer 복사는 전송이 아니므로 초안을 남긴다.
+    - 다른 입력창이 바꾼 초안에 저장하려 하면(`draft_conflict`) 이 dialog는 더 저장하지 않고 note에 이를 알린다. Enter는 이 글을 쓰고 Esc는 닫으며 다른 초안을 남긴다. 저장 실패는 dialog notice나 toast로 보이고, 실패한 글은 다음 입력이나 닫을 때 다시 저장한다(실패 직후 반복 재시도는 하지 않는다). 충돌 상태 dialog가 agent 이탈로 닫히면 글을 남기지 못했다고 toast로 알린다. desk 종료 때는 알릴 화면이 없다. 고정 client profile이 없는 터미널은 note에 MASIL_CLIENT_KEY 안내를 보이고 저장하지 않는다.
+    - held 초안은 명령 팔레트의 "보류 초안 쓰기"(선택한 agent로 adopt 후 전송 dialog 열기)와 "보류 초안 지우기"(확인 dialog)로만 다룬다. 읽을 수 없는 행은 "읽을 수 없는 초안 지우기"로 지운다. 플러그인 명령이 채운 글은 같은 run에 저장된 초안이 있으면 저장하지 않는다.
+    - 1단계 보정: literal 명령의 실패 코드는 `failure::classify`의 unknown 분류 전체(`wait_timeout`, `api_timeout` 등)를 `outcome_unknown`으로 돌려준다.
+    - 검증: `cargo test --locked --manifest-path agent/Cargo.toml` 1079개 통과(UI 초안 테스트 7개 포함), `test_managed_agents` 27개 통과(1개 skip). 적대적 리뷰 지적 9건 중 8건을 반영했다. 로컬 clippy 1.96은 이번 hunk 밖의 기존 코드에서 30건을 보고한다.
+    - 남은 한계: `send-keys --run`은 run만 비교하고 boot·generation은 비교하지 않는다. run ID가 boot를 넘어 유일한지는 확인하지 않았다.
+  - 남은 단계: 모바일은 5단계, 재시작·저장 실패·충돌·run 교체·unknown delivery fixture를 묶는 완료 확인은 6단계다. 실제 PTY에서 TUI 흐름을 확인하는 테스트는 아직 없다.
 
 ### 6.2 모바일 초안과 첨부
 
@@ -246,15 +262,16 @@ masil-agent session policy
 1. 일반 prompt 요청 실패 시 `force_keys`가 켜져 있으면 raw key 전송으로 다시 시도하는 경로가 있다. 이미 전달됐는지 불명인 경우에도 다른 경로로 다시 보낼 수 있으므로, 결과 불명 상태의 자동 fallback을 제거해야 한다.
 2. `/` 또는 `!`로 시작하는 명령은 별도의 raw text+Enter 경로로 들어간다. 이 경로에도 caller가 선택한 run과 현재 boot/generation을 전달하고 검증해야 한다.
 3. 기존 `Manager::keys`와 endpoint의 expected identity 검사가 재사용 지점이다. 현재 local `send-keys` CLI를 호출하는 것만으로는 모바일 caller의 과거 run을 검증하지 못한다.
+   - 2026-11-28 1단계 구현(미커밋): 1번 fallback을 제거했다. 2번 literal 경로는 `send-keys TARGET --run RUN TEXT` 뒤 첫 receipt의 pane·run으로 `Enter`를 보내 `Manager::keys`의 identity guard를 거친다. 새 제약은 한 줄, 64자 이하다(core literal key 한도). 실패 코드는 `prompt_failed`, `outcome_unknown`(text 전달 불명), `literal_partial`(text 입력 후 Enter 불명)로 나눈다. 모바일은 아직 모든 오류에서 초안을 남기므로 `literal_partial`·`outcome_unknown` 뒤 재전송 안내는 후속 작업이다.
 4. `keys_delivered`는 키 전달 결과다. provider가 prompt를 수락하거나 작업을 완료했다는 의미로 바꾸지 않는다.
 5. queue 추가는 기존 전송 receipt와 같은 수준의 idempotent operation 계약이 아니다. enqueue timeout에서 초안을 지우거나 자동 enqueue를 반복하기 전에 추가 결과를 식별할 계약이 필요하다.
 
 ### 6.4 M-13에서 권장하는 작은 구현 단위
 
 1. 원격 전송 fallback과 literal control의 identity·불명 결과 경계를 먼저 보정하고 회귀 테스트를 추가한다.
-2. 초안 owner/schema/revision과 save/load/conflict/held 상태를 정한다. 저장 실패는 cache miss와 구별한다.
-3. TUI 자동 저장·재열기와 buffer 복사를 연결한다. provider TUI 입력은 읽지 않는다.
-4. enqueue/send receipt와 초안 삭제를 연결한다. 늦은 응답이 더 최신 revision을 지우지 않게 한다.
+2. 초안 owner/schema/revision과 save/load/conflict/held 상태를 정한다. 저장 실패는 cache miss와 구별한다. (2026-11-28 구현, 미커밋. 6.1 참고)
+3. TUI 자동 저장·재열기와 buffer 복사를 연결한다. provider TUI 입력은 읽지 않는다. (2026-11-29 구현, 미커밋. 6.1 참고)
+4. enqueue/send receipt와 초안 삭제를 연결한다. 늦은 응답이 더 최신 revision을 지우지 않게 한다. (2026-11-29 TUI 전송 receipt 구현, 미커밋. TUI에는 글을 enqueue하는 입력창이 없어 enqueue 연결은 M-14와 함께 한다.)
 5. 모바일 저장, host 전환, offline 재시작, 첨부 owner, 늦은 음성 결과를 연결한다.
 6. 재시작·저장 실패·다른 client 충돌·run 교체·unknown delivery fixture를 통과한 뒤 기능을 완료 처리한다.
 

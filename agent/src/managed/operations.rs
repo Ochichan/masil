@@ -124,6 +124,7 @@ const FEATURES: &[(&str, &str)] = &[
     ("permission_audit_log", PERMISSION_AUDIT_LOG_SCHEMA),
     ("arenas", ARENAS_SCHEMA),
     ("dvr_turns", DVR_TURNS_SCHEMA),
+    ("composer_drafts", COMPOSER_DRAFTS_SCHEMA),
 ];
 
 /// Phase 1A: deterministic per-turn audit reports & top risk-ranked hunks.
@@ -387,6 +388,143 @@ pub enum ViewChange {
     View(Option<String>),
     #[cfg(test)]
     Ui(String),
+}
+
+/// M-13: what a person writes in a Masil composer, per terminal client
+/// profile and agent run (`composer_drafts`). A body stays until the person
+/// sends, empties or discards it, as queue bodies do (D8); past the quota a
+/// save is refused, and no draft is dropped to make room.
+const COMPOSER_DRAFTS_SCHEMA: &str = "
+CREATE TABLE composer_drafts (
+  id TEXT PRIMARY KEY NOT NULL,
+  profile TEXT NOT NULL,
+  endpoint_key TEXT NOT NULL,
+  pane TEXT NOT NULL,
+  boot TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  run TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  label TEXT NOT NULL,
+  body TEXT NOT NULL,
+  attachments TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL,
+  send_unknown TEXT,
+  UNIQUE (profile, endpoint_key, run)
+);
+";
+/// Drafts and bytes of bodies and attachments one profile keeps, and all
+/// profiles together.
+const DRAFTS_PROFILE_ITEMS: i64 = 64;
+const DRAFTS_PROFILE_BYTES: i64 = 2 << 20;
+const DRAFTS_ITEMS: i64 = 256;
+const DRAFTS_BYTES: i64 = 8 << 20;
+const DRAFT_TAKEN: &str = "draft_conflict: another composer already keeps a draft for this agent; reload it before saving";
+const DRAFT_GONE: &str =
+    "draft_conflict: the draft was sent or discarded in another composer; nothing was saved";
+const DRAFT_CHANGED: &str =
+    "draft_conflict: the draft changed in another composer; reload it first";
+const DRAFT_MOVED: &str =
+    "draft_conflict: the draft belongs to another agent run; nothing was saved";
+
+const DRAFT_COLUMNS: &str = "id, endpoint_key, pane, boot, generation, run, provider, label, body, attachments, revision, created_ms, updated_ms, send_unknown";
+
+/// A draft row read without trusting its column types: its ID and
+/// revision as far as they read, and the draft or why it cannot be read.
+struct StoredDraft {
+    id: String,
+    revision: u64,
+    draft: Result<super::composer_drafts::Draft, String>,
+}
+
+/// Reads one row of `DRAFT_COLUMNS`; a column of the wrong type or a value
+/// `composer_drafts::check` refuses makes only this row unreadable.
+fn stored_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDraft> {
+    use super::composer_drafts::{Draft, Owner, check};
+    use rusqlite::types::ValueRef;
+    const NAMES: [&str; 14] = [
+        "ID",
+        "endpoint key",
+        "pane",
+        "boot",
+        "generation",
+        "run",
+        "provider",
+        "label",
+        "body",
+        "attachments",
+        "revision",
+        "created time",
+        "updated time",
+        "send mark",
+    ];
+    let text = |index: usize| -> rusqlite::Result<Result<String, String>> {
+        Ok(match row.get_ref(index)? {
+            ValueRef::Text(bytes) => String::from_utf8(bytes.to_vec())
+                .map_err(|_| format!("its {} is not UTF-8", NAMES[index])),
+            _ => Err(format!("its {} is not text", NAMES[index])),
+        })
+    };
+    let integer = |index: usize| -> rusqlite::Result<Result<i64, String>> {
+        Ok(match row.get_ref(index)? {
+            ValueRef::Integer(value) => Ok(value),
+            _ => Err(format!("its {} is not an integer", NAMES[index])),
+        })
+    };
+    let id = match row.get_ref(0)? {
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        _ => String::new(),
+    };
+    let texts = (0..10).map(text).collect::<rusqlite::Result<Vec<_>>>()?;
+    let (revision, created, updated) = (integer(10)?, integer(11)?, integer(12)?);
+    let send_unknown = match row.get_ref(13)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(_) => text(13)?.map(Some),
+        _ => Err(format!("its {} is not text", NAMES[13])),
+    };
+    let stored_revision = revision.clone().map_or(0, |revision| revision as u64);
+    let draft = (|| {
+        let mut texts = texts.into_iter();
+        let mut next = || texts.next().expect("ten text columns");
+        let id = next()?;
+        let owner = Owner {
+            endpoint_key: next()?,
+            pane: next()?,
+            boot: next()?,
+            generation: next()?,
+            run: next()?,
+            provider: next()?,
+            label: next()?,
+        };
+        let body = next()?;
+        let attachments: Vec<String> = serde_json::from_str(&next()?)
+            .map_err(|error| format!("its attachments are not a list of paths: {error}"))?;
+        let revision = revision?;
+        if !(1..i64::MAX).contains(&revision) {
+            return Err("its revision is out of range".to_owned());
+        }
+        check(&owner, &body, &attachments)?;
+        let send_unknown = send_unknown?;
+        if let Some(key) = &send_unknown {
+            super::composer_drafts::check_send_mark(key)?;
+        }
+        Ok(Draft {
+            id,
+            owner,
+            body,
+            attachments,
+            revision: revision as u64,
+            created_ms: created?.max(0) as u64,
+            updated_ms: updated?.max(0) as u64,
+            send_unknown,
+        })
+    })();
+    Ok(StoredDraft {
+        id,
+        revision: stored_revision,
+        draft,
+    })
 }
 
 /// A restore plan unused this long is dropped.
@@ -3136,7 +3274,36 @@ impl Store {
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             return Ok(None);
         };
-        super::store::validate_private_metadata(&metadata, "operation store")?;
+        Self::readonly_at(path, &metadata)
+    }
+
+    /// Like `readonly`, but only a store directory or file that does not
+    /// exist reads as no store. Any other failure, and a server socket that
+    /// is gone, is an error.
+    fn readonly_strict(socket: &Path) -> Result<Option<Self>, String> {
+        fn found<T>(result: std::io::Result<T>, what: &str) -> Result<Option<T>, String> {
+            match result {
+                Ok(value) => Ok(Some(value)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(format!("{what}: {error}")),
+            }
+        }
+        let socket = socket
+            .canonicalize()
+            .map_err(|error| format!("server socket {}: {error}", socket.display()))?;
+        let directory = state_base()?.join("masil/operations");
+        let Some(directory) = found(directory.canonicalize(), "operation store directory")? else {
+            return Ok(None);
+        };
+        let path = directory.join(store_name(&socket));
+        let Some(metadata) = found(fs::symlink_metadata(&path), "operation store")? else {
+            return Ok(None);
+        };
+        Self::readonly_at(path, &metadata)
+    }
+
+    fn readonly_at(path: PathBuf, metadata: &fs::Metadata) -> Result<Option<Self>, String> {
+        super::store::validate_private_metadata(metadata, "operation store")?;
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -3291,6 +3458,356 @@ impl Store {
             [VIEW_PREFERENCES_MAX],
         )
         .map_err(sql)?;
+        Ok(())
+    }
+
+    // Composer drafts (M-13).
+
+    /// One profile's drafts, read without creating or changing anything.
+    /// No store file or no table reads as no drafts; a store that cannot be
+    /// read, or a server socket that is gone, is an error.
+    pub fn composer_drafts_readonly(
+        socket: &Path,
+        profile: &str,
+    ) -> Result<super::composer_drafts::Drafts, String> {
+        Self::composer_drafts_in(Self::readonly_strict(socket)?, profile)
+    }
+
+    fn composer_drafts_in(
+        store: Option<Self>,
+        profile: &str,
+    ) -> Result<super::composer_drafts::Drafts, String> {
+        let Some(store) = store else {
+            return Ok(Default::default());
+        };
+        let table: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'composer_drafts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !table {
+            return Ok(Default::default());
+        }
+        store.composer_drafts(profile)
+    }
+
+    /// One profile's drafts, oldest first. A row this reader cannot read is
+    /// reported apart and left as it is.
+    pub fn composer_drafts(&self, profile: &str) -> Result<super::composer_drafts::Drafts, String> {
+        use super::composer_drafts::{Damaged, Drafts};
+        let mut statement = self
+            .conn
+            .prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE profile = ?1 ORDER BY created_ms, id"
+            ))
+            .map_err(sql)?;
+        let rows = statement.query_map([profile], stored_draft).map_err(sql)?;
+        let mut drafts = Drafts::default();
+        for row in rows {
+            let stored = row.map_err(sql)?;
+            match stored.draft {
+                Ok(draft) => drafts.drafts.push(draft),
+                Err(error) => drafts.damaged.push(Damaged {
+                    id: stored.id,
+                    revision: stored.revision,
+                    error,
+                }),
+            }
+        }
+        Ok(drafts)
+    }
+
+    /// Saves what a composer holds for `owner`'s run. With no `base` it
+    /// creates the run's draft; with one it replaces that draft at the
+    /// revision the composer read. An empty composer removes its draft.
+    pub fn save_composer_draft(
+        &mut self,
+        profile: &str,
+        owner: &super::composer_drafts::Owner,
+        base: Option<super::composer_drafts::Base<'_>>,
+        body: &str,
+        attachments: &[String],
+        now: u64,
+    ) -> Result<super::composer_drafts::Saved, String> {
+        use super::composer_drafts::{Saved, check, is_empty};
+        check(owner, body, attachments)?;
+        let encoded = serde_json::to_string(attachments).map_err(|error| error.to_string())?;
+        let bytes = body.len() + encoded.len();
+        let empty = is_empty(body, attachments);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        let saved = match base {
+            None => {
+                let taken: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM composer_drafts WHERE profile = ?1 AND endpoint_key = ?2 AND run = ?3",
+                        params![profile, owner.endpoint_key, owner.run],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql)?;
+                if taken.is_some() {
+                    return Err(DRAFT_TAKEN.into());
+                }
+                if empty {
+                    return Ok(Saved::Cleared);
+                }
+                Self::draft_quota_in(&tx, profile, None, bytes)?;
+                let id = super::nonce()?;
+                tx.execute(
+                    "INSERT INTO composer_drafts (id, profile, endpoint_key, pane, boot, generation,
+                       run, provider, label, body, attachments, revision, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)",
+                    params![
+                        id,
+                        profile,
+                        owner.endpoint_key,
+                        owner.pane,
+                        owner.boot,
+                        owner.generation,
+                        owner.run,
+                        owner.provider,
+                        owner.label,
+                        body,
+                        encoded,
+                        now as i64
+                    ],
+                )
+                .map_err(sql)?;
+                Saved::Kept { id, revision: 1 }
+            }
+            Some(base) => {
+                let Some(stored) = Self::draft_at_in(&tx, profile, base)? else {
+                    // Sent or discarded elsewhere: an empty composer wanted
+                    // exactly that.
+                    return if empty {
+                        Ok(Saved::Cleared)
+                    } else {
+                        Err(DRAFT_GONE.into())
+                    };
+                };
+                if !stored.owner.same_run(owner) {
+                    return Err(DRAFT_MOVED.into());
+                }
+                let revision = stored.revision + 1;
+                if empty {
+                    tx.execute("DELETE FROM composer_drafts WHERE id = ?1", [base.id])
+                        .map_err(sql)?;
+                    Saved::Cleared
+                } else {
+                    Self::draft_quota_in(&tx, profile, Some(base.id), bytes)?;
+                    tx.execute(
+                        "UPDATE composer_drafts SET body = ?2, attachments = ?3, provider = ?4,
+                           label = ?5, revision = ?6, updated_ms = ?7
+                         WHERE id = ?1",
+                        params![
+                            base.id,
+                            body,
+                            encoded,
+                            owner.provider,
+                            owner.label,
+                            revision as i64,
+                            now as i64
+                        ],
+                    )
+                    .map_err(sql)?;
+                    Saved::Kept {
+                        id: base.id.to_owned(),
+                        revision,
+                    }
+                }
+            }
+        };
+        tx.commit().map_err(sql)?;
+        Ok(saved)
+    }
+
+    /// Removes a draft at the revision the caller read, readable or not;
+    /// one already gone is not an error.
+    pub fn discard_composer_draft(
+        &mut self,
+        profile: &str,
+        base: super::composer_drafts::Base<'_>,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        let stored = tx
+            .query_row(
+                &format!(
+                    "SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE id = ?1 AND profile = ?2"
+                ),
+                params![base.id, profile],
+                stored_draft,
+            )
+            .optional()
+            .map_err(sql)?;
+        match stored {
+            None => return Ok(()),
+            Some(stored) if stored.revision == base.revision => {
+                tx.execute("DELETE FROM composer_drafts WHERE id = ?1", [base.id])
+                    .map_err(sql)?;
+            }
+            Some(_) => return Err(DRAFT_CHANGED.into()),
+        }
+        tx.commit().map_err(sql)
+    }
+
+    /// Records that the last send of a draft has an unknown outcome
+    /// (`Some`, holding its operation key or nothing), or clears that
+    /// record. It is not text, so the revision stays and a composer that
+    /// changed the text since still gets the record. A draft already gone
+    /// is not an error.
+    pub fn mark_composer_draft_send(
+        &mut self,
+        profile: &str,
+        id: &str,
+        unknown: Option<&str>,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        tx.execute(
+            "UPDATE composer_drafts SET send_unknown = ?3 WHERE id = ?1 AND profile = ?2",
+            params![id, profile, unknown],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)
+    }
+
+    /// Moves a held draft to `owner`'s run when that run has no other
+    /// draft. Adopting a draft into its own run changes nothing.
+    pub fn adopt_composer_draft(
+        &mut self,
+        profile: &str,
+        base: super::composer_drafts::Base<'_>,
+        owner: &super::composer_drafts::Owner,
+        now: u64,
+    ) -> Result<super::composer_drafts::Saved, String> {
+        use super::composer_drafts::Saved;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        let stored = Self::draft_at_in(&tx, profile, base)?.ok_or(DRAFT_GONE)?;
+        if stored.owner.same_run(owner) {
+            return Ok(Saved::Kept {
+                id: stored.id,
+                revision: stored.revision,
+            });
+        }
+        let taken: Option<String> = tx
+            .query_row(
+                "SELECT id FROM composer_drafts
+                 WHERE profile = ?1 AND endpoint_key = ?2 AND run = ?3 AND id != ?4",
+                params![profile, owner.endpoint_key, owner.run, base.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        if taken.is_some() {
+            return Err("draft_conflict: this agent already has a draft; send or discard it before adopting another".into());
+        }
+        let revision = stored.revision + 1;
+        tx.execute(
+            "UPDATE composer_drafts SET endpoint_key = ?2, pane = ?3, boot = ?4, generation = ?5,
+               run = ?6, provider = ?7, label = ?8, revision = ?9, updated_ms = ?10
+             WHERE id = ?1",
+            params![
+                base.id,
+                owner.endpoint_key,
+                owner.pane,
+                owner.boot,
+                owner.generation,
+                owner.run,
+                owner.provider,
+                owner.label,
+                revision as i64,
+                now as i64
+            ],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(Saved::Kept {
+            id: base.id.to_owned(),
+            revision,
+        })
+    }
+
+    /// The draft `base` names when it is still at that revision; None when
+    /// it no longer exists. A row this reader cannot read is refused, so no
+    /// write replaces what a newer writer stored.
+    fn draft_at_in(
+        tx: &rusqlite::Transaction<'_>,
+        profile: &str,
+        base: super::composer_drafts::Base<'_>,
+    ) -> Result<Option<super::composer_drafts::Draft>, String> {
+        let stored = tx
+            .query_row(
+                &format!(
+                    "SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE id = ?1 AND profile = ?2"
+                ),
+                params![base.id, profile],
+                stored_draft,
+            )
+            .optional()
+            .map_err(sql)?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        if stored.revision != base.revision {
+            return Err(DRAFT_CHANGED.into());
+        }
+        stored.draft.map(Some).map_err(|error| {
+            format!(
+                "draft_damaged: this version of masil cannot read the stored draft ({error}); discard it to write a new one"
+            )
+        })
+    }
+
+    /// Refuses a draft of `bytes` that would pass the profile's or the
+    /// store's quota; `except` is the draft it replaces.
+    fn draft_quota_in(
+        tx: &rusqlite::Transaction<'_>,
+        profile: &str,
+        except: Option<&str>,
+        bytes: usize,
+    ) -> Result<(), String> {
+        let usage = |profile: Option<&str>| -> Result<(i64, i64), String> {
+            tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB)) + length(CAST(attachments AS BLOB))), 0)
+                 FROM composer_drafts WHERE (?1 IS NULL OR profile = ?1) AND id IS NOT ?2",
+                params![profile, except],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql)
+        };
+        let bytes = bytes as i64;
+        let (items, used) = usage(Some(profile))?;
+        if items + 1 > DRAFTS_PROFILE_ITEMS || used + bytes > DRAFTS_PROFILE_BYTES {
+            return Err(format!(
+                "draft_quota: this terminal keeps at most {DRAFTS_PROFILE_ITEMS} drafts and {} MiB of draft text; discard held drafts to save this one",
+                DRAFTS_PROFILE_BYTES >> 20
+            ));
+        }
+        let (items, used) = usage(None)?;
+        if items + 1 > DRAFTS_ITEMS || used + bytes > DRAFTS_BYTES {
+            return Err(format!(
+                "draft_quota: all terminals together keep at most {DRAFTS_ITEMS} drafts and {} MiB of draft text; discard held drafts to save this one",
+                DRAFTS_BYTES >> 20
+            ));
+        }
         Ok(())
     }
 
@@ -8573,6 +9090,7 @@ mod tests {
                 "cache_warmth",
                 "circuit_breakers",
                 "collision_snapshots",
+                "composer_drafts",
                 "dvr_turns",
                 "extensions",
                 "focus_shield",
@@ -8709,6 +9227,7 @@ mod tests {
                 "cache_warmth",
                 "circuit_breakers",
                 "collision_snapshots",
+                "composer_drafts",
                 "dvr_turns",
                 "extensions",
                 "focus_shield",
@@ -8876,6 +9395,367 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn draft_owner(run: &str) -> super::super::composer_drafts::Owner {
+        super::super::composer_drafts::Owner {
+            endpoint_key: "local".into(),
+            pane: "%4".into(),
+            boot: "b1".into(),
+            generation: "1".into(),
+            run: run.into(),
+            provider: "codex".into(),
+            label: "builder".into(),
+        }
+    }
+
+    fn kept(saved: super::super::composer_drafts::Saved) -> (String, u64) {
+        match saved {
+            super::super::composer_drafts::Saved::Kept { id, revision } => (id, revision),
+            other => panic!("expected a kept draft, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn composer_drafts_refuse_stale_writes_and_hold_text_across_runs() {
+        use super::super::composer_drafts::{Base, Drafts, Saved};
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let profile = "0123456789abcdef";
+        let other = "fedcba9876543210";
+        let owner = draft_owner("run-1");
+        assert_eq!(store.composer_drafts(profile).unwrap(), Drafts::default());
+        assert_eq!(
+            store
+                .save_composer_draft(profile, &owner, None, " \n", &[], 1)
+                .unwrap(),
+            Saved::Cleared
+        );
+        let (id, revision) = kept(
+            store
+                .save_composer_draft(profile, &owner, None, "첫 줄", &["/tmp/a.png".into()], 2)
+                .unwrap(),
+        );
+        assert_eq!(revision, 1);
+        // A second composer that opened without this draft cannot add another.
+        let taken = store
+            .save_composer_draft(profile, &owner, None, "other", &[], 3)
+            .unwrap_err();
+        assert!(taken.starts_with("draft_conflict:"), "{taken}");
+        // Another terminal keeps its own draft for the same run.
+        kept(
+            store
+                .save_composer_draft(other, &owner, None, "theirs", &[], 3)
+                .unwrap(),
+        );
+
+        let first = Base {
+            id: &id,
+            revision: 1,
+        };
+        assert_eq!(
+            kept(
+                store
+                    .save_composer_draft(profile, &owner, Some(first), "첫 줄\n둘째 줄", &[], 4)
+                    .unwrap()
+            ),
+            (id.clone(), 2)
+        );
+        // A composer still at revision 1 changes nothing.
+        let stale = store
+            .save_composer_draft(profile, &owner, Some(first), "stale", &[], 5)
+            .unwrap_err();
+        assert!(stale.starts_with("draft_conflict:"), "{stale}");
+        let stale = store.discard_composer_draft(profile, first).unwrap_err();
+        assert!(stale.starts_with("draft_conflict:"), "{stale}");
+        // Another terminal cannot reach this draft by its ID.
+        let foreign = store
+            .save_composer_draft(
+                other,
+                &owner,
+                Some(Base {
+                    id: &id,
+                    revision: 2,
+                }),
+                "x",
+                &[],
+                5,
+            )
+            .unwrap_err();
+        assert!(foreign.starts_with("draft_conflict:"), "{foreign}");
+        let drafts = store.composer_drafts(profile).unwrap();
+        assert_eq!(drafts.damaged, []);
+        assert_eq!(drafts.drafts.len(), 1);
+        let row = &drafts.drafts[0];
+        assert_eq!(
+            (
+                row.body.as_str(),
+                row.revision,
+                row.created_ms,
+                row.updated_ms
+            ),
+            ("첫 줄\n둘째 줄", 2, 2, 4)
+        );
+        assert!(row.attachments.is_empty());
+        assert_eq!(row.owner, owner);
+
+        // After a restart the run is new, and a save names the old draft's
+        // run only through adoption.
+        let next = draft_owner("run-2");
+        let second = Base {
+            id: &id,
+            revision: 2,
+        };
+        let moved = store
+            .save_composer_draft(profile, &next, Some(second), "x", &[], 6)
+            .unwrap_err();
+        assert!(moved.starts_with("draft_conflict:"), "{moved}");
+        let (fresh, fresh_revision) = kept(
+            store
+                .save_composer_draft(profile, &next, None, "new run", &[], 7)
+                .unwrap(),
+        );
+        let busy = store
+            .adopt_composer_draft(profile, second, &next, 8)
+            .unwrap_err();
+        assert!(busy.starts_with("draft_conflict:"), "{busy}");
+        let fresh_base = Base {
+            id: &fresh,
+            revision: fresh_revision,
+        };
+        store.discard_composer_draft(profile, fresh_base).unwrap();
+        store.discard_composer_draft(profile, fresh_base).unwrap();
+        assert!(
+            store
+                .adopt_composer_draft(profile, first, &next, 9)
+                .unwrap_err()
+                .starts_with("draft_conflict:")
+        );
+        assert_eq!(
+            kept(
+                store
+                    .adopt_composer_draft(profile, second, &next, 9)
+                    .unwrap()
+            ),
+            (id.clone(), 3)
+        );
+        let third = Base {
+            id: &id,
+            revision: 3,
+        };
+        assert_eq!(
+            kept(
+                store
+                    .adopt_composer_draft(profile, third, &next, 10)
+                    .unwrap()
+            ),
+            (id.clone(), 3)
+        );
+        let adopted = &store.composer_drafts(profile).unwrap().drafts[0];
+        assert_eq!(
+            (adopted.owner.run.as_str(), adopted.body.as_str()),
+            ("run-2", "첫 줄\n둘째 줄")
+        );
+
+        // Emptying the composer removes its draft and only that one.
+        assert_eq!(
+            store
+                .save_composer_draft(profile, &next, Some(third), "", &[], 11)
+                .unwrap(),
+            Saved::Cleared
+        );
+        assert!(store.composer_drafts(profile).unwrap().drafts.is_empty());
+        assert_eq!(store.composer_drafts(other).unwrap().drafts.len(), 1);
+        let gone = store
+            .save_composer_draft(profile, &next, Some(third), "late", &[], 12)
+            .unwrap_err();
+        assert!(gone.starts_with("draft_conflict:"), "{gone}");
+        // Emptying a composer whose draft went elsewhere leaves nothing to keep.
+        assert_eq!(
+            store
+                .save_composer_draft(profile, &next, Some(third), "", &[], 12)
+                .unwrap(),
+            Saved::Cleared
+        );
+        drop(store);
+        // The read-only path finds the drafts in a real store, reads no table
+        // as none, and reports a store it cannot open or a missing socket.
+        let path = dir.join("ops.sqlite3");
+        let read = |path: &Path| {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            Store::composer_drafts_in(Store::readonly_at(path.to_owned(), &metadata)?, other)
+        };
+        assert_eq!(read(&path).unwrap().drafts[0].body, "theirs");
+        Store::open_path(&path)
+            .unwrap()
+            .conn
+            .execute_batch("DROP TABLE composer_drafts")
+            .unwrap();
+        assert_eq!(read(&path).unwrap(), Drafts::default());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(read(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let missing =
+            Store::composer_drafts_readonly(&dir.join("no-such.sock"), profile).unwrap_err();
+        assert!(missing.starts_with("server socket"), "{missing}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn composer_drafts_refuse_past_quota_and_report_damaged_rows() {
+        use super::super::composer_drafts::{BODY_BYTES, Base};
+        let dir = temp();
+        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let profile = "0123456789abcdef";
+        for index in 0..DRAFTS_PROFILE_ITEMS {
+            let owner = draft_owner(&format!("run-{index}"));
+            kept(
+                store
+                    .save_composer_draft(profile, &owner, None, "x", &[], 1)
+                    .unwrap(),
+            );
+        }
+        let full = store
+            .save_composer_draft(profile, &draft_owner("run-extra"), None, "x", &[], 2)
+            .unwrap_err();
+        assert!(full.starts_with("draft_quota:"), "{full}");
+        let count = |store: &Store| -> i64 {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM composer_drafts", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&store), DRAFTS_PROFILE_ITEMS);
+
+        // Bytes count too: 15 full bodies fit in 2 MiB, a 16th does not, and
+        // growing a kept draft past the quota is refused.
+        let heavy = "fedcba9876543210";
+        let body = "x".repeat(BODY_BYTES);
+        let mut last = None;
+        for index in 0..15 {
+            let owner = draft_owner(&format!("heavy-{index}"));
+            last = Some(kept(
+                store
+                    .save_composer_draft(heavy, &owner, None, &body, &[], 3)
+                    .unwrap(),
+            ));
+        }
+        let over = store
+            .save_composer_draft(heavy, &draft_owner("heavy-15"), None, &body, &[], 4)
+            .unwrap_err();
+        assert!(over.starts_with("draft_quota:"), "{over}");
+        let small = kept(
+            store
+                .save_composer_draft(heavy, &draft_owner("heavy-15"), None, "x", &[], 4)
+                .unwrap(),
+        );
+        let grow = store
+            .save_composer_draft(
+                heavy,
+                &draft_owner("heavy-15"),
+                Some(Base {
+                    id: &small.0,
+                    revision: small.1,
+                }),
+                &body,
+                &[],
+                5,
+            )
+            .unwrap_err();
+        assert!(grow.starts_with("draft_quota:"), "{grow}");
+        // Replacing a full draft with one of the same size fits.
+        let (id, revision) = last.unwrap();
+        kept(
+            store
+                .save_composer_draft(
+                    heavy,
+                    &draft_owner("heavy-14"),
+                    Some(Base { id: &id, revision }),
+                    &body,
+                    &[],
+                    6,
+                )
+                .unwrap(),
+        );
+
+        // A row this reader cannot read is reported apart, not overwritten.
+        store
+            .conn
+            .execute("UPDATE composer_drafts SET attachments = 'not json' WHERE profile = ?1 AND run = 'run-0'", [profile])
+            .unwrap();
+        let drafts = store.composer_drafts(profile).unwrap();
+        assert_eq!(drafts.drafts.len() as i64, DRAFTS_PROFILE_ITEMS - 1);
+        assert_eq!(drafts.damaged.len(), 1);
+        let damaged = &drafts.damaged[0];
+        assert!(damaged.error.contains("attachments"), "{}", damaged.error);
+        let taken = store
+            .save_composer_draft(profile, &draft_owner("run-0"), None, "x", &[], 7)
+            .unwrap_err();
+        assert!(taken.starts_with("draft_conflict:"), "{taken}");
+        store
+            .discard_composer_draft(
+                profile,
+                Base {
+                    id: &damaged.id,
+                    revision: damaged.revision,
+                },
+            )
+            .unwrap();
+        assert!(store.composer_drafts(profile).unwrap().damaged.is_empty());
+
+        // A column of the wrong type or an impossible revision damages only
+        // its own row, and no save or adoption writes over it.
+        store
+            .conn
+            .execute(
+                "UPDATE composer_drafts SET body = X'ff' WHERE profile = ?1 AND run = 'run-1'",
+                [profile],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE composer_drafts SET revision = -1 WHERE profile = ?1 AND run = 'run-2'",
+                [profile],
+            )
+            .unwrap();
+        let drafts = store.composer_drafts(profile).unwrap();
+        assert_eq!(drafts.drafts.len() as i64, DRAFTS_PROFILE_ITEMS - 3);
+        assert_eq!(drafts.damaged.len(), 2);
+        let errors: Vec<&str> = drafts
+            .damaged
+            .iter()
+            .map(|row| row.error.as_str())
+            .collect();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("body is not text")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|error| error.contains("revision")),
+            "{errors:?}"
+        );
+        // The row is refused before its run is compared, so any owner shows it.
+        let owner = draft_owner("run-1");
+        for damaged in &drafts.damaged {
+            let base = Base {
+                id: &damaged.id,
+                revision: damaged.revision,
+            };
+            let save = store
+                .save_composer_draft(profile, &owner, Some(base), "new", &[], 8)
+                .unwrap_err();
+            assert!(save.starts_with("draft_damaged:"), "{save}");
+            let adopt = store
+                .adopt_composer_draft(profile, base, &draft_owner("run-new"), 8)
+                .unwrap_err();
+            assert!(adopt.starts_with("draft_damaged:"), "{adopt}");
+            store.discard_composer_draft(profile, base).unwrap();
+        }
+        assert!(store.composer_drafts(profile).unwrap().damaged.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn feature_migrations_apply_once_in_any_order() {
         let dir = temp();
@@ -8902,6 +9782,7 @@ mod tests {
                 "cache_warmth",
                 "circuit_breakers",
                 "collision_snapshots",
+                "composer_drafts",
                 "dvr_turns",
                 "extensions",
                 "focus_shield",

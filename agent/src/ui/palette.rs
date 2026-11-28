@@ -91,6 +91,18 @@ pub(super) enum Target {
     },
     ReloadPlugins,
     CreatePluginWithAi,
+    /// Moves a held draft into the selected agent's run.
+    AdoptDraft {
+        id: String,
+        revision: u64,
+    },
+    /// Asks to discard a held or unreadable draft.
+    DiscardDraft {
+        id: String,
+        revision: u64,
+        /// The held draft's agent; None for a draft that cannot be read.
+        owner: Option<String>,
+    },
     FocusToggle {
         duration: Option<String>,
     },

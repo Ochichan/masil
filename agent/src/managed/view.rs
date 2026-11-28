@@ -24,7 +24,7 @@ const MAX_UI: usize = super::operations::VIEW_UI_MAX;
 const NAVIGATION_HISTORY: &str = "navigation_history";
 const WORKSPACE_GROUPS: &str = "workspace_groups";
 const DESK_STATE: &str = "desk_state";
-const UNSTABLE: &str = "client_profile_unstable: this terminal gives masil no stable identity; set MASIL_CLIENT_KEY in it before attaching";
+pub(super) const UNSTABLE: &str = "client_profile_unstable: this terminal gives masil no stable identity; set MASIL_CLIENT_KEY in it before attaching";
 
 /// The client a `--client-view` command or the agent UI acts for, and what
 /// the operation store keeps for it.
@@ -56,7 +56,7 @@ impl ClientView {
 
 /// `profile` when it is a stable `masil_client_profile`; None for
 /// `unstable`.
-fn stable_profile(profile: &str) -> Result<Option<String>, String> {
+pub(super) fn stable_profile(profile: &str) -> Result<Option<String>, String> {
     if profile == "unstable" {
         return Ok(None);
     }

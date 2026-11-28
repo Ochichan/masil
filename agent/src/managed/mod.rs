@@ -3,6 +3,7 @@ pub(crate) mod answer;
 pub(crate) mod changes;
 mod cli;
 mod commands;
+pub(crate) mod composer_drafts;
 pub(crate) mod core_action;
 pub(crate) mod desk_state;
 mod dictation;

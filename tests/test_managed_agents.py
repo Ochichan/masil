@@ -114,6 +114,23 @@ contains = ["STATE:idle"]
         self.assertEqual(self.server.text('show-buffer', '-b', 'masil-agent-draft'), 'hello\n한국어')
         self.assertEqual(self.cli('get', 'renamed')['state'], 'idle')
 
+    def test_send_keys_run_names_the_observed_run(self):
+        self.start()
+        run = self.cli('get', 'builder')['run']
+        stale = self.cli('send-keys', 'builder', '--run', 'run-that-ended', 'blocked', 'Enter', check=False)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn('identity_mismatch', stale.stderr + stale.stdout)
+        for args in (['--run'], ['--run', run]):
+            usage = self.cli('send-keys', 'builder', *args, check=False)
+            self.assertNotEqual(usage.returncode, 0)
+            self.assertIn('usage: send-keys TARGET [--run RUN] KEY...', usage.stderr + usage.stdout)
+        self.assertNotIn('blocked', self.cli('read', 'builder')['text'])
+        result = self.cli('send-keys', 'builder', '--run', run, 'blocked', 'Enter')
+        self.assertEqual(result['stage'], 'keys_delivered')
+        self.assertEqual(result['run'], run)
+        self.assertEqual(self.cli('wait', 'builder', '--state', 'blocked', '--timeout', '3')['outcome'],
+                         'state_observed')
+
     def test_delivery_wait_and_shared_seen_do_not_approve(self):
         self.start()
         result = self.cli('send-keys', 'builder', 'blocked', 'Enter')

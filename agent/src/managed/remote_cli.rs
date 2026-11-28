@@ -303,9 +303,13 @@ async fn execute(endpoint: Endpoint, command: &str, args: &[String]) -> Result<i
                 "rename" | "attach" if args.len() == 2 => Action::Rename {
                     name: args[1].clone(),
                 },
-                "send-keys" if args.len() >= 2 => Action::Keys {
-                    keys: args[1..].to_vec(),
-                },
+                "send-keys" if args.len() >= 2 => {
+                    let (run, keys) = super::cli::keys_for_run(&args[1..])?;
+                    super::cli::require_run(&agent, run)?;
+                    Action::Keys {
+                        keys: keys.to_vec(),
+                    }
+                }
                 "interrupt" => Action::Interrupt {
                     operation: keyed(&agent, &args[1..])?,
                 },

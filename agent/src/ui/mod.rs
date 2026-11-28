@@ -11,6 +11,7 @@ mod answer;
 mod attention_navigation;
 mod changes;
 mod client_view;
+mod composer_draft;
 mod i18n;
 mod inbox;
 mod input;
