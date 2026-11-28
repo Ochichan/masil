@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Modal,
   Pressable,
@@ -10,21 +11,23 @@ import {
   View,
 } from "react-native";
 import { ChevronLeft, FileCode, Folder, Paperclip } from "lucide-react-native";
-import {
-  getHostClient,
-  useHostRuntimeStore,
-} from "../hosts/HostRuntimeController";
+import { useTranslation } from "react-i18next";
+import { deliverToDraft } from "../drafts/drafts";
+import { draftOwnerOf } from "../drafts/model";
+import { getHostClient } from "../hosts/HostRuntimeController";
 import { useMobilePanelsStore } from "../mobile-panels/store";
-import type { FileEntry } from "../protocol/schemas";
+import type { AgentRow, FileEntry } from "../protocol/schemas";
 import { useMasilTheme } from "../theme/ThemeProvider";
 
 interface FileExplorerViewProps {
   hostId: string;
-  cwd: string;
+  agent: AgentRow;
 }
 
-export function FileExplorerView({ hostId, cwd }: FileExplorerViewProps) {
+export function FileExplorerView({ hostId, agent }: FileExplorerViewProps) {
+  const cwd = agent.cwd;
   const { palette } = useMasilTheme();
+  const { t } = useTranslation();
   const [relPath, setRelPath] = useState("");
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -34,8 +37,16 @@ export function FileExplorerView({ hostId, cwd }: FileExplorerViewProps) {
     binary: boolean;
     truncated: boolean;
   } | null>(null);
-  const setAttachment = useHostRuntimeStore((s) => s.setComposerAttachment);
   const selectPanel = useMobilePanelsStore((s) => s.selectPanel);
+  // Attached to this agent's draft, not whichever composer is open later.
+  const attach = (path: string) => {
+    void deliverToDraft(draftOwnerOf(hostId, agent), { attachment: path }).then(
+      (kept) => {
+        if (kept) selectPanel("agent");
+        else Alert.alert(t("draftAttachLost"));
+      }
+    );
+  };
 
   useEffect(() => {
     const client = getHostClient(hostId);
@@ -131,8 +142,7 @@ export function FileExplorerView({ hostId, cwd }: FileExplorerViewProps) {
               {!item.is_dir ? (
                 <Pressable
                   onPress={() => {
-                    setAttachment(item.path);
-                    selectPanel("agent");
+                    attach(item.path);
                   }}
                   hitSlop={8}
                   style={styles.attachBtn}
@@ -170,9 +180,8 @@ export function FileExplorerView({ hostId, cwd }: FileExplorerViewProps) {
               <Pressable
                 onPress={() => {
                   if (preview) {
-                    setAttachment(preview.path);
+                    attach(preview.path);
                     setPreview(null);
-                    selectPanel("agent");
                   }
                 }}
               >

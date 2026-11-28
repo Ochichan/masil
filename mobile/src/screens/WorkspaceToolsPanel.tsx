@@ -186,7 +186,7 @@ export function WorkspaceToolsPanel({
           onOpenFiles={() => setTab("files")}
         />
       ) : effectiveTab === "files" ? (
-        <FileExplorerView hostId={hostId} cwd={agent.cwd} />
+        <FileExplorerView hostId={hostId} agent={agent} />
       ) : effectiveTab === "preview" ? (
         <LocalhostPreviewView hostId={hostId} agent={agent} />
       ) : effectiveTab === "dvr" ? (

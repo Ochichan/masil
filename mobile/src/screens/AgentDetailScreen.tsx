@@ -36,9 +36,11 @@ import {
   type PromptRespondPayload,
 } from "../components/InteractivePromptCard";
 import { LiveTerminalTab } from "../components/LiveTerminalTab";
-import { MobileComposer } from "../components/MobileComposer";
+import { MobileComposer, type PluginResult } from "../components/MobileComposer";
 import { PluginUiRenderer } from "../components/PluginUiRenderer";
 import { SegmentedTabs } from "../components/SegmentedTabs";
+import { deliverToDraft } from "../drafts/drafts";
+import { draftOwnerOf, NOT_SENT, ownerKey } from "../drafts/model";
 import {
   getHostClient,
   useHostRuntimeStore,
@@ -129,23 +131,6 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
     doc: UiDocument;
   } | null>(null);
   const [pluginResultBusy, setPluginResultBusy] = useState(false);
-  const [composerDraftOverride, setComposerDraftOverride] = useState<
-    string | null
-  >(null);
-  const storeDraftPrefill = useHostRuntimeStore((s) => s.composerDraftPrefill);
-  const setStoreDraftPrefill = useHostRuntimeStore(
-    (s) => s.setComposerDraftPrefill
-  );
-  useEffect(() => {
-    if (storeDraftPrefill) {
-      setComposerDraftOverride(storeDraftPrefill);
-      setStoreDraftPrefill(null);
-    }
-  }, [storeDraftPrefill, setStoreDraftPrefill]);
-  const clearComposerDraftOverride = useCallback(
-    () => setComposerDraftOverride(null),
-    []
-  );
 
   const showToast = useCallback((text: string, isError = false) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -345,15 +330,22 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
     }, 850);
   };
 
+  /** A plugin's text goes to the run the command ran for, even if the user moved on. */
+  const fillDraft = (text: string) => {
+    void deliverToDraft(draftOwnerOf(hostId, agent), { text }).then((kept) => {
+      if (!kept) showToast(t("draftFillLost"), true);
+    });
+  };
+
   const sendPrompt = async (text: string) => {
     const client = getHostClient(hostId);
     if (!client) {
-      const err = new Error(t("disconnected"));
-      showToast(t("sendFailed", { error: err.message }), true);
-      throw err;
+      showToast(t("sendFailed", { error: t("disconnected") }), true);
+      // Never sent, so the draft is not marked unknown.
+      throw new Error(NOT_SENT);
     }
     try {
-      await client.request("agent.prompt.request", {
+      const receipt = await client.request("agent.prompt.request", {
         server_socket: agent.server_socket,
         pane: agent.pane,
         target: agent.pane || agent.name,
@@ -361,6 +353,7 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
         text,
       });
       nudgeSync();
+      return receipt;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       showToast(t("sendFailed", { error: msg }), true);
@@ -368,9 +361,16 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
     }
   };
 
-  const runPluginCommand = async (cmd: PluginCommandDef, args: string) => {
+  /** The composer fills in the returned draft after it settles the command text. */
+  const runPluginCommand = async (
+    cmd: PluginCommandDef,
+    args: string
+  ): Promise<PluginResult> => {
     const client = getHostClient(hostId);
-    if (!client) return;
+    if (!client) {
+      showToast(t("sendFailed", { error: t("disconnected") }), true);
+      return { ok: false };
+    }
     try {
       const outcome = await client.request<PluginCommandOutcome>(
         "plugin.command.run.request",
@@ -403,15 +403,14 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
           doc: outcome.ui,
         });
       }
-      if (outcome.draft) {
-        setComposerDraftOverride(outcome.draft);
-      }
       if (outcome.timeline_card_saved || outcome.refresh_agents) {
         nudgeSync();
       }
+      return { ok: true, draft: outcome.draft ?? null };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       showToast(`/${cmd.slash}: ${msg}`, true);
+      return { ok: false };
     }
   };
 
@@ -462,7 +461,7 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
         );
       }
       if (outcome.draft) {
-        setComposerDraftOverride(outcome.draft);
+        fillDraft(outcome.draft);
       }
       if (outcome.timeline_card_saved || outcome.refresh_agents) {
         nudgeSync();
@@ -478,9 +477,8 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
   const queuePrompt = async (text: string) => {
     const client = getHostClient(hostId);
     if (!client) {
-      const err = new Error(t("disconnected"));
-      showToast(t("sendFailed", { error: err.message }), true);
-      throw err;
+      showToast(t("sendFailed", { error: t("disconnected") }), true);
+      throw new Error(NOT_SENT);
     }
     try {
       await client.request("agent.queue.add.request", {
@@ -964,12 +962,12 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
               </View>
             ) : null}
             <MobileComposer
+              key={ownerKey(draftOwnerOf(hostId, agent))}
               hostId={hostId}
-              agentName={agent.name || agent.pane}
+              agent={agent}
+              agents={hostAgents}
               isWorking={agent.state === "working" || agent.state === "retrying"}
               pluginCommands={pluginCommands}
-              draftOverride={composerDraftOverride}
-              onDraftOverrideConsumed={clearComposerDraftOverride}
               onSend={sendPrompt}
               onPluginCommand={runPluginCommand}
               onQueueAdd={queuePrompt}

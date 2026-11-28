@@ -32,10 +32,11 @@ import {
   chunkBinaryAsset,
   renderAnnotationsToPng,
 } from "../agents/phase2-helpers";
+import { deliverToDraft } from "../drafts/drafts";
+import { draftOwnerOf } from "../drafts/model";
 import {
   getHostClient,
   subscribeAssetUploadResults,
-  useHostRuntimeStore,
 } from "../hosts/HostRuntimeController";
 import { useMobilePanelsStore } from "../mobile-panels/store";
 import {
@@ -76,9 +77,6 @@ export function MarkupAnnotatorModal({
   const { palette, preference } = useMasilTheme();
   const appearance = preference === "light" ? "light" : "dark";
   const { t, i18n } = useTranslation();
-  const setComposerDraftPrefill = useHostRuntimeStore(
-    (s) => s.setComposerDraftPrefill
-  );
   const selectPanel = useMobilePanelsStore((s) => s.selectPanel);
 
   const [tool, setTool] = useState<MarkupTool>("pen");
@@ -101,8 +99,9 @@ export function MarkupAnnotatorModal({
     hostId,
     agent.name || agent.pane,
     lang,
-    (spoken) => {
-      setInstruction((prev) => (prev ? `${prev} ${spoken}` : spoken));
+    {
+      onText: (spoken) =>
+        setInstruction((prev) => (prev ? `${prev} ${spoken}` : spoken)),
     }
   );
 
@@ -264,7 +263,13 @@ export function MarkupAnnotatorModal({
       }
 
       if (deliveryMode === "prefill" && outcome.structured_prompt) {
-        setComposerDraftPrefill(outcome.structured_prompt);
+        const kept = await deliverToDraft(draftOwnerOf(hostId, agent), {
+          text: outcome.structured_prompt,
+        });
+        if (!kept) {
+          setError(t("draftFillLost"));
+          return;
+        }
         selectPanel("agent");
         onDelivered?.(t("markupPrefilledSuccess"));
       } else if (deliveryMode === "send") {

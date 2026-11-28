@@ -245,7 +245,15 @@ masil-agent session policy
     - 1단계 보정: literal 명령의 실패 코드는 `failure::classify`의 unknown 분류 전체(`wait_timeout`, `api_timeout` 등)를 `outcome_unknown`으로 돌려준다.
     - 검증: `cargo test --locked --manifest-path agent/Cargo.toml` 1079개 통과(UI 초안 테스트 7개 포함), `test_managed_agents` 27개 통과(1개 skip). 적대적 리뷰 지적 9건 중 8건을 반영했다. 로컬 clippy 1.96은 이번 hunk 밖의 기존 코드에서 30건을 보고한다.
     - 남은 한계: `send-keys --run`은 run만 비교하고 boot·generation은 비교하지 않는다. run ID가 boot를 넘어 유일한지는 확인하지 않았다.
-  - 남은 단계: 모바일은 5단계, 재시작·저장 실패·충돌·run 교체·unknown delivery fixture를 묶는 완료 확인은 6단계다. 실제 PTY에서 TUI 흐름을 확인하는 테스트는 아직 없다.
+  - 2026-11-29 5단계 구현(미커밋): [mobile/src/drafts](/Users/ochi/Documents/Projects/masil/mobile/src/drafts)에서 모바일 초안을 연결했다.
+    - 저장: 모바일 전용 Expo SQLite 파일 `masil-drafts.db`의 `composer_drafts` table이다. TUI store와 동기화하지 않는다. 소유자는 host·server socket·pane(pane_id 우선)·run 네 값이고, 모두 같은 목록 agent에만 bound다. run이 없는 pane은 저장하지 않고 note로 알린다. CAS, 빈 저장의 삭제, 한도(본문 128 KiB, 첨부 4096 byte, host당 64개·2 MiB, 전체 256개·8 MiB), 손상 행 분리 보고, `store_unavailable`과 빈 목록의 구별은 TUI 규칙과 같다. 기간 만료는 없다.
+    - composer: `MobileComposer`는 run별로 key를 받아 다시 mount된다. 한 run의 세션은 앱 안에서 하나이며, 화면을 떠나도 저장과 전송 receipt가 끝날 때까지 남는다. 그래서 전송 중 terminal tab으로 갔다 돌아와도 같은 revision을 이어 쓴다. 마지막 입력 0.7초 뒤, 앱이 background로 갈 때, composer가 사라질 때 저장한다. 첨부 경로는 전역 store가 아니라 그 run의 초안에 속한다.
+    - 전송: 보내기 직전 저장하고 빈 unknown 표시를 남긴다. 보낼 글은 그 시점의 초안에서 만든다. `delivered`·`native_accepted`·`user_confirmed_delivered`와 literal 명령의 `keys_delivered`만 그 revision을 지운다. 전송 중 새로 쓴 글은 남는다. 요청이 휴대폰을 떠나지 않은 경우만 미전달이다. RPC timeout, 연결 끊김, host stderr의 `error[CODE]`나 `store_unavailable: CODE:`가 unknown 분류인 경우, 실패 exit로 출력된 receipt JSON의 미확정 stage는 결과 불명으로 보고 operation key를 남긴다. 결과 불명 표시가 있으면 보내기·대기열 추가 전에 확인 dialog를 띄운다. 확인한 재전송이 미전달이면 이전 표시를 되살린다. 대기열 추가 성공도 초안을 지운다. 대기열 추가에는 operation key가 없어 timeout이면 빈 표시만 남는다.
+    - 늦은 결과: 음성 transcript(host·OS), 플러그인 결과의 draft, 마크업 prefill, 파일 첨부는 시작할 때의 run으로 간다. 그 run의 composer가 열려 있으면 그 composer에, 아니면 저장된 초안에 붙인다. 넣지 못하면 오류로 알린다. 플러그인 slash 명령이 돌려준 글은 명령 글을 정리한 뒤 채운다. 마크업 모달의 자체 음성 입력칸은 mount된 동안만 받는다.
+    - held: 목록에 없는 run의 초안 수를 composer chip으로 보이고, sheet에서 "여기로 가져오기"(이 run에 글이 없을 때만)와 확인 후 지우기를 제공한다. 읽을 수 없는 행도 같은 sheet에서 지운다.
+    - 검증: `mobile`에서 `npm run typecheck` 통과, `npx vitest run` 85개 통과(1개 skip, 초안 테스트 33개). 적대적 리뷰 지적 7건과 재확인에서 나온 2건(나가 있는 전송이 세션을 붙잡지 않음, 화면에 없는 세션의 저장 실패를 성공으로 보고)을 반영했다.
+    - 남은 한계: 실제 기기나 simulator에서 확인하지 않았다. 다른 휴대폰이나 TUI와 초안을 동기화하지 않는다. AgentRow에 boot·generation이 없어 run만 비교한다. 연결이 끊긴 host의 agent 목록이 오래되면 실행 중인 다른 agent의 초안도 held로 보일 수 있다.
+  - 남은 단계: 재시작·저장 실패·충돌·run 교체·unknown delivery fixture를 묶는 완료 확인은 6단계다. 실제 PTY에서 TUI 흐름을 확인하는 테스트와 모바일 기기 확인은 아직 없다.
 
 ### 6.2 모바일 초안과 첨부
 
@@ -272,7 +280,7 @@ masil-agent session policy
 2. 초안 owner/schema/revision과 save/load/conflict/held 상태를 정한다. 저장 실패는 cache miss와 구별한다. (2026-11-28 구현, 미커밋. 6.1 참고)
 3. TUI 자동 저장·재열기와 buffer 복사를 연결한다. provider TUI 입력은 읽지 않는다. (2026-11-29 구현, 미커밋. 6.1 참고)
 4. enqueue/send receipt와 초안 삭제를 연결한다. 늦은 응답이 더 최신 revision을 지우지 않게 한다. (2026-11-29 TUI 전송 receipt 구현, 미커밋. TUI에는 글을 enqueue하는 입력창이 없어 enqueue 연결은 M-14와 함께 한다.)
-5. 모바일 저장, host 전환, offline 재시작, 첨부 owner, 늦은 음성 결과를 연결한다.
+5. 모바일 저장, host 전환, offline 재시작, 첨부 owner, 늦은 음성 결과를 연결한다. (2026-11-29 구현, 미커밋. 6.1 참고)
 6. 재시작·저장 실패·다른 client 충돌·run 교체·unknown delivery fixture를 통과한 뒤 기능을 완료 처리한다.
 
 주요 파일: [ui/managed.rs](/Users/ochi/Documents/Projects/masil/agent/src/ui/managed.rs), [operations.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/operations.rs), [managed/prompt.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/prompt.rs), [managed/queue.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/queue.rs), [AgentDetailScreen.tsx](/Users/ochi/Documents/Projects/masil/mobile/src/screens/AgentDetailScreen.tsx).

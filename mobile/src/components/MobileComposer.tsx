@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -10,6 +10,7 @@ import {
 } from "react-native";
 import {
   ArrowUp,
+  Inbox,
   ListPlus,
   Mic,
   MicOff,
@@ -19,32 +20,72 @@ import {
   X,
 } from "lucide-react-native";
 import { useTranslation } from "react-i18next";
-import { useHostRuntimeStore } from "../hosts/HostRuntimeController";
-import type { PluginCommandDef } from "../protocol/schemas";
+import {
+  draftOwnerOf,
+  heldDrafts,
+  outcomeOfError,
+  outcomeOfReceipt,
+  type DraftContent,
+  type SendOutcome,
+} from "../drafts/model";
+import { useComposerDraft, type DraftNotice } from "../drafts/useComposerDraft";
+import type { AgentRow, PluginCommandDef } from "../protocol/schemas";
+import { ConfirmModal } from "./ConfirmModal";
+import { HeldDraftsSheet } from "./HeldDraftsSheet";
 import { useMasilTheme } from "../theme/ThemeProvider";
 import { FONTS } from "../theme/typography";
 import { useVoiceDictation } from "../voice/useVoiceDictation";
 
+/** Whether a plugin command ran, and the text it returned for the composer. */
+export interface PluginResult {
+  ok: boolean;
+  draft?: string | null;
+}
+
+/**
+ * The parent mounts one composer per agent run (`key={ownerKey(...)}`), so a
+ * composer's text, pending saves and late results stay with its own run.
+ */
 interface MobileComposerProps {
   hostId: string;
-  agentName: string;
+  agent: AgentRow;
+  /** The host's listed agents, to find drafts of runs that are gone. */
+  agents: AgentRow[];
   isWorking: boolean;
   pluginCommands?: PluginCommandDef[];
-  draftOverride?: string | null;
-  onDraftOverrideConsumed?: () => void;
-  onSend: (text: string) => Promise<void>;
-  onPluginCommand?: (cmd: PluginCommandDef, args: string) => Promise<void>;
-  onQueueAdd: (text: string) => Promise<void>;
+  /** Resolves to the prompt receipt. */
+  onSend: (text: string) => Promise<unknown>;
+  onPluginCommand?: (cmd: PluginCommandDef, args: string) => Promise<PluginResult>;
+  onQueueAdd: (text: string) => Promise<unknown>;
   onInterrupt: () => Promise<void>;
+}
+
+function noticeText(
+  notice: DraftNotice,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): string {
+  switch (notice.kind) {
+    case "no_identity":
+      return t("draftNoIdentity");
+    case "load_failed":
+      return t("draftLoadFailed", { error: notice.error });
+    case "save_failed":
+      return t("draftSaveFailed", { error: notice.error });
+    case "conflict":
+      return t("draftConflict");
+    case "adopt_busy":
+      return t("heldDraftBusy");
+    case "action_failed":
+      return notice.error;
+  }
 }
 
 export function MobileComposer({
   hostId,
-  agentName,
+  agent,
+  agents,
   isWorking,
   pluginCommands = [],
-  draftOverride,
-  onDraftOverrideConsumed,
   onSend,
   onPluginCommand,
   onQueueAdd,
@@ -52,17 +93,23 @@ export function MobileComposer({
 }: MobileComposerProps) {
   const { palette } = useMasilTheme();
   const { t, i18n } = useTranslation();
-  const [draft, setDraft] = useState("");
+  const [owner] = useState(() => draftOwnerOf(hostId, agent));
+  const drafts = useComposerDraft(owner);
+  const draft = drafts.content.body;
+  const attachment = drafts.content.attachment;
+  const setDraft = drafts.setBody;
+  const setAttachment = drafts.setAttachment;
   const [busy, setBusy] = useState(false);
-  const attachment = useHostRuntimeStore((s) => s.composerAttachment);
-  const setAttachment = useHostRuntimeStore((s) => s.setComposerAttachment);
-
-  useEffect(() => {
-    if (draftOverride) {
-      setDraft(draftOverride);
-      onDraftOverrideConsumed?.();
-    }
-  }, [draftOverride, onDraftOverrideConsumed]);
+  const [confirmResend, setConfirmResend] = useState<
+    null | "send" | "queue"
+  >(null);
+  const [heldOpen, setHeldOpen] = useState(false);
+  const held = useMemo(
+    () => heldDrafts(drafts.list, hostId, agents),
+    [drafts.list, hostId, agents]
+  );
+  const heldCount = held.length + drafts.list.damaged.length;
+  const agentName = agent.name || agent.pane;
 
   const matchingSlashCommands = useMemo(() => {
     if (!pluginCommands.length) return [];
@@ -81,51 +128,80 @@ export function MobileComposer({
   }, [draft, pluginCommands]);
 
   const lang = i18n.language.startsWith("ko") ? "ko" : "en";
-  const voice = useVoiceDictation(hostId, agentName, lang, (spoken) => {
-    setDraft((prev) => (prev ? `${prev} ${spoken}` : spoken));
+  const voice = useVoiceDictation(hostId, agentName, lang, {
+    draft: owner,
+    lostMessage: t("voiceDraftLost"),
   });
 
   const hasText = draft.trim().length > 0;
 
-  const composeFinalText = (): string => {
-    const body = draft.trim();
+  const finalText = (content: DraftContent): string => {
+    const body = content.body.trim();
     if (!body) return "";
-    return attachment ? `${body}\n\nFile: ${attachment}` : body;
+    return content.attachment ? `${body}\n\nFile: ${content.attachment}` : body;
   };
 
-  const handleSend = async () => {
-    const text = composeFinalText();
-    if (!text || busy) return;
-    if (!attachment && onPluginCommand && text.startsWith("/")) {
-      const firstSpace = text.indexOf(" ");
-      const cmdToken = (
-        firstSpace === -1 ? text.slice(1) : text.slice(1, firstSpace)
-      ).toLowerCase();
-      const args = firstSpace === -1 ? "" : text.slice(firstSpace + 1).trim();
-      const matched = pluginCommands.find(
-        (c) => c.slash.toLowerCase() === cmdToken
-      );
-      if (matched) {
-        setBusy(true);
-        try {
-          await onPluginCommand(matched, args);
-          setDraft("");
-        } finally {
-          setBusy(false);
-        }
-        return;
-      }
+  /** The plugin command a composer text runs, when it names one. */
+  const pluginCall = (content: DraftContent, text: string) => {
+    if (content.attachment || !onPluginCommand || !text.startsWith("/")) {
+      return null;
     }
+    const firstSpace = text.indexOf(" ");
+    const cmdToken = (
+      firstSpace === -1 ? text.slice(1) : text.slice(1, firstSpace)
+    ).toLowerCase();
+    const args = firstSpace === -1 ? "" : text.slice(firstSpace + 1).trim();
+    const cmd = pluginCommands.find((c) => c.slash.toLowerCase() === cmdToken);
+    return cmd ? { cmd, args } : null;
+  };
+
+  const sending = useRef(false);
+
+  /**
+   * Sends what the draft holds when the send starts (`token.content`, which
+   * may be newer than this render). The draft goes only once delivery is
+   * confirmed. A plugin's returned text fills the composer afterwards, so it
+   * replaces the command it answers instead of joining it.
+   */
+  const dispatch = async (
+    go: (content: DraftContent) => Promise<PluginResult | SendOutcome>
+  ): Promise<void> => {
+    if (sending.current) return;
+    sending.current = true;
     setBusy(true);
     try {
-      await onSend(text);
-      setDraft("");
-      setAttachment(null);
-    } catch {
-      // Error feedback is shown by parent; preserve draft so user can retry.
+      const token = await drafts.beginSend();
+      const result = await go(token.content);
+      const outcome: SendOutcome =
+        "ok" in result
+          ? { kind: result.ok ? "delivered" : "not_delivered" }
+          : result;
+      await drafts.finishSend(token, outcome);
+      if ("ok" in result && result.draft) drafts.arrive({ text: result.draft });
     } finally {
+      sending.current = false;
       setBusy(false);
     }
+  };
+
+  const notSent: SendOutcome = { kind: "not_delivered" };
+
+  const handleSend = async (confirmed = false) => {
+    if (!hasText || busy || !drafts.loaded) return;
+    if (drafts.sendUnknown !== null && !confirmed) {
+      setConfirmResend("send");
+      return;
+    }
+    await dispatch(async (content) => {
+      const text = finalText(content);
+      if (!text) return notSent;
+      const plugin = pluginCall(content, text);
+      if (plugin && onPluginCommand) {
+        return onPluginCommand(plugin.cmd, plugin.args);
+      }
+      // Error feedback is shown by the parent; the draft stays for a retry.
+      return onSend(text).then(outcomeOfReceipt, outcomeOfError);
+    });
   };
 
   const handleSelectSlash = async (cmd: PluginCommandDef) => {
@@ -133,32 +209,27 @@ export function MobileComposer({
       setDraft(`/${cmd.slash} `);
       return;
     }
-    if (onPluginCommand && !busy) {
-      setBusy(true);
-      try {
-        await onPluginCommand(cmd, "");
-        setDraft("");
-      } catch {
-        // Handled by parent toast.
-      } finally {
-        setBusy(false);
-      }
+    if (onPluginCommand && !busy && drafts.loaded) {
+      // Only the slash token was in the composer; it goes once the command ran.
+      await dispatch(() => onPluginCommand(cmd, ""));
     }
   };
 
-  const handleQueue = async () => {
-    const text = composeFinalText();
-    if (!text || busy) return;
-    setBusy(true);
-    try {
-      await onQueueAdd(text);
-      setDraft("");
-      setAttachment(null);
-    } catch {
-      // Preserve draft on failure.
-    } finally {
-      setBusy(false);
+  const handleQueue = async (confirmed = false) => {
+    if (!hasText || busy || !drafts.loaded) return;
+    if (drafts.sendUnknown !== null && !confirmed) {
+      setConfirmResend("queue");
+      return;
     }
+    // An enqueue that timed out may have been added; the draft stays marked.
+    await dispatch(async (content) => {
+      const text = finalText(content);
+      if (!text) return notSent;
+      return onQueueAdd(text).then(
+        (): SendOutcome => ({ kind: "delivered" }),
+        outcomeOfError
+      );
+    });
   };
 
   const handleInterrupt = async () => {
@@ -272,6 +343,51 @@ export function MobileComposer({
         </Text>
       ) : null}
 
+      {drafts.sendUnknown !== null ? (
+        <Text
+          style={[styles.voiceError, { color: palette.warning }]}
+        >
+          {drafts.sendUnknown
+            ? t("draftSendUnknownKey", { key: drafts.sendUnknown })
+            : t("draftSendUnknown")}
+        </Text>
+      ) : null}
+
+      {drafts.notice ? (
+        <Text
+          style={[
+            styles.voiceError,
+            {
+              color:
+                drafts.notice.kind === "no_identity"
+                  ? palette.muted
+                  : palette.danger,
+            },
+          ]}
+        >
+          {noticeText(drafts.notice, t)}
+        </Text>
+      ) : null}
+
+      {heldCount > 0 ? (
+        <Pressable
+          onPress={() => {
+            void drafts.refreshList();
+            setHeldOpen(true);
+          }}
+          style={[
+            styles.chip,
+            { backgroundColor: palette.raised, borderColor: palette.borderSubtle },
+          ]}
+          accessibilityRole="button"
+        >
+          <Inbox size={12} color={palette.accent} />
+          <Text style={[styles.chipText, { color: palette.text }]}>
+            {t("heldDraftsChip", { count: heldCount })}
+          </Text>
+        </Pressable>
+      ) : null}
+
       <View
         style={[
           styles.composerBox,
@@ -312,6 +428,7 @@ export function MobileComposer({
           ) : null}
           <TextInput
             value={draft}
+            editable={drafts.loaded}
             onChangeText={setDraft}
             multiline
             maxLength={16000}
@@ -377,6 +494,31 @@ export function MobileComposer({
           </Pressable>
         )}
       </View>
+
+      <ConfirmModal
+        visible={confirmResend !== null}
+        title={t("draftResendTitle")}
+        body={t("draftResendBody")}
+        destructive
+        onCancel={() => setConfirmResend(null)}
+        onConfirm={() => {
+          const action = confirmResend;
+          setConfirmResend(null);
+          if (action === "queue") void handleQueue(true);
+          else void handleSend(true);
+        }}
+      />
+
+      <HeldDraftsSheet
+        visible={heldOpen}
+        held={held}
+        damaged={drafts.list.damaged}
+        onClose={() => setHeldOpen(false)}
+        onAdopt={async (d) => {
+          if (await drafts.adopt(d)) setHeldOpen(false);
+        }}
+        onDiscard={(d) => void drafts.discardHeld(d)}
+      />
     </View>
   );
 }
