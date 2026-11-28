@@ -8,6 +8,7 @@ import {
   View,
 } from "react-native";
 import { useTranslation } from "react-i18next";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   draftPreview,
   type DamagedDraft,
@@ -45,6 +46,7 @@ export function HeldDraftsSheet({
 }: HeldDraftsSheetProps) {
   const { palette } = useMasilTheme();
   const { t } = useTranslation();
+  const insets = useSafeAreaInsets();
   const [confirm, setConfirm] = useState<{ id: string; revision: number } | null>(
     null
   );
@@ -66,7 +68,11 @@ export function HeldDraftsSheet({
         <View
           style={[
             styles.sheet,
-            { backgroundColor: palette.panel, borderColor: palette.track },
+            {
+              backgroundColor: palette.panel,
+              borderColor: palette.track,
+              paddingBottom: Math.max(insets.bottom, 16) + 8,
+            },
           ]}
         >
           <View style={styles.header}>
