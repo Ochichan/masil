@@ -295,6 +295,27 @@ class SessionStorage(unittest.TestCase):
     def directory(home):
         return home / '.local/share/masil/sessions'
 
+    @staticmethod
+    def save_error(server):
+        return server.text('show-options', '-gqv', '@masil-workspace-save-error').strip()
+
+    def test_saver_reports_a_failed_automatic_save_until_one_succeeds(self):
+        with ProductServer(MASIL) as server:
+            directory = self.directory(server.path)
+            wait_for(lambda: bool(list(directory.glob('*.json'))), timeout=9)
+            self.assertEqual(self.save_error(server), '')
+            directory.chmod(0o500)
+            try:
+                server.run('select-pane', '-T', 'unsaved while the directory is read-only')
+                wait_for(lambda: self.save_error(server) != '', timeout=12)
+                reported = self.command(server, server.path, 'policy')['save_error']
+                self.assertEqual(reported, self.save_error(server))
+                self.assertFalse(any(character < ' ' for character in reported))
+            finally:
+                directory.chmod(0o700)
+            wait_for(lambda: self.save_error(server) == '', timeout=12)
+            self.assertIsNone(self.command(server, server.path, 'policy')['save_error'])
+
     def test_autosave_deduplicates_only_its_own_server(self):
         with Server(MASIL) as first, Server(MASIL) as second:
             home = first.path

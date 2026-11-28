@@ -84,6 +84,9 @@ const HELD_LOOK_AFTER_MS: u64 = 2_000;
 const IDLE_SETTLE_MS: u64 = 3_000;
 /// Panes per server that agent management handles.
 const MAX_PANES: usize = 64;
+/// Panes per server a workspace snapshot reads native identities from. It is
+/// the snapshot's own pane bound, separate from agent management's.
+pub(crate) const MAX_SNAPSHOT_PANES: usize = 4096;
 const TRACKED_LOST: &str = "identity_mismatch: agent run changed before the action";
 /// A report that lost its guard to a concurrent write; the caller may read
 /// the agent again and retry.
@@ -965,7 +968,7 @@ pub(crate) struct Agent {
     #[serde(skip)]
     tracked_encoded: String,
     #[serde(skip)]
-    foreground_group: i32,
+    pub(crate) foreground_group: i32,
     #[serde(skip)]
     output_generation: u64,
     #[serde(skip)]
@@ -1450,6 +1453,26 @@ impl Manager {
             return Err("unknown_target_syntax: ambiguous agent name; use a pane ID".into());
         }
         Ok((agent, recorded.to_owned()))
+    }
+
+    /// Every agent pane's identity for a workspace snapshot, from one listing:
+    /// no screen capture and no writes. It is not bound by `MAX_PANES`, and it
+    /// fails rather than return part of a server larger than
+    /// `MAX_SNAPSHOT_PANES`. State and binding are not read; a caller needs
+    /// only process, run and the registered native session.
+    pub(crate) async fn native_identities(&self) -> Result<Vec<Agent>, String> {
+        let output = self.command(&["list-panes", "-a", "-F", FORMAT]).await?;
+        let inventory = snapshot_inventory(&output)?;
+        let identified = identify_foregrounds(&inventory).await;
+        let mut agents = Vec::new();
+        for fields in &inventory {
+            let identified = identified.get(&fields[0]).copied();
+            let Some((provider, metadata)) = resolve_pane(fields, identified) else {
+                continue;
+            };
+            agents.push(identity_agent(fields, provider, metadata, identified)?);
+        }
+        Ok(agents)
     }
 
     /// Every agent as a read-only pass sees it (nothing is written), with
@@ -4646,6 +4669,18 @@ fn records(text: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(rows)
 }
 
+/// The distinct, validated pane rows of a snapshot listing.
+fn snapshot_inventory(output: &str) -> Result<Vec<Vec<String>>, String> {
+    let inventory = distinct_panes(records(output)?);
+    if inventory.len() > MAX_SNAPSHOT_PANES {
+        return Err(format!(
+            "workspace snapshots support at most {MAX_SNAPSHOT_PANES} panes per server"
+        ));
+    }
+    validate_inventory(&inventory)?;
+    Ok(inventory)
+}
+
 /// One row per pane ID: a linked window lists its panes once per session,
 /// and the pane limit counts panes.
 fn distinct_panes(rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
@@ -4997,22 +5032,20 @@ async fn identify_foregrounds(
         return identified;
     }
 
-    let mut ttys = Vec::new();
-    for (_, tty, _, _) in &runtime {
-        let tty = tty.trim_start_matches("/dev/");
-        if !ttys.contains(&tty) {
-            ttys.push(tty);
-        }
-    }
-    let tty_argument = ttys.join(",");
-    let tty_names = ps_tty_names(&runtime);
-    let columns = if tty_names.is_some() {
-        "tdev=,pgid=,args="
-    } else {
-        "tty=,pgid=,args="
-    };
-    let batch = if tty_argument.len() <= MAX_PS_TTY_ARGUMENT {
-        native_ui::run_process(
+    for chunk in ps_chunks(runtime) {
+        let tty_argument = chunk
+            .ttys
+            .iter()
+            .map(|tty| tty.trim_start_matches("/dev/"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tty_names = ps_tty_names(&chunk.entries);
+        let columns = if tty_names.is_some() {
+            "tdev=,pgid=,args="
+        } else {
+            "tty=,pgid=,args="
+        };
+        let batch = native_ui::run_process(
             std::ffi::OsStr::new("/bin/ps"),
             [
                 OsString::from("-t"),
@@ -5025,26 +5058,65 @@ async fn identify_foregrounds(
         .await
         .ok()
         .and_then(|result| String::from_utf8(result.stdout).ok())
-        .and_then(|text| parse_ps_inventory(&text, &runtime, tty_names.as_ref()))
-    } else {
-        None
-    };
+        .and_then(|text| parse_ps_inventory(&text, &chunk.entries, tty_names.as_ref()));
 
-    if let Some(batch) = batch {
-        for (pane, tty, _, group) in runtime {
-            if let Some(provider) = batch.get(&(tty.trim_start_matches("/dev/").to_owned(), group))
-            {
-                identified.insert(pane.clone(), *provider);
+        if let Some(batch) = batch {
+            for (pane, tty, _, group) in chunk.entries {
+                if let Some(provider) =
+                    batch.get(&(tty.trim_start_matches("/dev/").to_owned(), group))
+                {
+                    identified.insert(pane.clone(), *provider);
+                }
             }
-        }
-    } else {
-        for (pane, tty, command, group) in runtime {
-            if let Some(provider) = identify_foreground(tty, command, group).await {
-                identified.insert(pane.clone(), provider);
+        } else {
+            for (pane, tty, command, group) in chunk.entries {
+                if let Some(provider) = identify_foreground(tty, command, group).await {
+                    identified.insert(pane.clone(), provider);
+                }
             }
         }
     }
     identified
+}
+
+/// Runtime-foreground panes to identify with one `ps` call, and the ttys that
+/// call names.
+struct PsChunk<'a> {
+    entries: Vec<(&'a String, &'a String, &'a String, i32)>,
+    ttys: Vec<&'a String>,
+}
+
+/// Groups panes so each `ps -t` argument stays within `MAX_PS_TTY_ARGUMENT`.
+/// Panes on one tty share a chunk, so a chunk's listing is complete for each
+/// tty it names. A server small enough for one argument gets one chunk.
+fn ps_chunks<'a>(runtime: Vec<(&'a String, &'a String, &'a String, i32)>) -> Vec<PsChunk<'a>> {
+    let mut chunks: Vec<PsChunk<'a>> = Vec::new();
+    let mut argument_lengths: Vec<usize> = Vec::new();
+    let mut chunk_of: HashMap<&'a str, usize> = HashMap::new();
+    for entry in runtime {
+        if let Some(&index) = chunk_of.get(entry.1.as_str()) {
+            chunks[index].entries.push(entry);
+            continue;
+        }
+        let length = entry.1.trim_start_matches("/dev/").len();
+        let fits = argument_lengths
+            .last()
+            .is_some_and(|used| used + 1 + length <= MAX_PS_TTY_ARGUMENT);
+        if !fits {
+            chunks.push(PsChunk {
+                entries: Vec::new(),
+                ttys: Vec::new(),
+            });
+            argument_lengths.push(length);
+        } else if let Some(used) = argument_lengths.last_mut() {
+            *used += 1 + length;
+        }
+        let index = chunks.len() - 1;
+        chunk_of.insert(entry.1.as_str(), index);
+        chunks[index].ttys.push(entry.1);
+        chunks[index].entries.push(entry);
+    }
+    chunks
 }
 
 // Darwin's symbolic tty formatting resolves each device name separately. Match
@@ -6881,5 +6953,77 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_inventory_tests {
+    use super::*;
+
+    fn rows(count: usize) -> String {
+        let boot = "00000000-0000-0000-0000-000000000001";
+        (0..count)
+            .map(|pane| {
+                format!(
+                    "%{pane}\t@{pane}\tmain\t1\t0\t{boot}\t1\tzsh\t/tmp\ttitle\t/dev/ttys{pane:03}\t\t\t0\t0\t\t\t\t0\t0\n"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_inventory_reads_past_the_management_bound_and_refuses_to_truncate() {
+        let listing = rows(MAX_PANES + 1);
+        assert!(Manager::parse_inventory_text(&listing).is_err());
+        assert_eq!(snapshot_inventory(&listing).unwrap().len(), MAX_PANES + 1);
+        assert_eq!(
+            snapshot_inventory(&rows(MAX_SNAPSHOT_PANES)).unwrap().len(),
+            MAX_SNAPSHOT_PANES
+        );
+        let error = snapshot_inventory(&rows(MAX_SNAPSHOT_PANES + 1)).unwrap_err();
+        assert!(error.contains("at most 4096 panes"), "{error}");
+    }
+
+    #[test]
+    fn snapshot_inventory_counts_a_linked_pane_once() {
+        let mut listing = rows(2);
+        listing.push_str(&rows(1).replace("\tmain\t", "\tother\t"));
+        assert_eq!(snapshot_inventory(&listing).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ps_chunks_bound_each_argument_and_keep_a_tty_in_one_chunk() {
+        let panes: Vec<String> = (0..1200).map(|n| format!("%{n}")).collect();
+        let ttys: Vec<String> = (0..1200)
+            .map(|n| format!("/dev/ttys{:03}", n % 1000))
+            .collect();
+        let command = "node".to_owned();
+        let runtime = panes
+            .iter()
+            .zip(&ttys)
+            .map(|(pane, tty)| (pane, tty, &command, 7))
+            .collect::<Vec<_>>();
+        let chunks = ps_chunks(runtime);
+        assert!(chunks.len() > 1);
+        let mut owner = HashMap::new();
+        let mut entries = 0;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let argument = chunk
+                .ttys
+                .iter()
+                .map(|tty| tty.trim_start_matches("/dev/"))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert!(argument.len() <= MAX_PS_TTY_ARGUMENT);
+            for (_, tty, _, _) in &chunk.entries {
+                assert_eq!(*owner.entry(tty.as_str()).or_insert(index), index);
+                assert!(chunk.ttys.contains(tty));
+            }
+            entries += chunk.entries.len();
+        }
+        assert_eq!(entries, 1200);
+
+        let small = ps_chunks(vec![(&panes[0], &ttys[0], &command, 7)]);
+        assert_eq!(small.len(), 1);
     }
 }

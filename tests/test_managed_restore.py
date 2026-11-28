@@ -544,6 +544,33 @@ class ManagedRestore(_ManagedAgents):
         self.assertNotEqual(again.returncode, 0)
         self.assertEqual(len(self.cli('list')['agents']), 1)
 
+    def test_autosave_captures_every_native_reference_past_the_management_bound(self):
+        # Agents start and report while agent management still applies; plain
+        # shells then take the server past its 64-pane management bound.
+        self.start('builder')
+        self.report_session('builder', 'bound-native-first')
+        self.start('reviewer')
+        self.report_session('reviewer', 'bound-native-last')
+        self.server.run('new-session', '-d', '-s', 'shells', '/bin/sh')
+        for _ in range(66):
+            self.server.run('new-window', '-d', '-t', 'shells:', '/bin/sh')
+        # A window linked into a second session lists its pane once per session.
+        self.server.run('link-window', '-d', '-s', 'shells:1', '-t', 'main:')
+        live = self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()
+        self.assertGreater(len(set(live)), 64)
+        self.assertGreater(len(live), len(set(live)))
+        refused = self.cli('list', check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('at most 64 panes', refused.stderr)
+
+        saved = self.session_cli('save', '--auto')['snapshot']
+        listed = next(entry for entry in self.session_cli('list') if entry['name'] == saved)
+        self.assertEqual(listed['panes'], len(live))
+        references = sorted(slot['native_session_ref']
+                            for slot in self.session_cli('slots', saved)['slots'])
+        self.assertEqual(references, ['bound-native-first', 'bound-native-last'])
+        self.assertIsNone(self.session_cli('policy')['save_error'])
+
     def test_implicit_cold_entry_restores_agent_or_layout_using_saved_policy(self):
         self.start('builder')
         self.report_session('builder', 'implicit-native-session')

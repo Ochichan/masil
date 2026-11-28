@@ -52,6 +52,19 @@ const MAX_TEXT: usize = 4096;
 const MAX_LAYOUT: usize = 512 * 1024;
 const MAX_ARGS: usize = 256;
 const AUTOSAVE_CHECK: Duration = Duration::from_secs(5);
+/// Save refusals that are a policy, not a failure.
+const RESTORE_PREPARING: &str = "workspace restore is still preparing its layout";
+const AUTOSAVE_DISABLED: &str = "automatic session saving is disabled";
+/// Captures that lost a race with a change on the server; the saver tries
+/// again at its next check.
+const CHANGED: &str = "workspace changed during capture";
+const RESTARTED_CAPTURE: &str = "server restarted during workspace capture";
+const RESTARTED_COMMIT: &str = "server restarted before workspace commit";
+/// Lost races in a row before the saver reports them.
+const SAVE_RACES_SHOWN: u32 = 3;
+/// The saver's last failure, for the restore menu and `session policy`.
+const SAVE_ERROR_KEY: &str = "@masil-workspace-save-error";
+const SAVE_ERROR_CHARS: usize = 240;
 /// Programs a restore starts again when no @masil-restore-commands is set.
 const DEFAULT_COMMANDS: &[&str] = &[
     "vi", "vim", "nvim", "view", "emacs", "nano", "micro", "hx", "helix", "less", "more", "man",
@@ -434,6 +447,7 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
                         "exclude_projects": exclusions.projects,
                         "exclude_agents": exclusions.agents,
                         "source": Source::current(&options.socket)?,
+                        "save_error": policy_value(server, SAVE_ERROR_KEY)?,
                     })
                     .to_string(),
                 ),
@@ -798,6 +812,7 @@ fn fields(line: &str, count: usize) -> Option<Vec<&str>> {
 /// `=$3:` resolves by session id, not by name.
 fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), String> {
     let format = |parts: &[&str]| parts.join(&SEP.to_string());
+    let before = structure(server)?;
     let sessions = masil(
         server,
         &[
@@ -846,12 +861,20 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
                 "#{masil_foreground_pgid}",
                 "#{pane_title}",
                 "#{host}",
+                "#{masil_core_boot_id}",
+                "#{masil_pty_generation}",
             ]),
         ],
     )?;
 
     let allowed = allowed_commands(server);
     let agents = resumable_agents(socket)?;
+    // The listings and the native pass are separate commands. A window moved
+    // or a pane respawned between them would pair a layout with the wrong
+    // panes or a pane with another run's conversation.
+    if structure(server)? != before {
+        return Err(CHANGED.into());
+    }
     let mut saved = Vec::new();
     let mut skipped = 0;
     for line in sessions.lines() {
@@ -892,7 +915,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         });
     }
     for line in panes.lines() {
-        let Some(f) = fields(line, 10) else { continue };
+        let Some(f) = fields(line, 12) else { continue };
         let Some(window) = saved
             .iter_mut()
             .find(|s| s.name == f[0])
@@ -907,7 +930,17 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         // As before the split, an argv with control characters is dropped
         // here rather than failing the whole snapshot at validation.
         let captured = agents.get(f[3]);
-        let native = captured.map(|(native, _)| native.clone());
+        if let Some(Resumable {
+            native,
+            live_group: Some(live_group),
+            ..
+        }) = captured
+            && (native.boot != f[10] || native.generation != f[11] || *live_group != group)
+        {
+            // The listing and the native pass saw different runs of this pane.
+            return Err(CHANGED.into());
+        }
+        let native = captured.map(|captured| captured.native.clone());
         let resume = native.as_ref().and_then(|saved| saved.resume_argv().ok());
         let command = if resume.is_none() {
             (group > 0 && group != pid)
@@ -922,7 +955,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
             index: f[2].parse().map_err(|_| "invalid pane index")?,
             active: f[4] == "1",
             cwd: captured
-                .and_then(|(_, cwd)| cwd.clone())
+                .and_then(|captured| captured.cwd.clone())
                 .unwrap_or_else(|| plain(f[5]).unwrap_or_default()),
             title: if f[8] == f[9] {
                 String::new()
@@ -944,6 +977,21 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
     }
     saved.retain(|session| !session.windows.is_empty());
     Ok((saved, skipped))
+}
+
+/// What a capture places panes by, read before and after it: session names,
+/// window links and pane runs. Titles, paths and layouts are left out because
+/// they change while agents work.
+fn structure(server: &Server) -> Result<String, String> {
+    masil(
+        server,
+        &[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_id} #{session_name} #{window_id} #{window_index} #{masil_workspace_link_id} #{pane_id} #{pane_index} #{masil_pty_generation}",
+        ],
+    )
 }
 
 /// Text without control characters and within the size limit.
@@ -991,24 +1039,44 @@ fn is_allowed(argv: &[String], allowed: &HashSet<String>) -> bool {
     !argv.is_empty() && allowed.contains(program(argv))
 }
 
+/// A native conversation to save with a pane.
+struct Resumable {
+    native: NativeResume,
+    /// The directory a held reference resumes in; a live agent's is its pane's.
+    cwd: Option<String>,
+    /// A live agent's foreground process group; None for a held reference,
+    /// which belongs to an earlier run by design.
+    live_group: Option<i32>,
+}
+
 /// Coding agents that report a native session, indexed by current pane ID.
-fn resumable_agents(
-    socket: &str,
-) -> Result<HashMap<String, (NativeResume, Option<String>)>, String> {
+/// The read is not bound by agent management's pane limit and writes nothing.
+fn resumable_agents(socket: &str) -> Result<HashMap<String, Resumable>, String> {
     let mut map = HashMap::new();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
     let manager = Manager::new(PathBuf::from(socket), None)?;
-    let agents = runtime.block_on(manager.list())?;
+    let agents = runtime.block_on(manager.native_identities())?;
     for agent in agents {
-        if let Some(saved) = NativeResume::capture(&agent) {
-            map.insert(agent.pane_id.clone(), (saved, None));
+        if let Some(native) = NativeResume::capture(&agent) {
+            map.insert(
+                agent.pane_id.clone(),
+                Resumable {
+                    native,
+                    cwd: None,
+                    live_group: Some(agent.foreground_group),
+                },
+            );
         }
     }
     for (pane, (native, cwd)) in recovery::held_native(socket)? {
-        map.entry(pane).or_insert((native, Some(cwd)));
+        map.entry(pane).or_insert(Resumable {
+            native,
+            cwd: Some(cwd),
+            live_group: None,
+        });
     }
     Ok(map)
 }
@@ -1304,7 +1372,7 @@ type Saved = (Option<(String, Snapshot)>, usize);
 /// the latest snapshot.
 fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     if kind == Kind::Auto && policy_value(server, startup::RESTORING)?.as_deref() == Some("on") {
-        return Err("workspace restore is still preparing its layout".into());
+        return Err(RESTORE_PREPARING.into());
     }
     // The periodic saver and explicit --auto share this gate. Keep the saver
     // alive for coordinator duties and for a later opt-in, but never write
@@ -1312,7 +1380,7 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     if kind == Kind::Auto
         && !policy::autosave_enabled(policy_value(server, policy::AUTOSAVE_KEY)?.as_deref())?
     {
-        return Err("automatic session saving is disabled".into());
+        return Err(AUTOSAVE_DISABLED.into());
     }
     let boot = lifecycle::capture_fence(server)?;
     let source = Source::current(socket)?;
@@ -1321,7 +1389,7 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
         return Ok((None, skipped));
     }
     if lifecycle::capture_fence(server)? != boot {
-        return Err("server restarted during workspace capture".into());
+        return Err(RESTARTED_CAPTURE.into());
     }
     let dir = snapshot_dir()?;
     let names = list_snapshots(&dir)?;
@@ -1353,7 +1421,7 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     let mut n = 2;
     loop {
         if lifecycle::capture_fence(server)? != boot {
-            return Err("server restarted before workspace commit".into());
+            return Err(RESTARTED_COMMIT.into());
         }
         match write_private(&dir.join(format!("{name}.json")), &bytes) {
             Err(error) if error == EXISTS && n < 100 => {
@@ -2445,9 +2513,13 @@ fn menu(
     }
     let snapshots = history::list(socket)?;
     let storage_warning = history::usage(&snapshots)["warning"] == true;
+    // Any client can set the option, so its text is made literal below.
+    let save_error = policy_value(server, SAVE_ERROR_KEY).unwrap_or(None);
     let page = menu_page(
         snapshots.len(),
-        geometry.height.saturating_sub(usize::from(storage_warning)),
+        geometry
+            .height
+            .saturating_sub(usize::from(storage_warning) + usize::from(save_error.is_some())),
         requested_page,
     )
     .map_err(|error| {
@@ -2499,6 +2571,18 @@ fn menu(
             geometry.width.saturating_sub(MENU_BORDER_COLUMNS + 1),
         );
         args.extend([format!("-{label}"), String::new(), String::new()]);
+    }
+    if let Some(error) = &save_error {
+        let message = format!(
+            "{}: {error}",
+            text("Automatic save failed", "자동 저장 실패")
+        );
+        if let Some(label) = report_menu::literal_label(
+            &message,
+            geometry.width.saturating_sub(MENU_BORDER_COLUMNS + 1),
+        ) {
+            args.extend([format!("-{label}"), String::new(), String::new()]);
+        }
     }
     args.push(String::new());
     let label_width = geometry
@@ -2702,6 +2786,27 @@ pub(crate) fn autosave_running(socket: &Path) -> bool {
     })
 }
 
+/// Publishes the saver's last failure, or clears it after a save, only when
+/// it changes: each option write redraws attached clients.
+fn show_save_error(server: &Server, shown: &mut Option<String>, error: Option<String>) {
+    let error = error.map(|error| {
+        clean(&error)
+            .chars()
+            .take(SAVE_ERROR_CHARS)
+            .collect::<String>()
+    });
+    if *shown == error {
+        return;
+    }
+    let result = match &error {
+        Some(message) => masil(server, &["set-option", "-gq", SAVE_ERROR_KEY, message]),
+        None => masil(server, &["set-option", "-gqu", SAVE_ERROR_KEY]),
+    };
+    if result.is_ok() {
+        *shown = error;
+    }
+}
+
 fn after_manual_save(server: &Server, socket: &str) {
     match crate::ui::settings::store::settings_path() {
         Some(path) => {
@@ -2840,6 +2945,8 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
     };
     let mut last = std::time::Instant::now();
     let mut boot = None;
+    let mut races = 0;
+    let mut shown = policy_value(&server, SAVE_ERROR_KEY).unwrap_or(None);
     loop {
         std::thread::sleep(AUTOSAVE_CHECK);
         // A server restarted on the same socket is saved by this saver; its
@@ -2904,8 +3011,33 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
                 .map(|n| Duration::from_secs(n.saturating_mul(60))),
         };
         if interval.is_some_and(|interval| last.elapsed() >= interval) {
-            let _ = save(&server, socket_text, Kind::Auto);
-            last = std::time::Instant::now();
+            let report = match save(&server, socket_text, Kind::Auto) {
+                Ok(_) => {
+                    races = 0;
+                    last = std::time::Instant::now();
+                    Some(None)
+                }
+                Err(error) if error == RESTORE_PREPARING || error == AUTOSAVE_DISABLED => {
+                    last = std::time::Instant::now();
+                    None
+                }
+                // `last` stays, so the next check tries again rather than a
+                // whole interval later.
+                Err(error)
+                    if [CHANGED, RESTARTED_CAPTURE, RESTARTED_COMMIT].contains(&error.as_str()) =>
+                {
+                    races += 1;
+                    (races >= SAVE_RACES_SHOWN).then_some(Some(error))
+                }
+                Err(error) => {
+                    races = 0;
+                    last = std::time::Instant::now();
+                    Some(Some(error))
+                }
+            };
+            if let Some(error) = report {
+                show_save_error(&server, &mut shown, error);
+            }
         }
     }
 }
