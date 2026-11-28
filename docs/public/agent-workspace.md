@@ -4,6 +4,8 @@ This work implements the approved 44-feature workspace plan. The native terminal
 
 The user requested a pause at the M-12 checkpoint on 2026-11-28. M-13 implementation has not started. On resumption, retain the open M-01 interrupted-layout and M-02 discovery-limit acceptance gaps alongside the remaining feature cards.
 
+The [detailed Korean checkpoint and remaining-work document](/Users/ochi/Documents/Projects/masil/docs/public/agent-workspace-progress-2026-11-28.md) records delivered behavior, all remaining feature acceptance conditions, the M-13 investigation, validation and commit history at this pause.
+
 ## Product contracts
 
 - Last-work restoration defaults on, with a persistent settings opt-out and a layout-only mode. Explicit commands, control clients, `-f`, and core-only installations retain their native behavior.
