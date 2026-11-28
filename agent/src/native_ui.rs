@@ -1802,10 +1802,9 @@ fn exact_selector_from_listing(
         if fields[0] == target.session_id
             && fields[1] == target.window_id
             && fields[2] == target.window_link_id
+            && matched.replace(fields[3]).is_some()
         {
-            if matched.replace(fields[3]).is_some() {
-                return Err("native window membership is ambiguous".into());
-            }
+            return Err("native window membership is ambiguous".into());
         }
     }
     let index = matched.ok_or("native window membership is stale")?;

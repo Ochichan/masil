@@ -85,7 +85,7 @@ fn validate_query(query: &str) -> Result<(), String> {
 
 fn list_saved(dir: &Path, source: &Source, result: &mut Listing) -> Result<(), String> {
     let mut names = Vec::new();
-    for (index, entry) in fs::read_dir(&dir)
+    for (index, entry) in fs::read_dir(dir)
         .map_err(|e| format!("reading session history: {e}"))?
         .enumerate()
     {
@@ -206,7 +206,7 @@ fn provider_path(token: &str) -> Result<(&str, String), String> {
         .and_then(|s| s.split_once('.'))
         .unwrap()
         .1;
-    if encoded.is_empty() || encoded.len() > 8190 || encoded.len() % 2 != 0 {
+    if encoded.is_empty() || encoded.len() > 8190 || !encoded.len().is_multiple_of(2) {
         return Err("invalid_argument: invalid provider history selection".into());
     }
     let bytes = encoded
@@ -253,7 +253,7 @@ fn rank(result: &mut Listing, query: &str) {
         })
         .collect::<Vec<_>>();
     // Stable sort keeps newest first when relevance is equal.
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     if ranked.len() > MAX_RESULTS {
         result.truncated = true;
         ranked.truncate(MAX_RESULTS);

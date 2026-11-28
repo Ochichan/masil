@@ -2615,6 +2615,7 @@ impl Manager {
     }
 
     /// Create the pane with `run` as its identity and register it.
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &self,
         prepared: PreparedLaunch,

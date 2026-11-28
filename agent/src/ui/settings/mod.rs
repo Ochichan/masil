@@ -1320,8 +1320,8 @@ impl App {
 
     fn draw_list_editor(&mut self, frame: &mut Frame, area: Rect, palette: Palette) {
         let margin = u16::from(area.width >= 36 && area.height >= 14) * 2;
-        let width = area.width.saturating_sub(margin * 2).min(92).max(1);
-        let height = area.height.saturating_sub(margin * 2).min(24).max(1);
+        let width = area.width.saturating_sub(margin * 2).clamp(1, 92);
+        let height = area.height.saturating_sub(margin * 2).clamp(1, 24);
         let dialog = Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,

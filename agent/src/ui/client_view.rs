@@ -363,15 +363,14 @@ impl ClientView {
                                     .map_err(|error| error.to_string())
                                     .and_then(|result| result),
                                 now,
-                            ) {
-                                if !self.warned {
-                                    self.warned = true;
-                                    app.notify(text(
-                                        app.language,
-                                        &format!("Could not keep the desk view: {error}"),
-                                        &format!("보기를 저장하지 못했습니다: {error}"),
-                                    ));
-                                }
+                            ) && !self.warned
+                            {
+                                self.warned = true;
+                                app.notify(text(
+                                    app.language,
+                                    &format!("Could not keep the desk view: {error}"),
+                                    &format!("보기를 저장하지 못했습니다: {error}"),
+                                ));
                             }
                         }
                         None => self.writing = Some((written, handle)),
@@ -933,8 +932,10 @@ mod tests {
     fn density_changes_save_immediately_and_corruption_disables_writes() {
         let mut view = view();
         let now = Instant::now();
-        let mut dense = UiState::default();
-        dense.density = Density::Dense;
+        let dense = UiState {
+            density: Density::Dense,
+            ..UiState::default()
+        };
         view.touched = true;
         assert_eq!(view.turn(dense.clone(), now), Some(dense.clone()));
         view.complete(
@@ -1060,8 +1061,10 @@ mod tests {
     fn missing_anchor_waits_for_catalog_recovery_but_user_input_cancels_it() {
         let mut view = view();
         let mut app = app();
-        let mut saved = UiState::default();
-        saved.scroll_anchor = Some("group:local/project/a".into());
+        let saved = UiState {
+            scroll_anchor: Some("group:local/project/a".into()),
+            ..UiState::default()
+        };
         view.restored = Some(saved);
         view.rows_shown(&mut app, true, true, false, false);
         assert!(view.restored.is_some());

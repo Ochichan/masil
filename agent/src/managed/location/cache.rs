@@ -229,25 +229,25 @@ impl Cache {
             let mut state = lock(&self.inner.state);
             if state.pending.get(&cwd) == Some(&generation) {
                 state.pending.remove(&cwd);
-                if state.generations.get(&cwd) == Some(&generation) {
-                    if let JobResult::Complete { identity, value } = result {
-                        if let Some(previous) = state.current.remove(&cwd) {
-                            state.entries.remove(&previous);
-                        }
-                        state.use_counter = state.use_counter.wrapping_add(1);
-                        let key = CacheKey {
-                            cwd: cwd.clone(),
-                            identity,
-                        };
-                        let entry = Entry {
-                            value,
-                            expires_at: self.inner.clock.now() + self.inner.ttl,
-                            last_used: state.use_counter,
-                        };
-                        state.entries.insert(key.clone(), entry);
-                        state.current.insert(cwd.clone(), key);
-                        evict(&mut state, self.inner.entry_limit);
+                if state.generations.get(&cwd) == Some(&generation)
+                    && let JobResult::Complete { identity, value } = result
+                {
+                    if let Some(previous) = state.current.remove(&cwd) {
+                        state.entries.remove(&previous);
                     }
+                    state.use_counter = state.use_counter.wrapping_add(1);
+                    let key = CacheKey {
+                        cwd: cwd.clone(),
+                        identity,
+                    };
+                    let entry = Entry {
+                        value,
+                        expires_at: self.inner.clock.now() + self.inner.ttl,
+                        last_used: state.use_counter,
+                    };
+                    state.entries.insert(key.clone(), entry);
+                    state.current.insert(cwd.clone(), key);
+                    evict(&mut state, self.inner.entry_limit);
                 }
                 clean_generation(&mut state, &cwd);
             }
@@ -601,7 +601,7 @@ mod tests {
         for _ in 0..4 {
             release_tx.send(()).unwrap();
         }
-        while lock(&cache.inner.state).pending.len() != 0 {
+        while !lock(&cache.inner.state).pending.is_empty() {
             assert!(Instant::now() < deadline, "jobs did not finish");
             std::thread::sleep(Duration::from_millis(2));
         }

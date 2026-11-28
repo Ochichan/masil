@@ -132,12 +132,12 @@ impl History {
         self.validate()?;
 
         let mut next = self.clone();
-        if next.entries.is_empty() {
-            if let Some(from) = from {
-                next.entries.push(from);
-                next.cursor = Some(0);
-                next.recent_order.push(0);
-            }
+        if next.entries.is_empty()
+            && let Some(from) = from
+        {
+            next.entries.push(from);
+            next.cursor = Some(0);
+            next.recent_order.push(0);
         }
 
         match next.cursor {

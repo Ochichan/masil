@@ -114,10 +114,10 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
         );
     }
     // Never replace a session created by a person or their configuration.
-    if let Ok(existing) = masil(server, &["list-sessions", "-F", "#{session_id}"]) {
-        if let Some(id) = existing.lines().next() {
-            return Ok(json!({"stage":"restored","session_id":id}));
-        }
+    if let Ok(existing) = masil(server, &["list-sessions", "-F", "#{session_id}"])
+        && let Some(id) = existing.lines().next()
+    {
+        return Ok(json!({"stage":"restored","session_id":id}));
     }
     let Some(name) = selected(socket)? else {
         return Ok(json!({"stage":"empty"}));

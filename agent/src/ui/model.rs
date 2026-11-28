@@ -804,14 +804,13 @@ impl App {
             self.last_click = None;
         }
         if self.groups.is_some() && !epoch_changed {
-            if let Some(top) = previous_top {
-                if let Some(index) = self
+            if let Some(top) = previous_top
+                && let Some(index) = self
                     .visual_rows()
                     .iter()
                     .position(|row| self.list_row_key(row) == top)
-                {
-                    self.list_scroll = index;
-                }
+            {
+                self.list_scroll = index;
             }
         } else {
             self.reveal_selection();
@@ -903,7 +902,7 @@ impl App {
 
     pub(crate) fn selected(&self) -> Option<&Observation> {
         let id = self.active_agent_id()?;
-        self.rows.iter().find(|row| &row.id == id)
+        self.rows.iter().find(|row| row.id == id)
     }
 
     pub(crate) fn selected_group(&self) -> Option<&Group> {
@@ -971,14 +970,13 @@ impl App {
         {
             self.overlay = None;
         }
-        if let Some(top) = top {
-            if let Some(position) = self
+        if let Some(top) = top
+            && let Some(position) = self
                 .visual_rows()
                 .iter()
                 .position(|row| self.list_row_key(row) == top)
-            {
-                self.list_scroll = position;
-            }
+        {
+            self.list_scroll = position;
         }
         self.cancel_interactions();
         self.inspector_cache = None;
@@ -1145,13 +1143,13 @@ impl App {
             return;
         }
         if let Some(id) = self.selected_id.clone() {
-            if !self.agent_is_visible(&id) {
-                if let Some(key) = self.group_key_for_agent(&id).map(str::to_owned) {
-                    self.latent_selected_id = Some(id);
-                    self.latent_restore_group = Some(key.clone());
-                    self.selected_id = None;
-                    self.selected_group = Some(key);
-                }
+            if !self.agent_is_visible(&id)
+                && let Some(key) = self.group_key_for_agent(&id).map(str::to_owned)
+            {
+                self.latent_selected_id = Some(id);
+                self.latent_restore_group = Some(key.clone());
+                self.selected_id = None;
+                self.selected_group = Some(key);
             }
         } else if let Some(id) = self.latent_selected_id.clone() {
             let key = self.group_key_for_agent(&id).map(str::to_owned);

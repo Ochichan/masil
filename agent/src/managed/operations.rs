@@ -394,6 +394,17 @@ pub enum ViewChange {
 /// profile and agent run (`composer_drafts`). A body stays until the person
 /// sends, empties or discards it, as queue bodies do (D8); past the quota a
 /// save is refused, and no draft is dropped to make room.
+/// Slots closed in the boot that bound them, and every slot each boot bound.
+type ClosedSessionSlots = (
+    std::collections::HashSet<(String, usize)>,
+    std::collections::HashSet<(String, usize)>,
+);
+/// Closed targets and closed slot indexes of one boot.
+type ClosedTargets = (
+    std::collections::HashSet<(String, String)>,
+    std::collections::HashSet<usize>,
+);
+
 const COMPOSER_DRAFTS_SCHEMA: &str = "
 CREATE TABLE composer_drafts (
   id TEXT PRIMARY KEY NOT NULL,
@@ -1974,13 +1985,7 @@ impl Store {
         &self,
         source: &str,
         digest: &str,
-    ) -> Result<
-        (
-            std::collections::HashSet<(String, usize)>,
-            std::collections::HashSet<(String, usize)>,
-        ),
-        String,
-    > {
+    ) -> Result<ClosedSessionSlots, String> {
         let pairs = |query: &str| -> Result<std::collections::HashSet<(String, usize)>, String> {
             let mut statement = self.conn.prepare(query).map_err(sql)?;
             statement
@@ -2076,13 +2081,7 @@ impl Store {
         boot: &str,
         digest: &str,
         after: u64,
-    ) -> Result<
-        (
-            std::collections::HashSet<(String, String)>,
-            std::collections::HashSet<usize>,
-        ),
-        String,
-    > {
+    ) -> Result<ClosedTargets, String> {
         let mut direct = self
             .conn
             .prepare(
@@ -7944,7 +7943,7 @@ mod tests {
         let other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
         let target = ("pane".into(), "%9".into(), 3);
         store
-            .workspace_record_closures(&source, boot, &[target.clone()], 10)
+            .workspace_record_closures(&source, boot, std::slice::from_ref(&target), 10)
             .unwrap();
         store
             .workspace_record_closures(&source, boot, &[target], 11)

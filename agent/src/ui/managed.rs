@@ -2521,7 +2521,7 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         if app.inbox.set_names(names) && app.inbox.open {
                             app.dirty = true;
                         }
-                        let mut routes = agents.values().filter(|agent| !(agent.endpoint_id.is_empty() || agent.endpoint_id == "local") && !agent.stale)
+                        let mut routes = agents.values().filter(|agent| !(agent.endpoint_id.is_empty() || agent.endpoint_id == "local" || agent.stale))
                             .map(|agent| (format!("{}::{}", agent.endpoint_id, agent.pane_id), agent.run.clone(), agent.endpoint_key.clone())).collect::<Vec<_>>();
                         routes.sort();
                         if app.inbox.set_routes(routes) { app.cancel_interactions(); app.dirty = true; }
@@ -2655,12 +2655,11 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                         app.dirty = true; continue;
                     }
                     Effect::AttentionPage { backward } => {
-                        if app.inbox.attention {
-                            if let Some(query) = attention_page_query(&attention_query, &app.inbox, *backward) {
+                        if app.inbox.attention
+                            && let Some(query) = attention_page_query(&attention_query, &app.inbox, *backward) {
                                 attention_query = query;
                                 app.inbox.begin_attention_page(); app.dirty = true;
                             }
-                        }
                         continue;
                     }
                     Effect::AttentionNavigate { .. } | Effect::InboxFocus { .. } => {
@@ -2745,11 +2744,9 @@ async fn drain_attention(tasks: &mut JoinSet<Work>, limit: Duration) -> Result<(
     tokio::time::timeout(limit, async {
         while let Some(completed) = tasks.join_next().await {
             let work = completed.map_err(|error| format!("attention outcome unconfirmed: {error}"))?;
-            if let Work::AttentionFocus(completion) = work {
-                if let Err(error) = completion.result {
-                    if error != "navigation_cancelled" { return Err(error); }
-                }
-            }
+            if let Work::AttentionFocus(completion) = work
+                && let Err(error) = completion.result
+                    && error != "navigation_cancelled" { return Err(error); }
         }
         Ok(())
     }).await.map_err(|_| "attention outcome unconfirmed: shutdown receipt deadline elapsed; inspect the target before retrying".to_owned())?
@@ -3238,6 +3235,7 @@ fn agent_to_plugin_json(agent: &Agent, socket: &std::path::Path) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_plugin_panel(
     tasks: &mut JoinSet<Work>,
     request_id: u64,
@@ -3484,6 +3482,7 @@ async fn record_navigation(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_history_navigation(
     navigation: &super::navigation_history::Navigation,
     selection: super::navigation_history::Selection,
@@ -3529,9 +3528,9 @@ fn activate_palette(
     let navigation = navigation.clone();
     match target {
         palette::Target::Agent { id, identity, .. } => {
-            if !agents
+            if agents
                 .get(&id)
-                .is_some_and(|agent| palette_agent_identity(agent) == identity)
+                .is_none_or(|agent| palette_agent_identity(agent) != identity)
                 || !app.select_id(&id)
             {
                 app.notify(message(

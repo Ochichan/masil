@@ -734,9 +734,10 @@ mod tests {
     }
 
     fn history(revision: u64) -> History {
-        let mut history = History::default();
-        history.revision = revision;
-        history
+        History {
+            revision,
+            ..History::default()
+        }
     }
 
     fn groups() -> State {

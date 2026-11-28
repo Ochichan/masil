@@ -8,7 +8,7 @@ fn canonical_socket(socket: &str) -> Result<PathBuf, String> {
 }
 
 pub(super) fn record(socket: &str, boot: &str, pairs: &[String]) -> Result<(), String> {
-    if pairs.is_empty() || pairs.len() % 3 != 0 || pairs.len() > 384 {
+    if pairs.is_empty() || !pairs.len().is_multiple_of(3) || pairs.len() > 384 {
         return Err("record-close requires 1 to 128 kind/target/sequence triples".into());
     }
     let targets: Vec<_> = pairs
