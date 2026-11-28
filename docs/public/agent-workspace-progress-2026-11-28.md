@@ -3,7 +3,7 @@
 - 기준일: 2026-11-28
 - 기준 브랜치: `feat/agent-workspace`
 - 제품 코드 기준 커밋: `718c2a5`
-- 상태: M-12까지 구현·검증·커밋한 뒤 사용자 요청으로 일시 중단
+- 상태: M-12까지 구현·검증·커밋한 뒤 사용자 요청으로 일시 중단. 2026-11-28 재개 후 M-02, M-01 완료
 
 이 문서는 지금까지 구현한 사용자 기능, 검증 근거, 남은 작업, 다음 작업자가 알아야 할 실행 경계를 정리한다. 이 문서를 작성하면서 제품 구현을 다시 시작하지 않았다. 아래의 재개 순서와 미확정 설계는 다음 구현을 위한 제안이다.
 
@@ -20,7 +20,7 @@
 
 ## 1. 현재 위치
 
-승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-02부터 M-12까지 11개다. M-02는 재개 후 2026-11-28에 완료했다. M-01은 중간에 끊긴 배치 복구까지 구현했지만, 실제 PTY 확인이 남아 진행 중으로 둔다. M-13부터 M-44까지 32개는 이 계획의 완료 기준으로 아직 미완료다.
+승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-01부터 M-12까지 12개다. M-02와 M-01은 재개 후 2026-11-28에 완료했다. M-13부터 M-44까지 32개는 이 계획의 완료 기준으로 아직 미완료다.
 
 미완료가 기존 기능 자체의 부재를 뜻하지는 않는다. 큐, worktree, 파일 diff, 알림, 모바일 연결, 음성 입력 등의 기반은 이미 있다. 이번 계획은 이 기반을 사용자 진입점, 상태 보존, 충돌 처리, 원격 식별자와 연결하고 완료 조건을 검증하는 작업이다. 기능 개수만으로 남은 개발 시간을 산정하지 않는다.
 
@@ -142,7 +142,7 @@ masil-agent session policy
 
 ## 4. 기본 흐름은 있지만 완료하지 않은 두 기능
 
-### M-01. 마지막 세션·에이전트 자동 복원
+### M-01. 마지막 세션·에이전트 자동 복원 (2026-11-28 완료)
 
 이미 구현한 내용:
 
@@ -163,11 +163,13 @@ masil-agent session policy
 
 검증: 생성된 pane 재사용과 관련 없는 입력·현재 창 보존, 바뀐 창, 바인딩 전에 닫은 창과 session, 저장된 첫 pane이 이전 boot에 닫힌 session, 사람의 창만 남은 session, 옮긴 창, agent 등록 중 helper 종료, 배치 오류, startup 대기, 서버 종료 뒤 재시작, provider 부재 뒤 autosave와 두 번째 재시작에서 참조 유지를 test로 확인했다. `make test-ci` 138개 통과.
 
-남은 것:
+완료한 남은 조건 (2026-11-28):
 
-1. 실제 PTY에서 메뉴 동작과 다른 client focus 보존을 확인한다. 이 확인 전에는 M-01을 완료로 표시하지 않는다.
-2. resume 시작 시점에 core 대기열에 남은 닫힘은 아직 기록되지 않아 그 창이 다시 생길 수 있다(후속).
-3. session을 닫은 뒤 서버가 종료되면 다음 cold start가 그 session의 만들지 않은 창을 만든다(후속).
+1. 실제 PTY 확인: client 두 개를 붙인 상태에서 복원 결과 메뉴를 열고 `l`을 눌렀다. 배치가 완성되고 agent가 재개됐으며, 두 client의 session·window·pane과 다른 session의 미전송 입력은 그대로였다(`test_layout_resume_menu_keeps_every_client_where_it_was`).
+2. core 대기열의 닫힘: core가 `#{masil_workspace_closes_pending}`을 제공한다. `resume-layout`은 저장소 잠금을 잡기 전에 대기열이 빌 때까지 최대 10초 기다린다. pane 목록을 읽는 사이에 닫힘이 들어오면 `closes_pending`으로 거절하고 아무것도 만들지 않는다. 기록 helper를 1초 늦춘 상태에서 닫은 창이 다시 생기지 않는 것을 확인했다.
+3. 닫은 session과 서버 종료: 복원이 만든 session을 사람이 닫으면, 그 boot에서 만들지 않은 slot은 다음 cold start에서도 만들지 않는다. 그 boot에서 만든 slot은 기존 pane 닫힘 규칙을 따르므로 다른 session으로 옮긴 창은 남는다.
+
+남은 한계: session의 첫 pane이 만들어진 뒤 binding이 기록되기 전에 helper가 죽고 그 session을 닫으면 session id가 없어 3번 규칙이 적용되지 않는다. 그 경우 cold start는 이전처럼 만들지 않은 창을 만든다. 닫힘이 resume 도중에 들어와 거절되면 사용자가 다시 실행해야 한다. 기록 helper가 두 번 실패해 core가 닫힘을 버리면(`@masil-workspace-close-error`) 대기열은 빈 것으로 보이므로, 그 창은 resume에서 다시 생긴다. 이전 core로 시작한 서버는 대기 상태를 알려 주지 않으므로 기다리지 않는다.
 
 주요 코드: [startup.rs](/Users/ochi/Documents/Projects/masil/agent/src/session/startup.rs), [recovery.rs](/Users/ochi/Documents/Projects/masil/agent/src/session/recovery.rs), [session.rs](/Users/ochi/Documents/Projects/masil/agent/src/session.rs), [managed/store.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/store.rs), [operations.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/operations.rs).
 
