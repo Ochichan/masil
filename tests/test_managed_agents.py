@@ -401,6 +401,7 @@ contains = ["STATE:idle"]
         self.assertNotEqual(self.cli('prompt', 'builder', 'new work', check=False).returncode, 0)
         self.assertEqual(self.cli('prompt-receipt', 'builder')['stage'], 'delivered')
         self.cli('send-keys', 'builder', 'blocked', 'Enter')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'blocked')
         self.assertNotEqual(self.cli('prompt', 'builder', 'yes', check=False).returncode, 0)
         self.assertEqual(self.cli('get', 'builder')['state'], 'blocked')
 
