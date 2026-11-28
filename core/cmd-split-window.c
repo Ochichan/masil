@@ -40,12 +40,13 @@ const struct cmd_entry cmd_new_pane_entry = {
 	.name = "new-pane",
 	.alias = "newp",
 
-	.args = { "AbB:Cc:Dde:EfF:hIkl:KLMm:Op:PR:s:S:t:T:vWx:X:y:Y:Z", 0, -1, NULL },
+	.args = { "AbB:Cc:Dde:EfF:hIkl:KLMm:Op:PR:s:S:t:T:U:vWx:X:y:Y:Z", 0, -1, NULL },
 	.usage = "[-AbCDefhIkKLMOPvWZ] [-B border-lines] "
 		 "[-c start-directory] [-e environment] "
 		 "[-F format] [-l size] [-m message] [-p percentage] "
 		 "[-s style] [-S active-border-style] "
-		 "[-R inactive-border-style] [-T title] [-x width] [-y height] "
+		 "[-R inactive-border-style] [-T title] [-U restore-binding] "
+		 "[-x width] [-y height] "
 		 "[-X x-position] [-Y y-position] " CMD_TARGET_PANE_USAGE " "
 		 "[shell-command [argument ...]]",
 
@@ -107,6 +108,8 @@ cmd_split_window_exec(struct cmd *self, struct cmdq_item *item)
 			return (CMD_RETURN_ERROR);
 		}
 	}
+	if (masil_restore_binding_check(item, args) != 0)
+		return (CMD_RETURN_ERROR);
 
 	if (window_active_pane_is_over_zoom(w))
 		restore_zoom = 1;
@@ -257,6 +260,7 @@ cmd_split_window_exec(struct cmd *self, struct cmdq_item *item)
 	}
 	if (masil_launch != NULL)
 		masil_launch_context_pane_created(masil_launch, new_wp);
+	masil_restore_binding_apply(args, new_wp);
 	if (args_has(args, 'K') && args_has(args, 'O'))
 		new_wp->flags |= PANE_CAPTUREALLKEYS;
 	if (args_has(args, 'C') && args_has(args, 'O'))

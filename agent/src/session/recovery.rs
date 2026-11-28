@@ -9,8 +9,18 @@ use sha2::{Digest, Sha256};
 /// Serializes recovery's load-and-pin with autosave's pin-check-and-prune.
 /// A busy writer can defer pruning; a resume retries before any effect.
 pub(super) fn storage_lock(socket: &str) -> Result<Option<File>, String> {
+    private_lock(socket, "storage")
+}
+
+/// Held by the startup helper and by a layout resume for their whole run, so
+/// a resume cannot run beside a helper that is still placing or launching.
+pub(super) fn startup_lock(socket: &str) -> Result<Option<File>, String> {
+    private_lock(socket, "startup")
+}
+
+fn private_lock(socket: &str, kind: &str) -> Result<Option<File>, String> {
     let source = Source::current(socket)?;
-    let path = snapshot_dir()?.join(format!(".workspace-storage-{}.lock", source.server_key));
+    let path = snapshot_dir()?.join(format!(".workspace-{kind}-{}.lock", source.server_key));
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -26,7 +36,9 @@ pub(super) fn storage_lock(socket: &str) -> Result<Option<File>, String> {
         || metadata.mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
-        return Err("workspace storage lock must be a private regular file you own".into());
+        return Err(format!(
+            "workspace {kind} lock must be a private regular file you own"
+        ));
     }
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();

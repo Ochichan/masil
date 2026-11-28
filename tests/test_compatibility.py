@@ -172,6 +172,28 @@ class BasicContracts(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertNotIn('refused', server.text('list-sessions', '-F', '#{session_name}'))
 
+    def test_restore_binding_is_set_as_the_pane_is_created(self):
+        with Server(MASIL) as server:
+            created = [
+                server.text('new-session', '-dR', '-s', 'bound', '-U', 'workspace.ab.0',
+                            '-P', '-F', '#{pane_id}').strip(),
+                server.text('new-window', '-dE', '-t', 'bound:5', '-U', 'workspace.ab.1',
+                            '-P', '-F', '#{pane_id}').strip(),
+                server.text('new-pane', '-dE', '-t', 'bound:5', '-U', 'workspace.ab.2',
+                            '-P', '-F', '#{pane_id}').strip(),
+            ]
+            self.assertEqual([server.text('show-options', '-pqv', '-t', pane,
+                                          '@masil-restore-binding').strip() for pane in created],
+                             ['workspace.ab.0', 'workspace.ab.1', 'workspace.ab.2'])
+            before = server.text('list-panes', '-a', '-F', '#{pane_id}')
+            for command in (['new-pane', '-d', '-t', 'bound:5', '-U', 'bad tag'],
+                            ['new-window', '-d', '-t', 'bound:', '-U', ''],
+                            ['new-window', '-d', '-t', 'bound:', '-U', 'x' * 129],
+                            ['split-window', '-d', '-t', 'bound:5', '-U', 'workspace.ab.3']):
+                refused = server.run(*command, check=False)
+                self.assertNotEqual(refused.returncode, 0, command)
+            self.assertEqual(server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
+
     def test_control_mode_round_trip(self):
         with Server(MASIL) as server:
             child = subprocess.Popen(

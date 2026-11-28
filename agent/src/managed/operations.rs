@@ -1714,6 +1714,17 @@ impl Store {
                             .is_ok_and(|n| n > 0 && n <= i64::MAX as u64)
                 }) && id(pane, '%')
             }),
+            // A restore pane's creation tag: workspace.<snapshot digest>.<slot>.
+            "binding" => target
+                .strip_prefix("workspace.")
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(digest, slot)| {
+                    digest.len() == 64
+                        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        && !slot.is_empty()
+                        && slot.bytes().all(|b| b.is_ascii_digit())
+                        && slot.parse::<usize>().is_ok_and(|n| n < 4096)
+                }),
             "link" => {
                 let fields: Vec<_> = target.split(':').collect();
                 matches!(fields.as_slice(), [session, window, index] if id(session, '$') && id(window, '@')
@@ -1773,6 +1784,116 @@ impl Store {
             .map_err(sql)?;
         }
         tx.commit().map_err(sql)
+    }
+
+    /// Slots of `digest` whose restore pane closed before its binding was
+    /// written, in any boot: the creation tag names the slot. A slot bound in
+    /// the boot of the close is recorded against its pane, so it is left out.
+    pub(crate) fn workspace_closed_tags(
+        &self,
+        source: &str,
+        digest: &str,
+    ) -> Result<std::collections::HashSet<usize>, String> {
+        let prefix = format!("workspace.{digest}.");
+        let mut tagged = self
+            .conn
+            .prepare(
+                "SELECT boot,target FROM workspace_closures WHERE source=?1 AND kind='binding'",
+            )
+            .map_err(sql)?;
+        let targets = tagged
+            .query_map(params![source], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        let mut bound = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT boot,slot FROM workspace_bindings WHERE source=?1 AND snapshot=?2",
+            )
+            .map_err(sql)?;
+        let bound: std::collections::HashSet<(String, usize)> = bound
+            .query_map(params![source, digest], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })
+            .map_err(sql)?
+            .collect::<Result<_, _>>()
+            .map_err(sql)?;
+        Ok(targets
+            .into_iter()
+            .filter_map(|(boot, target)| {
+                let slot = target.strip_prefix(&prefix)?.parse::<usize>().ok()?;
+                (!bound.contains(&(boot, slot))).then_some(slot)
+            })
+            .collect())
+    }
+
+    /// Slots of `digest` closed in `boot`, bound or not, and the session
+    /// each slot bound in `boot` was created in.
+    pub(crate) fn workspace_boot_closures(
+        &self,
+        source: &str,
+        digest: &str,
+        boot: &str,
+    ) -> Result<
+        (
+            std::collections::HashSet<usize>,
+            std::collections::HashMap<usize, String>,
+        ),
+        String,
+    > {
+        let mut bound = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT b.slot FROM workspace_bindings b
+            JOIN workspace_closures c ON c.source=b.source AND c.boot=b.boot
+            WHERE b.source=?1 AND b.snapshot=?2 AND b.boot=?3 AND (
+              (c.kind='pane' AND c.target=b.pane_id) OR
+              (c.kind='linkpane' AND c.target=b.link_id || ':' || b.pane_id))",
+            )
+            .map_err(sql)?;
+        let mut closed: std::collections::HashSet<usize> = bound
+            .query_map(params![source, digest, boot], |r| {
+                r.get::<_, i64>(0).map(|n| n as usize)
+            })
+            .map_err(sql)?
+            .collect::<Result<_, _>>()
+            .map_err(sql)?;
+        let prefix = format!("workspace.{digest}.");
+        let mut tagged = self
+            .conn
+            .prepare(
+                "SELECT target FROM workspace_closures WHERE source=?1 AND boot=?2 AND kind='binding'",
+            )
+            .map_err(sql)?;
+        for target in tagged
+            .query_map(params![source, boot], |r| r.get::<_, String>(0))
+            .map_err(sql)?
+        {
+            if let Some(slot) = target
+                .map_err(sql)?
+                .strip_prefix(&prefix)
+                .and_then(|slot| slot.parse::<usize>().ok())
+            {
+                closed.insert(slot);
+            }
+        }
+        let mut sessions = self
+            .conn
+            .prepare(
+                "SELECT slot,session_id FROM workspace_bindings WHERE source=?1 AND snapshot=?2 AND boot=?3",
+            )
+            .map_err(sql)?;
+        let sessions = sessions
+            .query_map(params![source, digest, boot], |r| {
+                Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?))
+            })
+            .map_err(sql)?
+            .collect::<Result<_, _>>()
+            .map_err(sql)?;
+        Ok((closed, sessions))
     }
 
     pub(crate) fn workspace_closed(
@@ -1968,6 +2089,34 @@ impl Store {
             return Err("workspace outcome has no admitted placement".into());
         }
         Self::restore_set_in(&tx, plan, name, target, now)?;
+        tx.commit().map_err(sql)
+    }
+
+    /// Records a refused workspace slot unless this boot already has a row
+    /// for it, which may name a placed pane or a launch.
+    pub(crate) fn workspace_refuse_set(
+        &mut self,
+        plan: i64,
+        name: &str,
+        target: &RestoreTarget,
+        now: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        Self::check_reader_in(&tx)?;
+        let previous: Option<Option<String>> = tx
+            .query_row(
+                "SELECT boot FROM restore_targets WHERE plan_id=?1 AND target=?2",
+                params![plan, target.index as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        if previous.is_none_or(|boot| boot != target.boot) {
+            Self::restore_set_in(&tx, plan, name, target, now)?;
+        }
         tx.commit().map_err(sql)
     }
 

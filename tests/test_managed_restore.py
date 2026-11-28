@@ -544,6 +544,293 @@ class ManagedRestore(_ManagedAgents):
         self.assertNotEqual(again.returncode, 0)
         self.assertEqual(len(self.cli('list')['agents']), 1)
 
+    def interrupted_startup(self, product=False):
+        """A saved workspace whose startup helper dies after its first new-window.
+
+        main:0 is created whole, main:1 (the native agent and a shell) has only
+        its first pane and main:5 (two shells) does not exist yet. A product
+        server runs the masil layer, which records explicit closes.
+        """
+        self.start('builder')
+        self.report_session('builder', 'interrupted-native-session')
+        self.server.run('split-window', '-d', '-h', '-t', 'main:1', '/bin/sh')
+        self.server.run('new-window', '-d', '-t', 'main:5', '/bin/sh')
+        self.server.run('split-window', '-d', '-h', '-t', 'main:5', '/bin/sh')
+        saved = self.session_cli('save', '--auto')['snapshot']
+        before = len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines())
+        if product:
+            (self.server.path / '.tmux.conf').write_text(
+                'set -s exit-empty off\nset -g @masil-session-autosave off\n')
+            self.server.run('kill-server', check=False)
+            wait_for(lambda: not server_alive(self.server), timeout=5)
+            subprocess.run([str(MASIL), '-S', str(self.server.socket), 'start-server'],
+                           env=self.env, check=True, capture_output=True, timeout=10)
+        else:
+            self.restart_empty_server()
+        # The hook runs before the helper reads the reply to its new-window.
+        # [s] keeps the pattern from matching the shell that runs pkill.
+        pattern = f'[s]ession --socket {self.server.socket} startup'
+        self.server.run('set-hook', '-g', 'after-new-window',
+                        f'run-shell "pkill -9 -f \'{pattern}\'"')
+        killed = self.session_cli('startup', check=False)
+        self.assertEqual(killed.returncode, -9, killed.stdout + killed.stderr)
+        self.server.run('set-hook', '-gu', 'after-new-window')
+        panes = self.server.text('list-panes', '-a', '-F', '#{window_index}').split()
+        self.assertEqual(sorted(panes), ['0', '1'])
+        return saved, before
+
+    def window_panes(self, target):
+        return self.server.text('list-panes', '-t', target, '-F',
+                                '#{pane_id} #{pane_floating_flag}').splitlines()
+
+    def test_interrupted_layout_resume_adopts_created_panes_and_creates_only_missing(self):
+        saved, before = self.interrupted_startup()
+        self.assertEqual(self.server.text('show-options', '-gv', '@masil-workspace-restoring').strip(), 'on')
+        refused = self.session_cli('save', '--auto', check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('still preparing its layout', refused.stderr)
+        layout = self.session_cli('report')['layout']
+        self.assertEqual((layout['stage'], layout['snapshot'], layout['can_resume']),
+                         ('layout_pending', saved, True), layout)
+        # Someone else's session, with typed but unsent input and its own window.
+        self.server.run('new-session', '-d', '-s', 'user', '/bin/sh')
+        self.server.run('new-window', '-d', '-t', 'user:', '/bin/sh')
+        self.server.run('send-keys', '-t', 'user:0', '-l', 'unsent words')
+        wait_for(lambda: 'unsent words' in self.server.text('capture-pane', '-p', '-t', 'user:0'), 4)
+        existing = set(self.server.text('list-panes', '-a', '-F', '#{pane_id}').split())
+        for digest, boot in [('0' * 64, layout['boot']), (layout['digest'], 'stale-boot')]:
+            mismatch = self.session_cli('resume-layout', digest, boot, check=False)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn('identity_mismatch', mismatch.stderr)
+
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual(result['stage'], 'ready', result)
+        self.assertEqual((result['created'], result['refused'], result['resumed'], result['failed']),
+                         (3, [], 1, 0), result)
+        main = self.server.text('list-panes', '-s', '-t', 'main', '-F', '#{pane_id}').split()
+        self.assertEqual(len(main), before)
+        self.assertTrue(existing <= set(self.server.text('list-panes', '-a', '-F', '#{pane_id}').split()))
+        self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F', '#{window_index}').split(),
+                         ['0', '1', '5'])
+        for window in ['main:1', 'main:5']:
+            panes = self.window_panes(window)
+            self.assertEqual(len(panes), 2, panes)
+            self.assertTrue(all(line.endswith(' 0') for line in panes), panes)
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 6)
+        self.assertIn('unsent words', self.server.text('capture-pane', '-p', '-t', 'user:0'))
+        self.assertEqual(self.server.text('display-message', '-p', '-t', 'user:', '#{window_index}').strip(), '0')
+        self.assertEqual(self.server.text('show-options', '-gv', '@masil-workspace-restoring').strip(), 'off')
+        self.assertIsNone(self.session_cli('report')['layout'])
+
+        again = self.session_cli('resume-layout', layout['digest'], layout['boot'], check=False)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn('layout_absent', again.stderr)
+        self.assertEqual(len(self.cli('list')['agents']), 1)
+        latest = self.session_cli('save', '--auto')['snapshot']
+        self.assertEqual([slot['native_session_ref'] for slot in self.session_cli('slots', latest)['slots']],
+                         ['interrupted-native-session'])
+
+    def test_interrupted_layout_resume_leaves_a_changed_window_and_keeps_its_reference(self):
+        saved, _ = self.interrupted_startup()
+        builder = self.window_panes('main:1')
+        self.assertEqual(len(builder), 1)
+        mine = self.server.text('split-window', '-d', '-t', 'main:1', '-P', '-F', '#{pane_id}', '/bin/sh').strip()
+        self.server.run('send-keys', '-t', mine, '-l', 'typed by me')
+        wait_for(lambda: 'typed by me' in self.server.text('capture-pane', '-p', '-t', mine), 4)
+        layout = self.session_cli('report')['layout']
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual(result['stage'], 'layout_partial', result)
+        self.assertEqual(result['refused'], [{'session': 'main', 'window': 1, 'reason': 'window_changed'}])
+        self.assertEqual((result['created'], result['refused_slots'], result['resumed']), (2, 1, 0), result)
+        self.assertEqual([line.split()[0] for line in self.window_panes('main:1')],
+                         [builder[0].split()[0], mine])
+        self.assertIn('typed by me', self.server.text('capture-pane', '-p', '-t', mine))
+        self.assertEqual(len(self.window_panes('main:5')), 2)
+        self.assertEqual(self.cli('list')['agents'], [])
+        report = self.session_cli('report')
+        self.assertEqual((report['layout']['stage'], report['layout']['can_resume']), ('layout_partial', False))
+        target = next(row for row in report['targets'] if row['snapshot'] == saved)
+        self.assertEqual((target['name'], target['status'], target['reason'], target['can_retry']),
+                         ('builder', 'held', 'layout_window_changed', False), target)
+        # Autosave runs again, and the refused slot's snapshot stays readable.
+        self.session_cli('save', '--auto')
+        self.assertEqual(self.session_cli('slots', saved)['slots'][0]['native_session_ref'],
+                         'interrupted-native-session')
+        again = self.session_cli('resume-layout', layout['digest'], layout['boot'], check=False)
+        self.assertIn('layout_absent', again.stderr)
+
+    def test_interrupted_layout_restarts_from_the_original_snapshot_after_server_exit(self):
+        saved, before = self.interrupted_startup()
+        self.restart_empty_server()
+        restored = self.session_cli('startup')
+        self.assertEqual((restored['snapshot'], restored['layout_complete'], restored['resumed']),
+                         (saved, True, 1), restored)
+        self.assertEqual(len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()), before)
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 6)
+
+    def test_interrupted_layout_resume_does_not_recreate_a_window_closed_before_binding(self):
+        self.interrupted_startup(product=True)
+        tag = self.server.text('display-message', '-p', '-t', 'main:1', '#{@masil-restore-binding}').strip()
+        self.assertTrue(tag.startswith('workspace.'), tag)
+        self.server.run('kill-window', '-t', 'main:1')
+        wait_for(lambda: closure_recorded(self.server, 'binding', tag), timeout=5)
+        layout = self.session_cli('report')['layout']
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual(result['stage'], 'ready', result)
+        self.assertEqual((result['created'], result['resumed']), (2, 0), result)
+        self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F', '#{window_index}').split(),
+                         ['0', '5'])
+        self.assertEqual(self.cli('list')['agents'], [])
+
+    def test_interrupted_layout_resume_does_not_recreate_a_session_closed_before_binding(self):
+        self.interrupted_startup(product=True)
+        tag = self.server.text('display-message', '-p', '-t', 'main:0', '#{@masil-restore-binding}').strip()
+        self.server.run('new-session', '-d', '-s', 'user', '/bin/sh')
+        self.server.run('kill-session', '-t', 'main')
+        wait_for(lambda: closure_recorded(self.server, 'binding', tag), timeout=5)
+        layout = self.session_cli('report')['layout']
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual((result['stage'], result['created'], result['resumed']), ('ready', 0, 0), result)
+        self.assertEqual(self.server.text('list-sessions', '-F', '#{session_name}').split(), ['user'])
+        self.assertEqual(self.cli('list')['agents'], [])
+
+    def test_interrupted_layout_resume_finds_a_closed_session_whose_saved_first_pane_was_filtered(self):
+        self.interrupted_startup(product=True)
+        # The saved first pane closes in this boot, so the next boot's helper
+        # builds main from a later slot.
+        first = self.server.text('display-message', '-p', '-t', 'main:0', '#{pane_id}').strip()
+        self.server.run('kill-window', '-t', 'main:0')
+        wait_for(lambda: closure_recorded(self.server, 'pane', first), timeout=5)
+        self.server.run('kill-server', check=False)
+        wait_for(lambda: not server_alive(self.server), timeout=5)
+        subprocess.run([str(MASIL), '-S', str(self.server.socket), 'start-server'],
+                       env=self.env, check=True, capture_output=True, timeout=10)
+        pattern = f'[s]ession --socket {self.server.socket} startup'
+        # The helper stops at main:1's split, before main:5 exists.
+        self.server.run('set-hook', '-g', 'after-split-window', f'run-shell "pkill -9 -f \'{pattern}\'"')
+        killed = self.session_cli('startup', check=False)
+        self.assertEqual(killed.returncode, -9, killed.stdout + killed.stderr)
+        self.server.run('set-hook', '-gu', 'after-split-window')
+        self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F', '#{window_index}').split(), ['1'])
+        builder = self.server.text('display-message', '-p', '-t', 'main:1', '#{pane_id}').strip()
+        self.server.run('new-session', '-d', '-s', 'user', '/bin/sh')
+        self.server.run('kill-session', '-t', 'main')
+        wait_for(lambda: closure_recorded(self.server, 'pane', builder), timeout=5)
+        layout = self.session_cli('report')['layout']
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual((result['stage'], result['created'], result['resumed']), ('ready', 0, 0), result)
+        self.assertEqual(self.server.text('list-sessions', '-F', '#{session_name}').split(), ['user'])
+
+    def test_interrupted_layout_resume_refuses_a_session_the_person_kept_with_their_own_window(self):
+        saved, _ = self.interrupted_startup(product=True)
+        tag = self.server.text('display-message', '-p', '-t', 'main:1', '#{@masil-restore-binding}').strip()
+        mine = self.server.text('new-window', '-d', '-t', 'main:7', '-P', '-F', '#{window_id}', '/bin/sh').strip()
+        self.server.run('kill-window', '-t', 'main:0')
+        self.server.run('kill-window', '-t', 'main:1')
+        wait_for(lambda: closure_recorded(self.server, 'binding', tag), timeout=5)
+        layout = self.session_cli('report')['layout']
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual((result['stage'], result['created'], result['resumed']), ('layout_partial', 0, 0), result)
+        self.assertEqual(result['refused'], [{'session': 'main', 'window': 5, 'reason': 'session_changed'}])
+        self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F', '#{window_index} #{window_id}').split(),
+                         ['7', mine])
+
+    def test_interrupted_layout_resume_with_an_error_exits_nonzero_and_stays_pending(self):
+        self.interrupted_startup()
+        self.server.run('set-option', '-p', '-t', 'main:1', '@masil-restore-slot', 'workspace.other.1')
+        layout = self.session_cli('report')['layout']
+        failed = self.session_cli('resume-layout', layout['digest'], layout['boot'], check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('layout_incomplete', failed.stderr)
+        self.assertEqual(self.server.text('show-options', '-gv', '@masil-workspace-restoring').strip(), 'on')
+        self.assertEqual(self.session_cli('report')['layout']['stage'], 'layout_pending')
+        self.assertEqual(self.cli('list')['agents'], [])
+
+    def test_interrupted_layout_resume_with_a_missing_provider_keeps_the_reference(self):
+        wrapper = self.server.path / 'removed-provider'
+        wrapper.mkdir()
+        (wrapper / 'codex').write_text(f"#!/bin/sh\nexec {self.fixture / 'codex'} \"$@\"\n")
+        (wrapper / 'codex').chmod(0o755)
+        self.env['PATH'] = f"{wrapper}:{self.env['PATH']}"
+        saved, before = self.interrupted_startup()
+        (wrapper / 'codex').unlink()
+        layout = self.session_cli('report')['layout']
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual((result['stage'], result['created']), ('ready', 3), result)
+        target = next(row for row in self.session_cli('report')['targets'] if row['snapshot'] == saved)
+        self.assertNotEqual(target['status'], 'running', target)
+        # The reference survives an autosave and a second restart, where the
+        # provider is back and the agent resumes.
+        latest = self.session_cli('save', '--auto')['snapshot']
+        self.assertEqual([slot['native_session_ref'] for slot in self.session_cli('slots', latest)['slots']],
+                         ['interrupted-native-session'])
+        (wrapper / 'codex').write_text(f"#!/bin/sh\nexec {self.fixture / 'codex'} \"$@\"\n")
+        (wrapper / 'codex').chmod(0o755)
+        self.restart_empty_server()
+        restored = self.session_cli('startup')
+        self.assertEqual((restored['stage'], restored['resumed']), ('restored', 1), restored)
+        wait_for(lambda: self.cli('get', 'builder')['process'] == 'running', 6)
+        self.assertEqual(len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()), before)
+
+    def test_interrupted_layout_resume_keeps_a_window_the_person_moved(self):
+        self.interrupted_startup()
+        first = self.server.text('display-message', '-p', '-t', 'main:0', '#{window_id}').strip()
+        self.server.run('move-window', '-s', 'main:0', '-t', 'main:3')
+        layout = self.session_cli('report')['layout']
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual(result['stage'], 'ready', result)
+        self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F',
+                                          '#{window_index} #{window_id}').splitlines()[1],
+                         f'3 {first}')
+        self.assertEqual(self.server.text('list-windows', '-t', 'main', '-F', '#{window_index}').split(),
+                         ['1', '3', '5'])
+
+    def test_layout_resume_after_a_launch_before_the_stop_does_not_launch_again(self):
+        self.start('builder')
+        self.report_session('builder', 'launched-native-session')
+        self.server.run('new-window', '-d', '-t', 'main:5', '/bin/sh')
+        self.session_cli('save', '--auto')
+        self.restart_empty_server()
+        # The helper dies while it registers the launched agent, after its
+        # batch has reached the server and before the layout row is finished.
+        # An earlier kill leaves a launch that never registered, and the
+        # launched pane gives up and exits.
+        pattern = f'[s]ession --socket {self.server.socket} startup'
+        self.server.run('set-hook', '-g', 'after-set-option',
+                        f'if-shell -F "#{{@masil-agent-run-evidence}}" '
+                        f'{{ run-shell "pkill -9 -f \'{pattern}\'" }}')
+        killed = self.session_cli('startup', check=False)
+        self.server.run('set-hook', '-gu', 'after-set-option')
+        self.assertEqual(killed.returncode, -9, killed.stdout + killed.stderr)
+        layout = self.session_cli('report')['layout']
+        self.assertEqual((layout['stage'], layout['can_resume']), ('layout_pending', True), layout)
+        wait_for(lambda: len(self.cli('list')['agents']) == 1, 6)
+        agent = self.cli('list')['agents'][0]
+        result = self.session_cli('resume-layout', layout['digest'], layout['boot'])
+        self.assertEqual((result['stage'], result['created'], result['resumed'], result['errors']),
+                         ('ready', 0, 0, []), result)
+        self.assertEqual(self.server.text('show-options', '-gv', '@masil-workspace-restoring').strip(), 'off')
+        self.assertIsNone(self.session_cli('report')['layout'])
+        agents = self.cli('list')['agents']
+        self.assertEqual([(a['pane_id'], a['run']) for a in agents], [(agent['pane_id'], agent['run'])])
+        self.session_cli('save', '--auto')
+
+    def test_layout_resume_waits_for_a_running_startup(self):
+        self.interrupted_startup()
+        layout = self.session_cli('report')['layout']
+        directory = Path(self.env['HOME']) / '.local/share/masil/sessions'
+        source = self.session_cli('policy')['source']['server_key']
+        fd = os.open(directory / f'.workspace-startup-{source}.lock', os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertFalse(self.session_cli('report')['layout']['can_resume'])
+            busy = self.session_cli('resume-layout', layout['digest'], layout['boot'], check=False)
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn('startup_running', busy.stderr)
+        finally:
+            os.close(fd)
+        self.assertEqual(len(self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()), 2)
+
     def test_autosave_captures_every_native_reference_past_the_management_bound(self):
         # Agent management bounds agent panes, not shells: plain shells take
         # the server past 64 panes and every agent stays managed.

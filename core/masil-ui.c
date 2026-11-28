@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,7 +291,10 @@ masil_workspace_closes_pending(void)
 void
 masil_workspace_closed(const char *kind, u_int id)
 {
-	char	*token;
+	struct window_pane		*wp;
+	struct options_entry		*entry;
+	char				*token;
+	const char			*tag;
 
 	if (strcmp(kind, "pane") == 0)
 		xasprintf(&token, "%%%u", id);
@@ -301,6 +305,19 @@ masil_workspace_closed(const char *kind, u_int id)
 	else
 		return;
 	masil_workspace_close_enqueue(kind, token);
+
+	/*
+	 * A restore pane can close before its helper records which slot it
+	 * fills; its creation tag still names the slot.
+	 */
+	if (strcmp(kind, "pane") != 0 || (wp = window_pane_find_by_id(id)) == NULL)
+		return;
+	entry = options_get_only(wp->options, "@masil-restore-binding");
+	if (entry == NULL || !options_is_string(entry))
+		return;
+	tag = options_get_string(wp->options, "@masil-restore-binding");
+	if (*tag != '\0')
+		masil_workspace_close_enqueue("binding", xstrdup(tag));
 }
 
 void
@@ -469,4 +486,41 @@ masil_ui_load(struct client *c, int flags)
 	}
 	load_cfg_from_buffer(masil_ui_layer, strlen(masil_ui_layer),
 	    "masil-ui-layer", c, NULL, NULL, flags, NULL);
+}
+
+/*
+ * Masil: -U on new-session, new-window and new-pane tags the created pane
+ * with the workspace restore slot it belongs to. The tag is set in the same
+ * command that creates the pane, so a helper that dies after asking for the
+ * pane still leaves a pane it can recognise later.
+ */
+int
+masil_restore_binding_check(struct cmdq_item *item, struct args *args)
+{
+	const char	*tag, *cp;
+
+	if ((tag = args_get(args, 'U')) == NULL)
+		return (0);
+	if (*tag == '\0' || strlen(tag) > MASIL_RESTORE_BINDING_MAX)
+		goto invalid;
+	for (cp = tag; *cp != '\0'; cp++) {
+		if (!isalnum((u_char)*cp) && *cp != '.' && *cp != '_' &&
+		    *cp != '-')
+			goto invalid;
+	}
+	return (0);
+
+invalid:
+	cmdq_error(item, "invalid restore binding");
+	return (-1);
+}
+
+void
+masil_restore_binding_apply(struct args *args, struct window_pane *wp)
+{
+	const char	*tag;
+
+	if ((tag = args_get(args, 'U')) != NULL && wp != NULL)
+		options_set_string(wp->options, "@masil-restore-binding", 0,
+		    "%s", tag);
 }

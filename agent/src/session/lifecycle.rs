@@ -112,6 +112,19 @@ impl BindingWriter {
         })
     }
 
+    /// The saved pane's slot index in this snapshot.
+    pub(super) fn slot(&self, session: &str, index: i64, origin: &str) -> Option<usize> {
+        self.slots
+            .get(&(session.to_owned(), index, origin.to_owned()))
+            .copied()
+    }
+
+    /// The tag a created pane carries in `@masil-restore-binding`: its slot ID.
+    pub(super) fn tag(&self, session: &str, index: i64, origin: &str) -> Option<String> {
+        self.slot(session, index, origin)
+            .map(|slot| recovery::slot_id(&self.digest, slot))
+    }
+
     pub(super) fn record(&mut self, binding: Binding) -> Result<(), String> {
         let (session, index, origin, pane, session_id, window_id, link_id) = binding;
         let slot = *self
@@ -127,6 +140,33 @@ impl BindingWriter {
     }
 }
 
+/// Slots of `digest` a person closed in `boot`, bound or not, and the
+/// session each slot bound in `boot` was created in.
+pub(super) fn boot_closures(
+    socket: &str,
+    snapshot: &Snapshot,
+    digest: &str,
+    boot: &str,
+) -> Result<
+    (
+        std::collections::HashSet<usize>,
+        std::collections::HashMap<usize, String>,
+    ),
+    String,
+> {
+    let Some(source) = &snapshot.source else {
+        return Ok(Default::default());
+    };
+    if crate::managed::operation_store_status(Path::new(socket))?.is_none() {
+        return Ok(Default::default());
+    }
+    Store::open(&canonical_socket(socket)?)?.workspace_boot_closures(
+        &source.server_key,
+        digest,
+        boot,
+    )
+}
+
 pub(super) fn filtered(
     socket: &str,
     snapshot: &Snapshot,
@@ -139,22 +179,30 @@ pub(super) fn filtered(
     if crate::managed::operation_store_status(Path::new(socket))?.is_none() {
         return Ok(filtered);
     }
-    let (closed, slots) = Store::open(&canonical_socket(socket)?)?.workspace_closed(
+    let store = Store::open(&canonical_socket(socket)?)?;
+    let (closed, slots) = store.workspace_closed(
         &source.server_key,
         snapshot.boot.as_deref().unwrap_or(""),
         digest,
         snapshot.close_sequence,
     )?;
+    // A tagged pane closed before it was bound. When it was the first pane
+    // of its window, restore had just created that window and the person
+    // closed it, so none of the window comes back.
+    let tagged = store.workspace_closed_tags(&source.server_key, digest)?;
     let contains =
         |kind: &str, target: &str| closed.contains(&(kind.to_owned(), target.to_owned()));
     let mut slot = 0;
     for session in &mut filtered.sessions {
         for window in &mut session.windows {
+            let window_closed = tagged.contains(&slot);
             let before = window.panes.len();
             window.panes.retain(|pane| {
-                let keep = !contains("pane", &pane.origin)
+                let keep = !window_closed
+                    && !contains("pane", &pane.origin)
                     && !contains("linkpane", &format!("{}:{}", window.link, pane.origin))
-                    && !slots.contains(&slot);
+                    && !slots.contains(&slot)
+                    && !tagged.contains(&slot);
                 slot += 1;
                 keep
             });

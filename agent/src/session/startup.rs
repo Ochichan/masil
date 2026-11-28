@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 pub(super) const RESTORING: &str = "@masil-workspace-restoring";
 const ATTEMPT_BOOT: &str = "@masil-workspace-startup-boot";
-const REPORT: &str = "@masil-workspace-restore-report";
+pub(super) const REPORT: &str = "@masil-workspace-restore-report";
 
 fn set(server: &Server, key: &str, value: &str) -> Result<(), String> {
     masil(server, &["set-option", "-gq", key, value]).map(drop)
@@ -50,7 +50,12 @@ fn selected(socket: &str) -> Result<Option<String>, String> {
     Ok(newest.map(|(_, name)| name))
 }
 
-fn prepare(plan: &mut RestorePlan, snapshot: &Snapshot, mode: policy::RestoreMode, digest: &str) {
+pub(super) fn prepare(
+    plan: &mut RestorePlan,
+    snapshot: &Snapshot,
+    mode: policy::RestoreMode,
+    digest: &str,
+) {
     let slots: HashMap<_, _> = snapshot
         .sessions
         .iter()
@@ -96,6 +101,8 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
     // Reject invalid explicit exclusions before creating any layout or claims.
     // Each launch reads them again, so edits during startup also take effect.
     policy::Exclusions::read(server)?;
+    let _startup_guard =
+        recovery::startup_lock(socket)?.ok_or("workspace startup is already running")?;
     let storage_guard =
         recovery::storage_lock(socket)?.ok_or("workspace storage is busy; startup has not run")?;
     let boot = masil(server, &["display-message", "-p", "#{masil_core_boot_id}"])?;
@@ -130,7 +137,7 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
         .build()
         .map_err(|error| error.to_string())?;
     let manager = Manager::new(PathBuf::from(socket), None)?;
-    runtime.block_on(manager.record_workspace_layout(&digest, &path, boot, false))?;
+    runtime.block_on(manager.record_workspace_layout(&digest, &path, boot, "layout_pending"))?;
     set(server, ATTEMPT_BOOT, boot)?;
     set(server, RESTORING, "on")?;
     let mut report = Report {
@@ -222,7 +229,7 @@ pub(super) fn run(server: &Server, socket: &str) -> Result<Value, String> {
     }
     let layout_complete = report.restored.len() == plan.sessions.len();
     if layout_complete {
-        runtime.block_on(manager.record_workspace_layout(&digest, &path, boot, true))?;
+        runtime.block_on(manager.record_workspace_layout(&digest, &path, boot, "ready"))?;
         set(server, RESTORING, "off")?;
     }
     let preferred = plan

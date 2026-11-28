@@ -16,6 +16,17 @@ struct RestoreReport {
     boot: String,
     targets: Vec<RestoreTarget>,
     layout_pending: bool,
+    #[serde(default)]
+    layout: Option<LayoutState>,
+}
+
+/// This boot's unfinished layout restore.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+struct LayoutState {
+    stage: String,
+    digest: String,
+    boot: String,
+    can_resume: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -242,6 +253,18 @@ fn reason_label(reason: &str, korean: bool) -> String {
             "recovery identity is invalid",
             "복원 식별 정보가 올바르지 않음",
         )),
+        "layout_window_changed" => Some((
+            "its window changed before the layout was finished",
+            "레이아웃을 마치기 전에 창이 바뀜",
+        )),
+        "layout_session_changed" => Some((
+            "its session changed before the layout was finished",
+            "레이아웃을 마치기 전에 세션이 바뀜",
+        )),
+        "layout_window_index_in_use" => Some((
+            "another window took its window number",
+            "다른 창이 창 번호를 차지함",
+        )),
         _ => None,
     };
     known
@@ -340,7 +363,8 @@ pub(super) fn menu(
         .to_owned());
     }
 
-    let extra_rows = usize::from(report.layout_pending);
+    let layout_row = report.layout_pending || report.layout.is_some();
+    let extra_rows = usize::from(layout_row);
     let page = page_for(
         report.targets.len(),
         geometry.height,
@@ -388,19 +412,48 @@ pub(super) fn menu(
         run_self(socket, client, &["report-menu", &page_number])?,
     );
     separator(&mut args);
-    if report.layout_pending {
-        disabled(
+    match &report.layout {
+        Some(layout) if layout.can_resume => action(
             &mut args,
             literal_label(
-                text(
-                    korean,
-                    "Layout restore is still pending",
-                    "레이아웃 복원이 아직 진행 중입니다",
-                ),
-                geometry.width.saturating_sub(BORDER_COLUMNS + 1),
+                text(korean, "Finish layout restore", "레이아웃 복원 마저 하기"),
+                action_width,
             )
             .ok_or_else(|| "report menu is too narrow".to_owned())?,
-        );
+            "l",
+            run_self(
+                socket,
+                client,
+                &["resume-layout", &layout.digest, &layout.boot],
+            )?,
+        ),
+        _ if layout_row => {
+            let partial = report
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.stage == "layout_partial");
+            disabled(
+                &mut args,
+                literal_label(
+                    if partial {
+                        text(
+                            korean,
+                            "Layout restored in part; changed windows were left as they are",
+                            "레이아웃을 일부만 복원했습니다. 바뀐 창은 그대로 두었습니다",
+                        )
+                    } else {
+                        text(
+                            korean,
+                            "Layout restore is still pending",
+                            "레이아웃 복원이 아직 진행 중입니다",
+                        )
+                    },
+                    geometry.width.saturating_sub(BORDER_COLUMNS + 1),
+                )
+                .ok_or_else(|| "report menu is too narrow".to_owned())?,
+            );
+        }
+        _ => {}
     }
 
     let label_width = geometry

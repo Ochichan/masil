@@ -2,7 +2,7 @@
 
 This work implements the approved 44-feature workspace plan. The native terminal and provider UI remain the execution surface. Changes ship in tested, reviewable commits. This ledger records delivered behavior, not merely available helper functions.
 
-The user requested a pause at the M-12 checkpoint on 2026-11-28. M-13 implementation has not started. Work resumed the same day. M-02 is now delivered; the open M-01 interrupted-layout acceptance gap remains alongside the remaining feature cards.
+The user requested a pause at the M-12 checkpoint on 2026-11-28. M-13 implementation has not started. Work resumed the same day. M-02 is now delivered. M-01 interrupted-layout resume is implemented and tested; a real-PTY check of its menu action and of other clients' focus remains before M-01 is marked delivered.
 
 The [detailed Korean checkpoint and remaining-work document](/Users/ochi/Documents/Projects/masil/docs/public/agent-workspace-progress-2026-11-28.md) records delivered behavior, all remaining feature acceptance conditions, the M-13 investigation, validation and commit history at this pause.
 
@@ -38,7 +38,7 @@ The [detailed Korean checkpoint and remaining-work document](/Users/ochi/Documen
 
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
-| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration, explicit-close exclusion and recovery UI connected; interrupted-layout completion remains. |
+| M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration, explicit-close exclusion, recovery UI and interrupted-layout resume connected; public gate 138. A real-PTY menu and client-focus check remains. |
 | M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | delivered | Snapshots read every pane up to 4096 apart from the 64-agent management bound, refuse mixed-generation captures and show failed automatic saves; public gate 125, cargo 1056. |
 | M-03 | 복원 범위·제외 대상 설정 | W01 | delivered | Off/layout/agents, project/name exclusions, TUI/CLI persistence; public gate 77, session tests 31, settings tests 35, real PTY save/cancel. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | delivered | Read-only report, confirmed binding, failed-only retry, guarded named-client navigation and native menu; public gate 84 and PTY flow passed. |
@@ -179,6 +179,26 @@ The multiple-client regression exposed a pre-existing native navigation issue: `
 This checkpoint retains recovery records conservatively. Interrupted-layout rebuilding and snapshot retention capacity remain separate unfinished work in M-01/M-02.
 
 Validation: `make test-ci` passed 84 public tests on the final release build. Rust session tests passed 37, operation-store tests 50 and native UI tests 11. Existing sidebar focus and short restore-menu paging regressions passed. Real PTYs verified keyboard and mouse detail/retry/refresh/open flows and Korean report rendering. Review corrections require a provider-reported binding, preserve explicit client selection, and terminate menu option parsing before disabled labels. Native client resolution shipped separately as `c7e3016`.
+
+## Interrupted layout checkpoint
+
+A startup helper that dies while it builds the layout leaves the snapshot's layout row at `layout_pending` and autosave off. The report then shows a `layout` entry, and the Agent restore report offers "Finish layout restore" (key `l`). The CLI form is:
+
+```text
+masil-agent session --socket SOCKET resume-layout DIGEST BOOT
+```
+
+The core sets each restore pane's `@masil-restore-binding` tag (`workspace.<digest>.<slot>`) as it creates the pane: `new-session`, `new-window` and `split-window` accept `-U TAG`. `resume-layout` takes the startup lock and then the storage lock, and refuses a changed snapshot digest or server boot. It finds the panes the helper already made by their tags and creates only the missing ones. It refuses a window that holds an untagged pane, a pane from a later slot or a duplicate tag, and a session whose tagged panes sit in more than one session. Each refused native slot gets a held report row with its reason (`layout_window_changed`, `layout_window_index_in_use` or `layout_session_changed`) and keeps its reference. A whole window is arranged again only when the helper never marked it `@masil-restore-arranged`. A window a person moved to another index stays there.
+
+A pane a person closes before the helper bound it is recorded as a `binding` closure keyed by its tag. A window whose first pane was closed this way does not come back. When the first pane of a session was closed in this boot and none of its tagged panes is left, resume checks the session that pane was created in. If that session is gone, the person closed it, and its never-created windows do not bring it back. If it still exists, holding only the person's own panes, its saved windows are refused with `session_changed` and their references are kept.
+
+Resume launches an agent only for a slot whose launch was never admitted. A slot the helper already pinned or launched keeps its pane, generation and start key, so an unknown launch stays in the report and is never given a new key. A layout error keeps the stage `layout_pending`, keeps autosave off and exits non-zero with `layout_incomplete`. Otherwise the stage becomes `ready`, or `layout_partial` when a window was refused, and autosave resumes. A second resume reports `layout_absent`. When the server exits instead, the next cold start restores from the original pinned snapshot.
+
+Tests cover adopting created panes while preserving unsent input in an unrelated session and that session's current window; a changed window; a window closed and a session closed before binding; a closed session whose saved first pane was closed in an earlier boot; a session the person kept with only their own window; a moved window; a helper killed while it registers a launched agent; a layout error; a waiting startup; restart after server exit; and a missing provider whose reference survives an autosave and resumes after a second restart.
+
+Known limits: a close still queued in the core when resume starts may not be recorded yet, so that window can come back. After a session is closed and the server exits, the next cold start recreates that session's never-created windows. A real-PTY check of the menu action and of other attached clients' focus has not been run.
+
+Validation: `make test-ci` passed 138 public tests on the release build. `cargo test` passed 1065 with one failure that predates this change (`api::scope::tests::every_cli_verb_is_classified`, the `locate` verb). Adversarial reviews found a relaunch after a pinned launch, closed panes coming back, moved windows being moved back, an error exiting 0, closures from earlier boots dropping a kept session, and the session check reading a slot the helper never created; each has a regression test.
 
 ## Snapshot preview and retention checkpoint
 

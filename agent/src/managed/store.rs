@@ -93,10 +93,11 @@ impl Manager {
         digest: &str,
         path: &Path,
         boot: &str,
-        complete: bool,
+        stage: &str,
     ) -> Result<(), String> {
         super::valid_boot(boot)?;
-        if digest.len() != 64
+        if !matches!(stage, "layout_pending" | "layout_partial" | "ready")
+            || digest.len() != 64
             || !digest.bytes().all(|b| b.is_ascii_hexdigit())
             || self.boot().await? != boot
         {
@@ -112,7 +113,7 @@ impl Manager {
         // A session snapshot has at most 4096 panes, indexed 0..4095.
         let target = RestoreTarget {
             index: 4096,
-            stage: if complete { "ready" } else { "layout_pending" }.into(),
+            stage: stage.into(),
             boot: Some(boot.into()),
             attempt: 0,
             start_key: None,
@@ -121,6 +122,47 @@ impl Manager {
             detail: None,
         };
         store.restore_set(plan, "workspace-layout", &target, now_ms())
+    }
+
+    /// Keep a native slot whose window a layout resume left alone. The row has
+    /// no pane; it keeps the snapshot that holds the native reference and
+    /// lists the slot in the restore report. A row this boot already placed
+    /// is never replaced.
+    pub(crate) async fn record_workspace_refused(
+        &self,
+        digest: &str,
+        path: &Path,
+        index: usize,
+        name: &str,
+        boot: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        super::valid_boot(boot)?;
+        if index >= 4096
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.boot().await? != boot
+        {
+            return Err("invalid workspace refusal identity".into());
+        }
+        let mut store = self.operation_store().await?;
+        let (plan, _) = store.restore_plan(
+            &format!("workspace:{digest}"),
+            &path.to_string_lossy(),
+            &[],
+            now_ms(),
+        )?;
+        let target = RestoreTarget {
+            index,
+            stage: "layout_refused".into(),
+            boot: Some(boot.into()),
+            attempt: 0,
+            start_key: None,
+            pane_id: None,
+            run: None,
+            detail: Some(json!({ "reason": reason }).to_string()),
+        };
+        store.workspace_refuse_set(plan, name, &target, now_ms())
     }
 
     /// Immutable session snapshots still needed by incomplete workspace

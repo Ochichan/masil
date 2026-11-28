@@ -2718,6 +2718,9 @@ void	 masil_workspace_link_pane_closed(struct winlink *,
 	     struct window_pane *);
 void	 masil_workspace_window_closed(struct window *);
 void	 masil_workspace_session_closed(struct session *);
+#define MASIL_RESTORE_BINDING_MAX 128
+int	 masil_restore_binding_check(struct cmdq_item *, struct args *);
+void	 masil_restore_binding_apply(struct args *, struct window_pane *);
 
 /* masil-agent-name.c */
 const char	*masil_agent_name(int);

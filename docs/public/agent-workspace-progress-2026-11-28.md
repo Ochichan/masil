@@ -20,7 +20,7 @@
 
 ## 1. 현재 위치
 
-승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-02부터 M-12까지 11개다. M-02는 재개 후 2026-11-28에 완료했다. M-01은 기본 사용 흐름이 구현됐지만 남은 완료 조건이 있어 진행 중으로 둔다. M-13부터 M-44까지 32개는 이 계획의 완료 기준으로 아직 미완료다.
+승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-02부터 M-12까지 11개다. M-02는 재개 후 2026-11-28에 완료했다. M-01은 중간에 끊긴 배치 복구까지 구현했지만, 실제 PTY 확인이 남아 진행 중으로 둔다. M-13부터 M-44까지 32개는 이 계획의 완료 기준으로 아직 미완료다.
 
 미완료가 기존 기능 자체의 부재를 뜻하지는 않는다. 큐, worktree, 파일 diff, 알림, 모바일 연결, 음성 입력 등의 기반은 이미 있다. 이번 계획은 이 기반을 사용자 진입점, 상태 보존, 충돌 처리, 원격 식별자와 연결하고 완료 조건을 검증하는 작업이다. 기능 개수만으로 남은 개발 시간을 산정하지 않는다.
 
@@ -44,7 +44,7 @@
 6. 응답이 필요한 사건을 순회한다. 읽음, provider의 해결, 실제 agent 이동을 별개로 처리한다.
 7. 제목줄과 선택한 agent 정보에서 host·agent·프로젝트·브랜치·cwd를 확인한다. 사용자가 직접 정한 제목은 유지된다.
 
-자동 복원·저장의 일반 경로는 작동하지만, 아래 M-01의 예외 경로를 완료했다고 보아서는 안 된다.
+자동 복원·저장의 일반 경로와 중간에 끊긴 배치 복구는 작동한다. 아래 M-01의 실제 PTY 확인은 아직 남았다.
 
 ## 3. 완료한 기능 상세
 
@@ -152,15 +152,22 @@ masil-agent session policy
 - native agent 자리에는 inert pane과 restore slot을 먼저 만들고 durable launch가 그 자리에 재개한다. 일반 shell 명령과 원래의 일회성 provider prompt는 자동 재실행하지 않는다.
 - 중복 native 대화 검사, slot·boot·generation 검증, 결과 receipt, 실패 참조 보존을 연결했다. 서버 종료와 명시적 작업 삭제도 구별한다.
 
-남은 핵심은 배치 생성 자체가 중간에 끊긴 상태의 복구다. `layout_pending`으로 원본 저장본을 고정하는 기반은 있지만, 이미 생성된 session/window/pane을 다시 식별하여 누락된 배치만 완성하는 전체 흐름과 사용자 재시도 UX가 완료되지 않았다. 개별 agent 재시도가 구현됐다는 이유로 이 항목을 닫지 않는다.
+중간에 끊긴 배치 복구 (2026-11-28 구현):
 
-다음 구현과 검증:
+- core가 복원 pane을 만들 때 `@masil-restore-binding` tag(`workspace.<digest>.<slot>`)를 붙인다(`new-session`·`new-window`·`split-window`의 `-U`).
+- `masil-agent session resume-layout DIGEST BOOT`와 복원 결과 메뉴의 "레이아웃 복원 마저 하기"(`l`)가 tag로 이미 만든 pane을 찾고 빠진 pane만 만든다. startup 잠금과 저장소 잠금을 잡고, 저장본 digest나 서버 boot가 바뀌었으면 거절한다.
+- tag 없는 pane이 들어간 창, 순서가 맞지 않는 pane, 여러 session에 흩어진 tag는 건드리지 않는다. 거절한 native slot은 이유(`layout_window_changed` 등)와 함께 보류 행으로 보고하고 참조를 유지한다. 사람이 옮긴 창은 되돌리지 않는다.
+- 바인딩 전에 사람이 닫은 pane은 tag로 닫힘을 기록한다. 첫 pane을 닫은 창은 다시 만들지 않는다. 이번 boot에 session의 첫 pane이 닫혔고 tag 있는 pane이 남지 않았으면, 그 pane을 만든 session이 없어졌을 때만 session을 다시 만들지 않는다. session이 사람의 pane만 가진 채 남아 있으면 저장된 창을 `session_changed`로 거절하고 참조를 유지한다.
+- launch를 한 번도 받아들이지 않은 slot만 agent를 시작한다. 이미 고정했거나 시작한 slot은 pane·generation·key를 그대로 두므로 결과 불명인 launch에 새 key를 발급하지 않는다.
+- 배치 오류가 있으면 `layout_pending`과 자동 저장 중지를 유지하고 `layout_incomplete`로 실패 종료한다. 아니면 `ready`(거절이 있으면 `layout_partial`)로 바꾸고 자동 저장을 다시 켠다.
 
-1. session/window/pane 생성 전후와 native launch 전후의 중단 지점을 명시한다.
-2. 저장된 slot과 현재 identity를 대조해 이미 생성된 복원 전용 pane을 재사용한다. 사용자가 수정한 pane은 건드리지 않고 개별 거절을 보고한다.
-3. layout 재개와 agent 재개를 같은 계획·operation key로 연결한다. 결과 불명인 launch에는 새 key를 발급하지 않는다.
-4. 두 번째 시작과 재시도 후 pane 개수·layout·native 참조가 정확한지 검증한다. 관련 없는 입력과 다른 client focus도 보존해야 한다.
-5. provider 부재, 일부 실패, 중간 autosave, 두 번째 재시작까지 이어지는 fixture에서 원래 참조가 남는지 확인한다.
+검증: 생성된 pane 재사용과 관련 없는 입력·현재 창 보존, 바뀐 창, 바인딩 전에 닫은 창과 session, 저장된 첫 pane이 이전 boot에 닫힌 session, 사람의 창만 남은 session, 옮긴 창, agent 등록 중 helper 종료, 배치 오류, startup 대기, 서버 종료 뒤 재시작, provider 부재 뒤 autosave와 두 번째 재시작에서 참조 유지를 test로 확인했다. `make test-ci` 138개 통과.
+
+남은 것:
+
+1. 실제 PTY에서 메뉴 동작과 다른 client focus 보존을 확인한다. 이 확인 전에는 M-01을 완료로 표시하지 않는다.
+2. resume 시작 시점에 core 대기열에 남은 닫힘은 아직 기록되지 않아 그 창이 다시 생길 수 있다(후속).
+3. session을 닫은 뒤 서버가 종료되면 다음 cold start가 그 session의 만들지 않은 창을 만든다(후속).
 
 주요 코드: [startup.rs](/Users/ochi/Documents/Projects/masil/agent/src/session/startup.rs), [recovery.rs](/Users/ochi/Documents/Projects/masil/agent/src/session/recovery.rs), [session.rs](/Users/ochi/Documents/Projects/masil/agent/src/session.rs), [managed/store.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/store.rs), [operations.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/operations.rs).
 
@@ -1088,7 +1095,7 @@ env -u LIBRARY_PATH cargo test --locked --manifest-path agent/Cargo.toml managed
 
 - [ ] 현재 branch, HEAD, 작업 트리와 다른 작업자의 변경을 확인한다. 이 문서의 `718c2a5`는 제품 checkpoint이며 영구적인 최신 HEAD를 뜻하지 않는다.
 - [ ] 이번에 재개할 기능 범위를 정하고 해당 카드의 완료 조건을 읽는다. 사용자 중단 요청은 새 재개 요청 전까지 유지한다.
-- [ ] M-01 interrupted layout, M-13 전송 경계의 미해결 상태를 확인한다. M-02 discovery-limit은 완료했다.
+- [ ] M-01 실제 PTY 메뉴·focus 확인, M-13 전송 경계의 미해결 상태를 확인한다. M-01 interrupted layout과 M-02 discovery-limit은 구현했다.
 - [ ] 저장 데이터의 소유자, identity, revision, 보관·삭제 조건을 먼저 정한다.
 - [ ] 사용자가 보는 동작과 실패·충돌·unknown 처리까지 같은 구현 범위에 포함한다.
 - [ ] 새 공개 테스트의 추적 여부와 gate 포함 여부를 확인한다.

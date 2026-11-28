@@ -36,7 +36,7 @@ pub(super) fn read(server: &Server, socket: &str) -> Result<Value, String> {
     let runtime = runtime()?;
     let records = runtime.block_on(manager.workspace_report_records())?;
     if records.is_empty() {
-        return Ok(json!({"boot":current_boot,"targets":[],"layout_pending":false}));
+        return Ok(json!({"boot":current_boot,"targets":[],"layout_pending":false,"layout":null}));
     }
     let agents = runtime.block_on(manager.list())?;
     let mode = policy::restore_mode(policy_value(server, policy::RESTORE_KEY)?.as_deref())?;
@@ -60,12 +60,36 @@ pub(super) fn read(server: &Server, socket: &str) -> Result<Value, String> {
     let mut snapshots = HashMap::new();
     let mut targets = Vec::new();
     let mut layout_pending = false;
+    let mut layout = Value::Null;
     for record in records {
         let Some(index) = record["index"].as_u64() else {
             continue;
         };
         if index == MAX_PANES as u64 {
             layout_pending |= record["stage"] == "layout_pending";
+            let stage = string(&record, "stage");
+            if layout.is_null()
+                && string(&record, "boot") == current_boot
+                && matches!(stage, "layout_pending" | "layout_partial")
+            {
+                let digest = string(&record, "snapshot_sha")
+                    .strip_prefix("workspace:")
+                    .unwrap_or_default();
+                // A running startup helper or resume holds the startup lock.
+                let idle = stage == "layout_pending"
+                    && mode != policy::RestoreMode::Off
+                    && recovery::startup_lock(socket).is_ok_and(|lock| lock.is_some());
+                layout = json!({
+                    "stage": stage,
+                    "digest": digest,
+                    "boot": current_boot,
+                    "snapshot": Path::new(string(&record, "path"))
+                        .file_stem()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or_default(),
+                    "can_resume": idle,
+                });
+            }
             continue;
         }
         let digest = string(&record, "snapshot_sha")
@@ -131,6 +155,17 @@ pub(super) fn read(server: &Server, socket: &str) -> Result<Value, String> {
             .as_str()
             .and_then(|v| serde_json::from_str::<Value>(v).ok())
             .unwrap_or(Value::Null);
+        if record["stage"] == "layout_refused" {
+            // A layout resume left this slot's window as a person changed it.
+            target["status"] = json!("held");
+            target["reason"] = json!(match string(&detail, "reason") {
+                "session_changed" => "layout_session_changed",
+                "window_index_in_use" => "layout_window_index_in_use",
+                _ => "layout_window_changed",
+            });
+            targets.push(target);
+            continue;
+        }
         let generation = string(&detail, "generation");
         let slot = recovery::slot_id(actual_digest, index);
         let operation_key = format!(
@@ -227,7 +262,9 @@ pub(super) fn read(server: &Server, socket: &str) -> Result<Value, String> {
     if boot(server)? != current_boot {
         return Err("identity_mismatch: workspace server changed during report".into());
     }
-    Ok(json!({"boot":current_boot,"targets":targets,"layout_pending":layout_pending}))
+    Ok(
+        json!({"boot":current_boot,"targets":targets,"layout_pending":layout_pending,"layout":layout}),
+    )
 }
 
 fn selected(

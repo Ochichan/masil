@@ -24,6 +24,7 @@ mod conversation_menu;
 pub(crate) mod conversations;
 mod history;
 mod history_menu;
+mod layout_resume;
 mod lifecycle;
 mod native;
 pub(crate) mod policy;
@@ -416,6 +417,13 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
             Ok((0, None))
         }
         ["startup"] => Ok((0, Some(startup::run(server, &options.socket)?.to_string()))),
+        ["resume-layout", digest, boot] => {
+            let outcome = layout_resume::run(server, &options.socket, digest, boot)?;
+            if let Some(client) = options.client.as_deref() {
+                report_menu::menu(server, &options.socket, client, korean, 0)?;
+            }
+            Ok((0, Some(outcome.to_string())))
+        }
         ["slots", name] => Ok((0, Some(recovery::slots(name, &options.socket)?.to_string()))),
         ["resume-slot", name, index, pane, generation] => {
             let index = index
@@ -2080,114 +2088,17 @@ fn restore_session(
                 )?;
             }
         } else {
-            create_restore_pane(
-                server,
-                &[
-                    "new-window",
-                    "-d",
-                    "-t",
-                    &target(window),
-                    "-n",
-                    &literal(&window.name),
-                    "-c",
-                    &literal(cwd),
-                ],
-                window.panes[0].reservation.is_some(),
-                (session, window, &window.panes[0]),
-                report,
-            )?;
+            create_window(server, &target(window), session, window, report)?;
         }
-        // Extra panes start floating; the saved layout places every pane.
-        for pane in &window.panes[1..] {
-            create_restore_pane(
-                server,
-                &[
-                    "new-pane",
-                    "-d",
-                    "-t",
-                    &target(window),
-                    "-x",
-                    "8",
-                    "-y",
-                    "4",
-                    "-c",
-                    &literal(&pane.effective_cwd),
-                ],
-                pane.reservation.is_some(),
-                (session, window, pane),
-                report,
-            )?;
-        }
-        // A column layout is wider than the screen. select-layout resizes the
-        // window to it, and without a manual size the server shrinks the
-        // window back to the client, losing the columns off screen.
-        // A layout without a readable size gives no width to keep.
-        let mut columns_error = None;
-        if window.columns {
-            if window.layout_fallback {
-                columns_error = Some("the saved layout has no readable size".to_owned());
-            } else if let Err(error) = masil(
-                server,
-                &[
-                    "resize-window",
-                    "-t",
-                    &target(window),
-                    "-x",
-                    &window.width.max(10).to_string(),
-                    "-y",
-                    &window.height.max(5).to_string(),
-                ],
-            ) {
-                columns_error = Some(error);
-            }
-        }
-        let layout_applied = !window.layout.is_empty()
-            && masil(
-                server,
-                &["select-layout", "-t", &target(window), &window.layout],
-            )
-            .is_ok();
-        if !layout_applied {
-            // Without the saved layout the extra panes are tiled.
-            report.layout_fallbacks += 1;
-            let floating = masil(
-                server,
-                &[
-                    "list-panes",
-                    "-t",
-                    &target(window),
-                    "-F",
-                    "#{pane_id} #{pane_floating_flag}",
-                ],
-            )
-            .unwrap_or_default();
-            for line in floating.lines() {
-                if let Some(id) = line.strip_suffix(" 1") {
-                    let _ = masil(server, &["join-pane", "-d", "-s", id, "-t", id]);
-                }
-            }
-            let _ = masil(server, &["select-layout", "-t", &target(window), "tiled"]);
-        }
-        let mut column_window = false;
-        if window.columns {
-            let result = match columns_error {
-                Some(error) => Err(Some(error)),
-                None if !layout_applied => Err(None),
-                None => crate::columns::restored_blocking(socket, &target(window)).map_err(Some),
-            };
-            match result {
-                Ok(()) => column_window = true,
-                Err(error) => {
-                    // Not half on: no mark, and a window that follows the
-                    // client again instead of the manual size set above.
-                    let _ = crate::columns::abandon_blocking(socket, &target(window));
-                    report.columns_skipped.push(match error {
-                        Some(error) => format!("{name}:{}: {error}", window.index),
-                        None => format!("{name}:{}", window.index),
-                    });
-                }
-            }
-        }
+        add_window_panes(server, &target(window), session, window, 1, report)?;
+        let column_window = arrange_window(
+            server,
+            socket,
+            &target(window),
+            &format!("{name}:{}", window.index),
+            window,
+            report,
+        );
         let ids: Vec<String> = masil(
             server,
             &["list-panes", "-t", &target(window), "-F", "#{pane_id}"],
@@ -2252,6 +2163,161 @@ fn restore_session(
     Ok(())
 }
 
+fn create_window(
+    server: &Server,
+    target: &str,
+    session: &RestoreSessionPlan,
+    window: &RestoreWindowPlan,
+    report: &mut Report,
+) -> Result<String, String> {
+    create_restore_pane(
+        server,
+        &[
+            "new-window",
+            "-d",
+            "-t",
+            target,
+            "-n",
+            &literal(&window.name),
+            "-c",
+            &literal(&window.panes[0].effective_cwd),
+        ],
+        window.panes[0].reservation.is_some(),
+        (session, window, &window.panes[0]),
+        report,
+    )
+}
+
+/// Creates the window's panes from `from` on and returns their IDs. Extra
+/// panes start floating; the saved layout places every pane.
+fn add_window_panes(
+    server: &Server,
+    target: &str,
+    session: &RestoreSessionPlan,
+    window: &RestoreWindowPlan,
+    from: usize,
+    report: &mut Report,
+) -> Result<Vec<String>, String> {
+    let mut created = Vec::new();
+    for pane in &window.panes[from..] {
+        let output = create_restore_pane(
+            server,
+            &[
+                "new-pane",
+                "-d",
+                "-t",
+                target,
+                "-x",
+                "8",
+                "-y",
+                "4",
+                "-c",
+                &literal(&pane.effective_cwd),
+            ],
+            pane.reservation.is_some(),
+            (session, window, pane),
+            report,
+        )?;
+        created.push(output.split(SEP).next().unwrap_or_default().to_owned());
+    }
+    Ok(created)
+}
+
+/// Applies the saved layout, or tiles the panes when it cannot be applied,
+/// and turns column mode back on. Returns whether the window is a column
+/// window. `label` names the window in the report.
+fn arrange_window(
+    server: &Server,
+    socket: &Path,
+    target: &str,
+    label: &str,
+    window: &RestoreWindowPlan,
+    report: &mut Report,
+) -> bool {
+    // A column layout is wider than the screen. select-layout resizes the
+    // window to it, and without a manual size the server shrinks the
+    // window back to the client, losing the columns off screen.
+    // A layout without a readable size gives no width to keep.
+    let mut columns_error = None;
+    if window.columns {
+        if window.layout_fallback {
+            columns_error = Some("the saved layout has no readable size".to_owned());
+        } else if let Err(error) = masil(
+            server,
+            &[
+                "resize-window",
+                "-t",
+                target,
+                "-x",
+                &window.width.max(10).to_string(),
+                "-y",
+                &window.height.max(5).to_string(),
+            ],
+        ) {
+            columns_error = Some(error);
+        }
+    }
+    let layout_applied = !window.layout.is_empty()
+        && masil(server, &["select-layout", "-t", target, &window.layout]).is_ok();
+    if !layout_applied {
+        // Without the saved layout the extra panes are tiled.
+        report.layout_fallbacks += 1;
+        let floating = masil(
+            server,
+            &[
+                "list-panes",
+                "-t",
+                target,
+                "-F",
+                "#{pane_id} #{pane_floating_flag}",
+            ],
+        )
+        .unwrap_or_default();
+        for line in floating.lines() {
+            if let Some(id) = line.strip_suffix(" 1") {
+                let _ = masil(server, &["join-pane", "-d", "-s", id, "-t", id]);
+            }
+        }
+        let _ = masil(server, &["select-layout", "-t", target, "tiled"]);
+    }
+    let mut column_window = false;
+    if window.columns {
+        let result = match columns_error {
+            Some(error) => Err(Some(error)),
+            None if !layout_applied => Err(None),
+            None => crate::columns::restored_blocking(socket, target).map_err(Some),
+        };
+        match result {
+            Ok(()) => column_window = true,
+            Err(error) => {
+                // Not half on: no mark, and a window that follows the
+                // client again instead of the manual size set above.
+                let _ = crate::columns::abandon_blocking(socket, target);
+                report.columns_skipped.push(match error {
+                    Some(error) => format!("{label}: {error}"),
+                    None => label.to_owned(),
+                });
+            }
+        }
+    }
+    // A pass that resumes an interrupted layout arranges a whole window
+    // again when this mark is missing.
+    if report.workspace.is_some() {
+        let _ = masil(
+            server,
+            &[
+                "set-option",
+                "-wq",
+                "-t",
+                target,
+                "@masil-restore-arranged",
+                "1",
+            ],
+        );
+    }
+    column_window
+}
+
 fn create_restore_pane(
     server: &Server,
     args: &[&str],
@@ -2262,6 +2328,15 @@ fn create_restore_pane(
     let mut command = args.to_vec();
     if reserved {
         command.insert(1, if args[0] == "new-session" { "-R" } else { "-E" });
+    }
+    // The core sets the tag as it creates the pane, so a pass that resumes
+    // an interrupted layout finds every pane this one made.
+    let tag = report
+        .workspace
+        .as_ref()
+        .and_then(|writer| writer.tag(&binding.0.name, binding.1.index, &binding.2.origin));
+    if let Some(tag) = &tag {
+        command.extend(["-U", tag.as_str()]);
     }
     command.extend([
         "-P",
