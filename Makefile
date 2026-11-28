@@ -45,6 +45,7 @@ test-ci: core agent
 		test_core_prompt.CorePrompt.test_a_32k_multiline_prompt_arrives_once_with_bracket_markers \
 		test_install \
 		test_managed_restore.ManagedRestore.test_restore_and_repeat_do_not_duplicate_an_agent \
+		test_managed_restore.ManagedRestore.test_autosave_captures_every_native_reference_past_the_management_bound \
 		test_managed_restore.ManagedRestore.test_conversation_history_search_is_scoped_readonly_and_copies_native_command \
 		test_managed_restore.ManagedRestore.test_conversation_resume_reuses_renamed_live_session_and_fences_changed_history \
 		test_managed_restore.ManagedRestore.test_conversation_resume_concurrent_receipts_launch_only_once \

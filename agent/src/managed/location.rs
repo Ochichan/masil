@@ -287,6 +287,7 @@ impl Manager {
             inventory.retain(|fields| super::answer::requested_in(fields));
         }
         let identified = super::identify_foregrounds(&inventory).await;
+        super::bound_agent_panes(&inventory, &identified)?;
         let mut agents = Vec::new();
         for fields in &inventory {
             let detected = identified.get(&fields[0]).copied();

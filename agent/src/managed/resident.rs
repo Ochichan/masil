@@ -1495,7 +1495,7 @@ pub(crate) async fn watch(
             if bridge_healthy && started.saturating_sub(last_list) >= timing.list_every {
                 match healthy_signature(
                     control.actions.as_deref(),
-                    manager.command(&["list-panes", "-a", "-F", SIGNATURE]),
+                    manager.listing(&["list-panes", "-a", "-F", SIGNATURE]),
                 )
                 .await
                 {
@@ -1558,7 +1558,7 @@ pub(crate) async fn watch(
                 continue;
             }
             let signature = match manager
-                .command(&["list-panes", "-a", "-F", SIGNATURE])
+                .listing(&["list-panes", "-a", "-F", SIGNATURE])
                 .await
             {
                 Ok(signature) => signature,
@@ -1603,7 +1603,8 @@ pub(crate) async fn watch(
                 ttys = listed;
             }
             // Over the limit `collect` refuses; looking again every tick
-            // would only start processes.
+            // would only start processes. `collect` also refuses more agent
+            // panes than it manages, which a signature cannot tell apart.
             // A linked or grouped window lists its panes once per session, so
             // count distinct pane ids (the first field), as the CLI does.
             let manageable = signature
@@ -1611,10 +1612,10 @@ pub(crate) async fn watch(
                 .filter_map(|line| line.split(' ').next())
                 .collect::<HashSet<_>>()
                 .len()
-                <= super::MAX_PANES;
+                <= super::MAX_INVENTORY_PANES;
             if !manageable {
                 errors.note(
-                    "too_many_panes: agent management supports at most 64 panes per server",
+                    "too_many_panes: masil reads at most 4096 panes per server",
                     &log,
                     &control,
                 );

@@ -82,11 +82,15 @@ const HELD_REDRAWS_PER_SECOND: u64 = 5;
 const HELD_LOOK_AFTER_MS: u64 = 2_000;
 /// Output this soon after an idle report still belongs to the turn it ended.
 const IDLE_SETTLE_MS: u64 = 3_000;
-/// Panes per server that agent management handles.
-const MAX_PANES: usize = 64;
-/// Panes per server a workspace snapshot reads native identities from. It is
-/// the snapshot's own pane bound, separate from agent management's.
-pub(crate) const MAX_SNAPSHOT_PANES: usize = 4096;
+/// Agent panes per server that agent management handles. Shells and other
+/// panes that are no agent do not count: screen capture and judgment run only
+/// for agent panes.
+pub(crate) const MAX_AGENT_PANES: usize = 64;
+/// Panes per server an inventory reads, agents or not. It matches the
+/// workspace snapshot's pane bound.
+pub(crate) const MAX_INVENTORY_PANES: usize = 4096;
+const TOO_MANY_AGENTS: &str =
+    "too_many_agents: agent management supports at most 64 agent panes per server";
 const TRACKED_LOST: &str = "identity_mismatch: agent run changed before the action";
 /// A report that lost its guard to a concurrent write; the caller may read
 /// the agent again and retry.
@@ -1084,6 +1088,21 @@ impl Manager {
         String::from_utf8(result.stdout).map_err(|_| "native response is not UTF-8".into())
     }
 
+    /// `command` for a pane listing, which may print up to
+    /// `MAX_INVENTORY_PANES` rows.
+    pub(crate) async fn listing(&self, args: &[&str]) -> Result<String, String> {
+        let result = self
+            .native
+            .tmux_limited(
+                args.iter().map(OsString::from),
+                None,
+                native_ui::MAX_LISTING_OUTPUT,
+            )
+            .await
+            .map_err(server_unreachable)?;
+        String::from_utf8(result.stdout).map_err(|_| "native response is not UTF-8".into())
+    }
+
     /// `command` for an argument list built at run time.
     pub(super) async fn command_owned(&self, args: Vec<String>) -> Result<String, String> {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1171,15 +1190,13 @@ impl Manager {
     /// Parses raw `list-panes -a -F FORMAT` output into distinct bounded pane records.
     pub(super) fn parse_inventory_text(output: &str) -> Result<(Vec<Vec<String>>, String), String> {
         let records = distinct_panes(records(output)?);
-        if records.len() > MAX_PANES {
-            return Err("agent management supports at most 64 panes per server".into());
-        }
+        bound_inventory(&records)?;
         Ok((records, output.to_owned()))
     }
 
     /// The inventory and the text of `list-panes` it was parsed from.
     async fn inventory_text(&self) -> Result<(Vec<Vec<String>>, String), String> {
-        let output = self.command(&["list-panes", "-a", "-F", FORMAT]).await?;
+        let output = self.listing(&["list-panes", "-a", "-F", FORMAT]).await?;
         Self::parse_inventory_text(&output)
     }
 
@@ -1406,7 +1423,7 @@ impl Manager {
         if with_store {
             command.extend([";", "display-message", "-p", store_format.as_str()]);
         }
-        let output = self.command(&command).await.map_err(|error| {
+        let output = self.listing(&command).await.map_err(|error| {
             // The commands after the listing name the pane, which can be
             // gone by now.
             if !after.is_empty() && error.contains("can't find pane") {
@@ -1421,11 +1438,10 @@ impl Manager {
             (output.as_str(), "")
         };
         let inventory = distinct_panes(records(listing)?);
-        if inventory.len() > MAX_PANES {
-            return Err("agent management supports at most 64 panes per server".into());
-        }
+        bound_inventory(&inventory)?;
         validate_inventory(&inventory)?;
         let identified = identify_foregrounds(&inventory).await;
+        bound_agent_panes(&inventory, &identified)?;
         let mut seen_panes = HashSet::new();
         let mut matches = Vec::new();
         for fields in &inventory {
@@ -1456,12 +1472,13 @@ impl Manager {
     }
 
     /// Every agent pane's identity for a workspace snapshot, from one listing:
-    /// no screen capture and no writes. It is not bound by `MAX_PANES`, and it
-    /// fails rather than return part of a server larger than
-    /// `MAX_SNAPSHOT_PANES`. State and binding are not read; a caller needs
-    /// only process, run and the registered native session.
+    /// no screen capture and no writes. It is not bound by `MAX_AGENT_PANES`,
+    /// so a snapshot keeps every reference, and it fails rather than return
+    /// part of a server larger than `MAX_INVENTORY_PANES`. State and binding
+    /// are not read; a caller needs only process, run and the registered
+    /// native session.
     pub(crate) async fn native_identities(&self) -> Result<Vec<Agent>, String> {
-        let output = self.command(&["list-panes", "-a", "-F", FORMAT]).await?;
+        let output = self.listing(&["list-panes", "-a", "-F", FORMAT]).await?;
         let inventory = snapshot_inventory(&output)?;
         let identified = identify_foregrounds(&inventory).await;
         let mut agents = Vec::new();
@@ -1603,6 +1620,7 @@ impl Manager {
             .map(|fields| fields[0].clone())
             .collect();
         let identified = identify_foregrounds(&inventory).await;
+        bound_agent_panes(&inventory, &identified)?;
         let mut prepared = self
             .capture_cache_misses(&inventory, &identified, target)
             .await?;
@@ -4672,13 +4690,42 @@ fn records(text: &str) -> Result<Vec<Vec<String>>, String> {
 /// The distinct, validated pane rows of a snapshot listing.
 fn snapshot_inventory(output: &str) -> Result<Vec<Vec<String>>, String> {
     let inventory = distinct_panes(records(output)?);
-    if inventory.len() > MAX_SNAPSHOT_PANES {
-        return Err(format!(
-            "workspace snapshots support at most {MAX_SNAPSHOT_PANES} panes per server"
-        ));
-    }
+    bound_inventory(&inventory)?;
     validate_inventory(&inventory)?;
     Ok(inventory)
+}
+
+/// Refuses a listing of more distinct panes than an inventory reads.
+fn bound_inventory(inventory: &[Vec<String>]) -> Result<(), String> {
+    if inventory.len() > MAX_INVENTORY_PANES {
+        return Err(format!(
+            "too_many_panes: masil reads at most {MAX_INVENTORY_PANES} panes per server"
+        ));
+    }
+    Ok(())
+}
+
+/// Panes of an inventory that are agents: a foreground provider or the
+/// registration of one, as `resolve_pane` decides.
+fn agent_pane_count(
+    inventory: &[Vec<String>],
+    identified: &HashMap<String, &'static providers::Provider>,
+) -> usize {
+    inventory
+        .iter()
+        .filter(|fields| resolve_pane(fields, identified.get(&fields[0]).copied()).is_some())
+        .count()
+}
+
+/// Refuses a server with more agent panes than agent management handles.
+fn bound_agent_panes(
+    inventory: &[Vec<String>],
+    identified: &HashMap<String, &'static providers::Provider>,
+) -> Result<(), String> {
+    if agent_pane_count(inventory, identified) > MAX_AGENT_PANES {
+        return Err(TOO_MANY_AGENTS.into());
+    }
+    Ok(())
 }
 
 /// One row per pane ID: a linked window lists its panes once per session,
@@ -6972,16 +7019,41 @@ mod snapshot_inventory_tests {
     }
 
     #[test]
-    fn snapshot_inventory_reads_past_the_management_bound_and_refuses_to_truncate() {
-        let listing = rows(MAX_PANES + 1);
-        assert!(Manager::parse_inventory_text(&listing).is_err());
-        assert_eq!(snapshot_inventory(&listing).unwrap().len(), MAX_PANES + 1);
+    fn inventory_reads_past_the_agent_bound_and_refuses_to_truncate() {
+        let listing = rows(MAX_AGENT_PANES + 1);
         assert_eq!(
-            snapshot_inventory(&rows(MAX_SNAPSHOT_PANES)).unwrap().len(),
-            MAX_SNAPSHOT_PANES
+            Manager::parse_inventory_text(&listing).unwrap().0.len(),
+            MAX_AGENT_PANES + 1
         );
-        let error = snapshot_inventory(&rows(MAX_SNAPSHOT_PANES + 1)).unwrap_err();
-        assert!(error.contains("at most 4096 panes"), "{error}");
+        assert_eq!(
+            snapshot_inventory(&listing).unwrap().len(),
+            MAX_AGENT_PANES + 1
+        );
+        assert_eq!(
+            snapshot_inventory(&rows(MAX_INVENTORY_PANES))
+                .unwrap()
+                .len(),
+            MAX_INVENTORY_PANES
+        );
+        let error = snapshot_inventory(&rows(MAX_INVENTORY_PANES + 1)).unwrap_err();
+        assert!(error.starts_with("too_many_panes:"), "{error}");
+        assert!(Manager::parse_inventory_text(&rows(MAX_INVENTORY_PANES + 1)).is_err());
+    }
+
+    #[test]
+    fn agent_bound_counts_agent_panes_only() {
+        let inventory = snapshot_inventory(&rows(MAX_INVENTORY_PANES)).unwrap();
+        let mut identified = HashMap::new();
+        assert!(bound_agent_panes(&inventory, &identified).is_ok());
+        let provider = providers::find("codex").unwrap();
+        for fields in inventory.iter().take(MAX_AGENT_PANES) {
+            identified.insert(fields[0].clone(), provider);
+        }
+        assert_eq!(agent_pane_count(&inventory, &identified), MAX_AGENT_PANES);
+        assert!(bound_agent_panes(&inventory, &identified).is_ok());
+        identified.insert(inventory[MAX_AGENT_PANES][0].clone(), provider);
+        let error = bound_agent_panes(&inventory, &identified).unwrap_err();
+        assert!(error.starts_with("too_many_agents:"), "{error}");
     }
 
     #[test]

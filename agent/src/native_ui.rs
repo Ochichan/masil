@@ -22,6 +22,9 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(3);
 /// the panes: up to 64 managed panes, each with its metadata, tracked state
 /// and run evidence (hex-encoded JSON, about 2-4 KiB a pane).
 const MAX_OUTPUT: usize = 256 * 1024;
+/// Output a pane listing may print: 4096 panes of a full inventory row, with
+/// room for the agents' registrations.
+pub(crate) const MAX_LISTING_OUTPUT: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_SCRIPT: usize = 64 * 1024;
 const MAX_COPY: usize = 64 * 1024;
 const SIDEBAR_WIDTH: &str = "34";
@@ -1242,6 +1245,19 @@ impl Context {
     where
         I: IntoIterator<Item = OsString>,
     {
+        self.tmux_limited(args, input, MAX_OUTPUT).await
+    }
+
+    /// `tmux` reading at most `limit` bytes of standard output.
+    pub(crate) async fn tmux_limited<I>(
+        &self,
+        args: I,
+        input: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<ProcessOutput, String>
+    where
+        I: IntoIterator<Item = OsString>,
+    {
         let executable = native_executable()?;
         // -u: without a UTF-8 locale the client would print tabs and other
         // control characters as '_', breaking tab-separated formats, and
@@ -1252,7 +1268,7 @@ impl Context {
             self.socket.as_os_str().to_owned(),
         ];
         all.extend(args);
-        run_process(executable.as_os_str(), all, input).await
+        run_process_limited(executable.as_os_str(), all, input, limit).await
     }
 
     /// Runs a native command like `tmux` does, and when it fails also returns
@@ -1289,7 +1305,11 @@ impl Context {
             .take()
             .ok_or_else(|| ("native command has no stderr".to_owned(), Vec::new()))?;
         let joined = timeout(COMMAND_DEADLINE, async move {
-            tokio::join!(read_limited(stdout), read_limited(stderr), child.wait())
+            tokio::join!(
+                read_limited(stdout, MAX_OUTPUT),
+                read_limited(stderr, MAX_OUTPUT),
+                child.wait()
+            )
         })
         .await
         .map_err(|_| ("native command timed out".to_owned(), Vec::new()))?;
@@ -1407,6 +1427,19 @@ pub(crate) async fn run_process<I>(
 where
     I: IntoIterator<Item = OsString>,
 {
+    run_process_limited(program, args, input, MAX_OUTPUT).await
+}
+
+/// `run_process` reading at most `limit` bytes of standard output.
+async fn run_process_limited<I>(
+    program: &OsStr,
+    args: I,
+    input: Option<Vec<u8>>,
+    limit: usize,
+) -> Result<ProcessOutput, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
     let mut child = Command::new(program)
         .args(args)
         .stdin(if input.is_some() {
@@ -1424,8 +1457,8 @@ where
     let mut stdin = child.stdin.take();
     let joined = timeout(COMMAND_DEADLINE, async move {
         tokio::join!(
-            read_limited(stdout),
-            read_limited(stderr),
+            read_limited(stdout, limit),
+            read_limited(stderr, MAX_OUTPUT),
             async move {
                 if let Some(bytes) = input {
                     let pipe = stdin.as_mut().ok_or("native command has no stdin")?;
@@ -1460,17 +1493,17 @@ where
     Ok(ProcessOutput { stdout, stderr })
 }
 
-async fn read_limited<R>(reader: R) -> Result<Vec<u8>, String>
+async fn read_limited<R>(reader: R, limit: usize) -> Result<Vec<u8>, String>
 where
     R: AsyncRead + Unpin,
 {
     let mut bytes = Vec::new();
     reader
-        .take((MAX_OUTPUT + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| format!("reading native command: {error}"))?;
-    if bytes.len() > MAX_OUTPUT {
+    if bytes.len() > limit {
         return Err("native command output exceeds limit".into());
     }
     Ok(bytes)
@@ -2037,6 +2070,20 @@ fn path_text<'a>(path: &'a Path, field: &str) -> Result<&'a str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_listing_reads_past_the_command_output_limit() {
+        let output = vec![b'x'; MAX_OUTPUT + 1];
+        let error = read_limited(&output[..], MAX_OUTPUT).await.unwrap_err();
+        assert!(error.contains("exceeds limit"), "{error}");
+        assert_eq!(
+            read_limited(&output[..], MAX_LISTING_OUTPUT)
+                .await
+                .unwrap()
+                .len(),
+            MAX_OUTPUT + 1
+        );
+    }
 
     #[test]
     fn focus_guard_binds_one_atomic_generation() {

@@ -319,6 +319,11 @@ class SessionStorage(unittest.TestCase):
     def test_autosave_deduplicates_only_its_own_server(self):
         with Server(MASIL) as first, Server(MASIL) as second:
             home = first.path
+            # Automatic rename gives the new window its shell's name about
+            # half a second after start; a save across it is a real change.
+            for server in (first, second):
+                wait_for(lambda: server.text(
+                    'display-message', '-p', '#{window_name}').strip() != 'masil', timeout=5)
             a = self.command(first, home, 'save', '--auto')
             b = self.command(second, home, 'save', '--auto')
             self.assertEqual(a['stage'], 'saved')

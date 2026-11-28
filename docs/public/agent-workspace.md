@@ -2,7 +2,7 @@
 
 This work implements the approved 44-feature workspace plan. The native terminal and provider UI remain the execution surface. Changes ship in tested, reviewable commits. This ledger records delivered behavior, not merely available helper functions.
 
-The user requested a pause at the M-12 checkpoint on 2026-11-28. M-13 implementation has not started. On resumption, retain the open M-01 interrupted-layout and M-02 discovery-limit acceptance gaps alongside the remaining feature cards.
+The user requested a pause at the M-12 checkpoint on 2026-11-28. M-13 implementation has not started. Work resumed the same day. M-02 is now delivered; the open M-01 interrupted-layout acceptance gap remains alongside the remaining feature cards.
 
 The [detailed Korean checkpoint and remaining-work document](/Users/ochi/Documents/Projects/masil/docs/public/agent-workspace-progress-2026-11-28.md) records delivered behavior, all remaining feature acceptance conditions, the M-13 investigation, validation and commit history at this pause.
 
@@ -39,7 +39,7 @@ The [detailed Korean checkpoint and remaining-work document](/Users/ochi/Documen
 | ID | Feature | Package | Status | Validation / commit |
 |---|---|---|---|---|
 | M-01 | 마지막 세션·에이전트 자동 복원 | W03 | in progress | Live/cold restoration, explicit-close exclusion and recovery UI connected; interrupted-layout completion remains. |
-| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | in progress | Default saving, teardown fences and count/byte retention connected; discovery-limit handling remains. |
+| M-02 | 수동 저장 없이 최근 작업 자동 저장 | W02 | delivered | Snapshots read every pane up to 4096 apart from the 64-agent management bound, refuse mixed-generation captures and show failed automatic saves; public gate 125, cargo 1056. |
 | M-03 | 복원 범위·제외 대상 설정 | W01 | delivered | Off/layout/agents, project/name exclusions, TUI/CLI persistence; public gate 77, session tests 31, settings tests 35, real PTY save/cancel. |
 | M-04 | 복원 결과와 실패 항목만 재시도 | W03 | delivered | Read-only report, confirmed binding, failed-only retry, guarded named-client navigation and native menu; public gate 84 and PTY flow passed. |
 | M-05 | 저장 시점 선택·이전 배치 복구 | W02 | delivered | Read-only preview, source and command counts, byte-digest confirmation, paged native menu; public gate 89 and narrow Korean PTY passed. |
@@ -312,3 +312,13 @@ The local cache retains at most 128 entries and four pending jobs, with a 30-sec
 Managed entrypoints normally enable the existing resident. If background watching is disabled and no desk is open, project/branch enrichment is unavailable. A plain native pane that never started a coordinator still shows local host, provider-or-command and cwd through native formats. This fallback starts no service. When Git is missing, unavailable or detached, the title omits unsupported metadata or identifies the detached state instead of inventing a branch.
 
 Validation: the warning-free release passed all 123 public regressions. Rust suites passed 23 location, 245 UI (two existing ignored), 48 resident and nine fleet tests. Nine legacy title tests and the final-release real PTY rendering case passed. Coverage includes 34/80/120-column layouts, Korean and oversized graphemes, manual titles containing format-like text, stale ownership, no-desk branch changes and native fallback without a coordinator. Test teardown now waits for private-socket helpers to finish their final writes before removing the fixture directory; the final portability correction passed six focused cases, including a helper executable path with spaces and an apostrophe. M-12 is delivered, and implementation is paused here at the user's request.
+
+## Autosave completeness checkpoint
+
+Snapshots no longer depend on agent management's pane bound. Above 64 panes, the old capture failed as a whole and silently, so no automatic save happened at all. Now one listing reads native identities for every pane, up to 4096 per server, with no screen capture or writes. A larger server is refused rather than saved in part. Pane listings may print up to 4 MiB; other native commands keep the 256 KiB limit. Foreground identification runs `ps` in chunks whose tty argument stays within 4096 bytes, and all panes on one tty share a chunk.
+
+The agent management bound now counts agent panes only: a foreground provider or its registration, as `resolve_pane` decides. Shells do not count. Collection, identity reads, location titles and layout plans refuse a server with more than 64 agent panes with `too_many_agents`. Layout plans count existing agents with the same identification and also refuse to take a server past 4096 panes. Doctor counts agent panes the same way and warns above either limit.
+
+A capture compares the session, window, link, pane and PTY-generation structure before and after it reads identities. It also checks every live native reference against the pane's boot, PTY generation and foreground process group. Held references from failed restores are exempt and kept. A changed workspace is not saved; the saver retries at the next 5-second check and reports only after three consecutive races. Other failures are reported at once in `@masil-workspace-save-error`, cleaned and cut to 240 characters. The option is written only when its value changes, is cleared by the next successful save, and is re-read after a server restart. `session policy` returns it as `save_error`, and the snapshot menu shows it as a literal disabled row.
+
+Validation: the 125-test public gate passed, including the new bound test: two reported agents plus 66 shell windows and a linked window, an automatic save keeping both native references, then a cold restart that resumed both agents with the layout complete. The deduplication test now waits for the new window's automatic rename, which lands about half a second after start and is a real workspace change. The save-error test passed with an unwritable snapshot directory and its recovery. Cargo passed 1056 tests, with three ignored; `api::scope::tests::every_cli_verb_is_classified` fails on aca4ff5 already because `locate` is unclassified. Two `test_managed_agents` cases outside the gate list fail on aca4ff5 as well, under the current machine load.

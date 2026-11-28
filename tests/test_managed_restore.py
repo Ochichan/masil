@@ -545,8 +545,8 @@ class ManagedRestore(_ManagedAgents):
         self.assertEqual(len(self.cli('list')['agents']), 1)
 
     def test_autosave_captures_every_native_reference_past_the_management_bound(self):
-        # Agents start and report while agent management still applies; plain
-        # shells then take the server past its 64-pane management bound.
+        # Agent management bounds agent panes, not shells: plain shells take
+        # the server past 64 panes and every agent stays managed.
         self.start('builder')
         self.report_session('builder', 'bound-native-first')
         self.start('reviewer')
@@ -559,9 +559,8 @@ class ManagedRestore(_ManagedAgents):
         live = self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()
         self.assertGreater(len(set(live)), 64)
         self.assertGreater(len(live), len(set(live)))
-        refused = self.cli('list', check=False)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn('at most 64 panes', refused.stderr)
+        self.assertEqual({agent['name'] for agent in self.cli('list')['agents']},
+                         {'builder', 'reviewer'})
 
         saved = self.session_cli('save', '--auto')['snapshot']
         listed = next(entry for entry in self.session_cli('list') if entry['name'] == saved)
@@ -570,6 +569,16 @@ class ManagedRestore(_ManagedAgents):
                             for slot in self.session_cli('slots', saved)['slots'])
         self.assertEqual(references, ['bound-native-first', 'bound-native-last'])
         self.assertIsNone(self.session_cli('policy')['save_error'])
+
+        self.restart_empty_server()
+        restored = self.session_cli('startup')
+        self.assertEqual(restored['stage'], 'restored', restored)
+        self.assertTrue(restored['layout_complete'], restored)
+        self.assertEqual((restored['resumed'], restored['failed']), (2, 0), restored)
+        after = self.server.text('list-panes', '-a', '-F', '#{pane_id}').splitlines()
+        self.assertGreater(len(set(after)), 64)
+        wait_for(lambda: {agent['name'] for agent in self.cli('list')['agents']
+                          if agent['process'] == 'running'} == {'builder', 'reviewer'}, 6)
 
     def test_implicit_cold_entry_restores_agent_or_layout_using_saved_policy(self):
         self.start('builder')

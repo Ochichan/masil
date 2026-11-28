@@ -2988,6 +2988,8 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
         // A server restarted on this socket: start its coordinator if a
         // feature needs one.
         if boot.as_deref().is_some_and(|boot| boot != *current) {
+            // A new server starts without the error option.
+            shown = policy_value(&server, SAVE_ERROR_KEY).unwrap_or(None);
             crate::coordinator::restart_if_enabled(&socket);
         } else if *inbox == "on" || *answers == "on" || !wanted.is_empty() {
             // The inbox, `--answers` runs, notifications and schedules need

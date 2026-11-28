@@ -20,7 +20,7 @@
 
 ## 1. 현재 위치
 
-승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-03부터 M-12까지 10개다. M-01과 M-02는 기본 사용 흐름이 구현됐지만 각각 남은 완료 조건이 있어 진행 중으로 둔다. M-13부터 M-44까지 32개는 이 계획의 완료 기준으로 아직 미완료다.
+승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-02부터 M-12까지 11개다. M-02는 재개 후 2026-11-28에 완료했다. M-01은 기본 사용 흐름이 구현됐지만 남은 완료 조건이 있어 진행 중으로 둔다. M-13부터 M-44까지 32개는 이 계획의 완료 기준으로 아직 미완료다.
 
 미완료가 기존 기능 자체의 부재를 뜻하지는 않는다. 큐, worktree, 파일 diff, 알림, 모바일 연결, 음성 입력 등의 기반은 이미 있다. 이번 계획은 이 기반을 사용자 진입점, 상태 보존, 충돌 처리, 원격 식별자와 연결하고 완료 조건을 검증하는 작업이다. 기능 개수만으로 남은 개발 시간을 산정하지 않는다.
 
@@ -44,7 +44,7 @@
 6. 응답이 필요한 사건을 순회한다. 읽음, provider의 해결, 실제 agent 이동을 별개로 처리한다.
 7. 제목줄과 선택한 agent 정보에서 host·agent·프로젝트·브랜치·cwd를 확인한다. 사용자가 직접 정한 제목은 유지된다.
 
-자동 복원·저장의 일반 경로는 작동하지만, 아래 M-01과 M-02의 예외 경로를 완료했다고 보아서는 안 된다.
+자동 복원·저장의 일반 경로는 작동하지만, 아래 M-01의 예외 경로를 완료했다고 보아서는 안 된다.
 
 ## 3. 완료한 기능 상세
 
@@ -164,7 +164,7 @@ masil-agent session policy
 
 주요 코드: [startup.rs](/Users/ochi/Documents/Projects/masil/agent/src/session/startup.rs), [recovery.rs](/Users/ochi/Documents/Projects/masil/agent/src/session/recovery.rs), [session.rs](/Users/ochi/Documents/Projects/masil/agent/src/session.rs), [managed/store.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/store.rs), [operations.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/operations.rs).
 
-### M-02. 수동 저장 없이 최근 작업 자동 저장
+### M-02. 수동 저장 없이 최근 작업 자동 저장 (2026-11-28 완료)
 
 이미 구현한 내용:
 
@@ -173,17 +173,19 @@ masil-agent session policy
 - 저장본을 machine/user/canonical socket으로 구분한다. 원자적 쓰기, boot·teardown·close fence, 자동 보관 한도, 미해결 참조 보호를 적용한다.
 - 명시적으로 닫은 pane/window/session/link와 정상 shutdown을 구별한다. 이동한 작업을 옛 위치의 삭제 기록 때문에 없애지 않는다.
 
-남은 핵심은 agent discovery의 기본 개수 제한을 넘는 경우의 완전성이다. 저장을 위한 inventory가 현재 managed 목록의 한도에 영향을 받으면 일부 native 대화 참조가 빠질 수 있다. 현재 전체 inventory를 완전하게 저장한다고 보장하지 않는다.
+재개 후 확인한 원인: pane이 64개를 넘으면 일부 참조가 빠진 것이 아니라 snapshot 수집 전체가 실패했다. 실패는 사용자에게 보이지 않았고, 그 서버에서는 자동 저장이 한 번도 일어나지 않았다.
 
-다음 구현과 검증:
+완료한 내용:
 
-1. snapshot용 inventory와 화면용 목록 한도를 분리하거나 명시적인 pagination을 연결한다.
-2. 잘린 결과를 성공한 전체 snapshot으로 확정하지 않는다. 상한을 유지해야 한다면 누락과 복구 방법을 사용자에게 표시한다.
-3. 64개를 넘는 agent, linked pane, 여러 세션과 native ref가 없는 pane을 함께 둔 fixture를 만든다.
-4. 수집 도중 boot/run/구조가 바뀌면 혼합 세대의 snapshot을 저장하지 않는지 확인한다.
-5. 마지막 대상의 참조까지 재시작 뒤 복원할 수 있는지 검증한 뒤 M-02를 완료로 바꾼다.
+1. snapshot은 화면·판정용 목록과 별도로, 서버당 4096 pane까지 한 번의 목록에서 native 식별 정보만 읽는다. 화면 캡처와 쓰기는 없다. 더 큰 서버는 일부만 저장하지 않고 거부한다.
+2. agent 관리 한도 64는 agent pane만 센다. shell과 agent가 아닌 pane은 세지 않는다. 목록 출력 한도는 4 MiB이고, 다른 native 명령은 256 KiB를 유지한다.
+3. 수집 전후의 session·window·link·pane·PTY generation 구조와 live native 참조의 boot·generation·foreground pgid를 비교한다. 바뀌었으면 저장하지 않고 다음 5초 확인에서 다시 시도한다. 실패한 복원의 보존 참조는 비교에서 제외하고 유지한다.
+4. 자동 저장 실패는 `@masil-workspace-save-error`, `session policy`의 `save_error`, 저장본 메뉴의 비활성 행에 표시한다. 연속 경합은 세 번째부터 표시하고, 다음 성공 저장이 지운다.
+5. agent 2개와 shell 66개 이상, linked window가 있는 서버에서 두 native 참조를 저장하고, cold restart 뒤 두 agent가 재개되는 것을 검증했다.
 
-주요 코드: [session.rs](/Users/ochi/Documents/Projects/masil/agent/src/session.rs), [session/native.rs](/Users/ochi/Documents/Projects/masil/agent/src/session/native.rs), [managed/mod.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/mod.rs), [managed/cli.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/cli.rs).
+남은 한계: agent가 64개를 넘는 서버도 snapshot은 모든 참조를 저장하지만, 관리 기능은 `too_many_agents`로 거부한다. 그런 서버에서 64개를 넘는 agent를 복원하는 흐름은 검증하지 않았다.
+
+주요 코드: [session.rs](/Users/ochi/Documents/Projects/masil/agent/src/session.rs), [managed/mod.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/mod.rs), [native_ui.rs](/Users/ochi/Documents/Projects/masil/agent/src/native_ui.rs), [layout.rs](/Users/ochi/Documents/Projects/masil/agent/src/layout.rs).
 
 ## 5. 다음 기능이 반드시 유지해야 할 계약
 
@@ -996,7 +998,7 @@ masil-agent session policy
 
 아래 순서는 이번 문서의 제안이다. 승인한 44개 범위를 축소하거나 새로운 기능을 추가하지 않는다.
 
-1. **M-01·M-02의 남은 완료 조건.** interrupted layout과 inventory 상한을 먼저 마무리하면 이후 template·휴면·대규모 workspace에 같은 복원 기반을 사용할 수 있다.
+1. **M-01·M-02의 남은 완료 조건.** M-02의 inventory 상한은 2026-11-28에 완료했다. interrupted layout까지 마무리하면 이후 template·휴면·대규모 workspace에 같은 복원 기반을 사용할 수 있다.
 2. **M-13·M-14·M-15.** 전송 경계 보정, 영속 초안, queue 편집, 지시 preset을 순서대로 연결한다. M-16·M-31·M-43이 이 초안 모델을 사용한다.
 3. **M-19–M-24.** 기존 M-11 사건 모델을 이용해 상태 근거, 개인 재확인, 알림, 복귀 요약, 지원 이유, 첫 설정 안내를 연결한다.
 4. **M-25–M-29.** 실행 preset, layout template, worktree 생성·채택·setup·정리를 연결한다. 모든 실행과 정리는 미리보기 및 현재 상태 재검증을 거친다.
@@ -1086,7 +1088,7 @@ env -u LIBRARY_PATH cargo test --locked --manifest-path agent/Cargo.toml managed
 
 - [ ] 현재 branch, HEAD, 작업 트리와 다른 작업자의 변경을 확인한다. 이 문서의 `718c2a5`는 제품 checkpoint이며 영구적인 최신 HEAD를 뜻하지 않는다.
 - [ ] 이번에 재개할 기능 범위를 정하고 해당 카드의 완료 조건을 읽는다. 사용자 중단 요청은 새 재개 요청 전까지 유지한다.
-- [ ] M-01 interrupted layout, M-02 discovery-limit, M-13 전송 경계의 미해결 상태를 확인한다.
+- [ ] M-01 interrupted layout, M-13 전송 경계의 미해결 상태를 확인한다. M-02 discovery-limit은 완료했다.
 - [ ] 저장 데이터의 소유자, identity, revision, 보관·삭제 조건을 먼저 정한다.
 - [ ] 사용자가 보는 동작과 실패·충돌·unknown 처리까지 같은 구현 범위에 포함한다.
 - [ ] 새 공개 테스트의 추적 여부와 gate 포함 여부를 확인한다.

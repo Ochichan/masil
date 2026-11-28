@@ -16,7 +16,8 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 const VERSION: u32 = 1;
-const MANAGED_PANE_LIMIT: u64 = 64;
+const MANAGED_PANE_LIMIT: u64 = crate::managed::MAX_INVENTORY_PANES as u64;
+const AGENT_PANE_LIMIT: u64 = crate::managed::MAX_AGENT_PANES as u64;
 const ENDPOINT_LIMIT: u64 = 8;
 const NATIVE_RESPONSE_LIMIT: u64 = 64 * 1024;
 const COMMAND_DEADLINE_SECONDS: u64 = 3;
@@ -229,7 +230,11 @@ async fn diagnose(options: &Options) -> Vec<Check> {
         ),
     };
     checks.push(resources);
-    checks.push(limits_check(server.as_ref()));
+    let agent_panes = match (options.socket.as_deref(), server.as_ref()) {
+        (Some(socket), Some(_)) => agent_pane_count(socket).await,
+        _ => None,
+    };
+    checks.push(limits_check(server.as_ref(), agent_panes));
     checks.push(providers_check(options.versions).await);
     checks.push(detection_check());
     checks.push(endpoints_check());
@@ -981,23 +986,46 @@ fn mib(kib: u64) -> f64 {
     (kib as f64 / 1024.0 * 1000.0).round() / 1000.0
 }
 
-fn limits_check(server: Option<&ServerInfo>) -> Check {
+/// Agent panes on the server, counted as agent management counts them; none
+/// when the read fails or takes longer than a command may.
+async fn agent_pane_count(socket: &Path) -> Option<u64> {
+    let manager = crate::managed::Manager::new(socket.to_owned(), None).ok()?;
+    let agents = timeout(
+        Duration::from_secs(COMMAND_DEADLINE_SECONDS),
+        manager.native_identities(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    Some(agents.len() as u64)
+}
+
+fn limits_check(server: Option<&ServerInfo>, agent_panes: Option<u64>) -> Check {
     let live_panes = server.map(|value| value.panes as u64);
-    let over_limit = live_panes.is_some_and(|value| value > MANAGED_PANE_LIMIT);
+    let too_many_panes = live_panes.is_some_and(|value| value > MANAGED_PANE_LIMIT);
+    let too_many_agents = agent_panes.is_some_and(|value| value > AGENT_PANE_LIMIT);
     Check {
         id: "limits",
-        status: if over_limit { Status::Warn } else { Status::Ok },
-        summary: if over_limit {
-            "live pane count exceeds the managed pane limit".into()
+        status: if too_many_panes || too_many_agents {
+            Status::Warn
+        } else {
+            Status::Ok
+        },
+        summary: if too_many_panes {
+            "live pane count exceeds the pane limit agent management reads".into()
+        } else if too_many_agents {
+            "live agent pane count exceeds the managed agent limit".into()
         } else {
             "diagnostic limits are within their configured bounds".into()
         },
         detail: json!({
             "managed_panes_per_server": MANAGED_PANE_LIMIT,
+            "agent_panes_per_server": AGENT_PANE_LIMIT,
             "configured_endpoints": ENDPOINT_LIMIT,
             "native_response_bytes": NATIVE_RESPONSE_LIMIT,
             "command_deadline_seconds": COMMAND_DEADLINE_SECONDS,
             "live_panes": live_panes,
+            "live_agent_panes": agent_panes,
         }),
     }
 }
@@ -1772,6 +1800,32 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_warn_on_agent_panes_and_on_total_panes_separately() {
+        let server = |panes| ServerInfo {
+            boot_id: String::new(),
+            generation: String::new(),
+            core_version: String::new(),
+            pid: 1,
+            sessions: 1,
+            windows: 1,
+            panes,
+            clients: 0,
+        };
+        assert_eq!(
+            limits_check(Some(&server(200)), Some(64)).status,
+            Status::Ok
+        );
+        let agents = limits_check(Some(&server(200)), Some(65));
+        assert_eq!(agents.status, Status::Warn);
+        assert!(agents.summary.contains("agent"), "{}", agents.summary);
+        assert_eq!(
+            limits_check(Some(&server(4097)), Some(0)).status,
+            Status::Warn
+        );
+        assert_eq!(limits_check(None, None).status, Status::Ok);
+    }
 
     #[test]
     fn parses_server_ps_output() {
