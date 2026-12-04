@@ -102,7 +102,8 @@ hooks_parse(struct hooks_data *hd, struct cmd_find_state *fs,
 
 /* Insert commands for a hook. */
 static void
-hooks_insert(struct cmdq_item *item, struct hooks_data *hd)
+hooks_insert(struct cmdq_item *item, struct hooks_data *hd,
+    struct event_payload *ep)
 {
 	struct cmd_find_state		 fs;
 	struct options			*oo;
@@ -144,6 +145,20 @@ hooks_insert(struct cmdq_item *item, struct hooks_data *hd)
 		return;
 	}
 	options_hook_fired(o);
+
+	/* An empty built-in hook still counts, but has no commands to format. */
+	if (*hd->name != '@' && options_array_first(o) == NULL &&
+	    log_get_level() == 0)
+		return;
+	if (ep == NULL)
+		hd->formats = format_create(NULL, NULL, 0, FORMAT_NOJOBS);
+	else {
+		hd->formats = format_create(hd->client, item, FORMAT_NONE,
+		    FORMAT_NOJOBS);
+		event_payload_add_formats(ep, hd->formats, "hook_");
+	}
+	format_add(hd->formats, "hook", "%s", hd->name);
+	format_log_debug(hd->formats, __func__);
 
 	if (item == NULL)
 		state = cmdq_new_state(&fs, NULL, CMDQ_STATE_NOHOOKS);
@@ -194,6 +209,7 @@ hooks_insert(struct cmdq_item *item, struct hooks_data *hd)
 	}
 
 	cmdq_free_state(state);
+	format_free(hd->formats);
 }
 
 /* Insert commands for a hook event. */
@@ -202,29 +218,19 @@ hooks_insert_event(struct cmdq_item *item, const char *name,
     struct event_payload *ep, struct options *oo, int expand)
 {
 	struct hooks_data	 hd;
-	struct format_tree	*ft;
-	struct client		*c;
 
 	if (item != NULL && (cmdq_get_flags(item) & CMDQ_STATE_NOHOOKS))
 		return;
-
-	c = event_payload_get_client(ep, "client");
-	ft = format_create(c, item, FORMAT_NONE, FORMAT_NOJOBS);
-	event_payload_add_formats(ep, ft, "hook_");
-	format_add(ft, "hook", "%s", name);
-	format_log_debug(ft, __func__);
 
 	memset(&hd, 0, sizeof hd);
 	hd.name = name;
 	cmd_find_clear_state(&hd.fs, 0);
 	event_payload_get_target(ep, &hd.fs);
-	hd.formats = ft;
 	hd.oo = oo;
-	hd.client = c;
+	hd.client = event_payload_get_client(ep, "client");
 	hd.expand = expand;
 
-	hooks_insert(item, &hd);
-	format_free(ft);
+	hooks_insert(item, &hd, ep);
 }
 
 /* Handle an event for hooks. */
@@ -313,12 +319,7 @@ hooks_run(struct cmdq_item *item, const char *name)
 	cmd_find_copy_state(&hd.fs, target);
 	hd.client = cmdq_get_client(item);
 
-	hd.formats = format_create(NULL, NULL, 0, FORMAT_NOJOBS);
-	format_add(hd.formats, "hook", "%s", name);
-	format_log_debug(hd.formats, __func__);
-
-	hooks_insert(item, &hd);
-	format_free(hd.formats);
+	hooks_insert(item, &hd, NULL);
 }
 
 /* Free a hook monitor. */

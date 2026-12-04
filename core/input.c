@@ -973,7 +973,7 @@ input_parse(struct input_ctx *ictx, const u_char *buf, size_t len)
 	struct screen_write_ctx		*sctx = &ictx->ctx;
 	const struct input_state	*state = NULL;
 	const struct input_transition	*itr = NULL;
-	size_t				 off = 0;
+	size_t				 off = 0, n;
 
 	/* Parse the input. */
 	while (off < len) {
@@ -998,6 +998,19 @@ input_parse(struct input_ctx *ictx, const u_char *buf, size_t len)
 		}
 		state = ictx->state;
 
+		/* Only ground-state printable ASCII uses input_print. */
+		if (itr->handler == input_print) {
+			input_print(ictx);
+			n = screen_write_collect_ascii(sctx, buf + off, len - off);
+			if (n != 0) {
+				off += n;
+				ictx->ch = buf[off - 1];
+				ictx->cell.cell.data.data[0] = ictx->ch;
+				ictx->last.data[0] = ictx->ch; /* CSI REP */
+			}
+			continue;
+		}
+
 		/*
 		 * Any state except print stops the current collection. This is
 		 * an optimization to avoid checking if the attributes have
@@ -1005,8 +1018,7 @@ input_parse(struct input_ctx *ictx, const u_char *buf, size_t len)
 		 * sequences that don't make a terminal change, but they should
 		 * be the minority.
 		 */
-		if (itr->handler != input_print)
-			screen_write_collect_end(sctx);
+		screen_write_collect_end(sctx);
 
 		/*
 		 * Execute the handler, if any. Don't switch state if it

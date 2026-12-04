@@ -2810,6 +2810,30 @@ screen_write_collect_add(struct screen_write_ctx *ctx,
 	ctx->s->write_list[s->cy].data[s->cx + ci->used++] = gc->data.data[0];
 }
 
+/* Extend the current collection up to a control, non-ASCII byte or wrap. */
+size_t
+screen_write_collect_ascii(struct screen_write_ctx *ctx, const u_char *buf,
+    size_t len)
+{
+	struct screen			*s = ctx->s;
+	struct screen_write_citem	*ci = ctx->item;
+	size_t				 pos, n;
+
+	/* The first byte has already gone through screen_write_collect_add. */
+	if (ci->used == 0)
+		return (0);
+	pos = s->cx + ci->used;
+	if (len > screen_size_x(s) - pos)
+		len = screen_size_x(s) - pos;
+	for (n = 0; n < len && buf[n] >= 0x20 && buf[n] <= 0x7e; n++)
+		;
+	if (n != 0) {
+		memcpy(s->write_list[s->cy].data + pos, buf, n);
+		ci->used += n;
+	}
+	return (n);
+}
+
 /* Write cell data. */
 void
 screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)

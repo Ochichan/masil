@@ -738,16 +738,19 @@ key_bindings_init(void)
 	};
 	u_int			 i;
 	struct cmd_parse_result	*pr;
+	struct cmdq_state	*state;
 
+	state = cmdq_new_state(NULL, NULL, 0);
 	for (i = 0; i < nitems(defaults); i++) {
 		pr = cmd_parse_from_string(defaults[i], NULL);
 		if (pr->status != CMD_PARSE_SUCCESS) {
 			log_debug("%s", pr->error);
 			fatalx("bad default key: %s", defaults[i]);
 		}
-		cmdq_append(NULL, cmdq_get_command(pr->cmdlist, NULL));
+		cmdq_append(NULL, cmdq_get_command(pr->cmdlist, state));
 		cmd_list_free(pr->cmdlist);
 	}
+	cmdq_free_state(state);
 	cmdq_append(NULL, cmdq_get_callback(key_bindings_init_done, NULL));
 }
 
