@@ -1120,7 +1120,9 @@ input_fast_csi(struct input_ctx *ictx, const u_char *buf, size_t len,
 
 	if (fin == 'm') {
 		if (nparams == 0) {
+			link = gc->link;
 			memcpy(gc, &grid_default_cell, sizeof *gc);
+			gc->link = link;
 		} else {
 			for (i = 0; i < nparams; i++) {
 				n = has_val[i] ? params[i] : 0;
@@ -2840,7 +2842,9 @@ input_csi_dispatch_sgr(struct input_ctx *ictx)
 	int			 n;
 
 	if (ictx->param_list_len == 0) {
+		link = gc->link;
 		memcpy(gc, &grid_default_cell, sizeof *gc);
+		gc->link = link;
 		return;
 	}
 

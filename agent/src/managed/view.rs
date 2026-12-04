@@ -310,28 +310,8 @@ impl Manager {
     }
 
     pub async fn list_view(&self) -> Result<Vec<Agent>, String> {
-        let sentinel = format!("==masil-view-end-{}==", super::nonce()?);
-        let output = self
-            .command(&[
-                "show-options",
-                "-gqv",
-                OPTION,
-                ";",
-                "display-message",
-                "-p",
-                &sentinel,
-                ";",
-                "list-panes",
-                "-a",
-                "-F",
-                super::FORMAT,
-            ])
-            .await?;
-        let (view_part, listing) = split_sentinel_section(&output, &sentinel)?;
-        let view = view_from_text(view_part)?;
-        let initial = super::Manager::parse_inventory_text(listing)?;
-        let (agents, _, _) = self.collect_with_initial_inventory(initial).await?;
-        Ok(apply_view(&view, agents))
+        let (_, agents) = self.list_view_with_boot(None).await?;
+        Ok(agents)
     }
 
     async fn load_view(&self) -> Result<SavedView, String> {
