@@ -28,6 +28,7 @@ sha2 = "0.10"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
