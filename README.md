@@ -132,6 +132,8 @@ The four-tab TUI wizard configures marker hooks (without touching your existing 
 
 ## Performance & footprint
 
+On 2026-12-04, the masil core processed a 20.5 MiB ASCII scrollback workload **2.4–2.7× faster** than revision `4a07fab` on an Apple M5 Pro, Ryzen 5 7530U and Core i5-1340P. Server CPU time fell 60–61%. With the default UI open, the server used 104–112 KiB less dirty RAM. Starting a fresh session with warm OS file caches took 0.15 ms less on the Mac and 0.79–2.03 ms more on the Linux hosts. [Per-host measurements and methodology](https://github.com/Ochichan/masil/pull/3)
+
 Measured on macOS arm64 (`2026-11-18`) across two alternating rounds comparing `masil` core against [Herdr 0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5) on 1, 15, and 50 panes (93×39 fixture grids, 120×40 host PTY, ~1 MiB/s aggregate paced output). Full methodology, hashes, and caveats live in [performance-2026-11-18.md](docs/public/performance-2026-11-18.md) and [validation.md](docs/public/validation.md).
 
 | Measure | masil core | Herdr 0.9.5 |

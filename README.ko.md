@@ -132,6 +132,8 @@ masil-agent remote setup
 
 ## 성능 및 리소스
 
+2026-12-04에 Apple M5 Pro, Ryzen 5 7530U, Core i5-1340P에서 ASCII 로그 20.5 MiB를 스크롤백에 기록했습니다. masil 코어의 처리량은 `4a07fab` 대비 **2.4~2.7배**였고, 서버 CPU 시간은 60~61% 줄었습니다. 기본 UI를 연 서버의 dirty RAM은 104~112 KiB 줄었습니다. OS 파일 캐시를 유지한 채 새 세션을 시작하는 데 걸린 시간은 Mac에서 0.15 ms 짧아졌고 Linux 두 기기에서는 0.79~2.03 ms 길어졌습니다. [기기별 측정값과 측정 방법](https://github.com/Ochichan/masil/pull/3)
+
 macOS arm64 환경(`2026-11-18`)에서 `masil` 코어와 [Herdr 0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5)를 1·15·50개 패널(93×39 그리드, 120×40 호스트 PTY, 약 1 MiB/s 페이싱 출력) 기준으로 교차 2라운드 측정한 결과입니다. 전체 측정 조건과 재현 방법은 [performance-2026-11-18.md](docs/public/performance-2026-11-18.md) 및 [validation.md](docs/public/validation.md)에 공개되어 있습니다.
 
 | 지표 | masil 코어 | Herdr 0.9.5 |
