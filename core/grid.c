@@ -585,12 +585,15 @@ grid_expand_line(struct grid *gd, u_int py, u_int sx, u_int bg)
 
 	gl->celldata = xreallocarray(gl->celldata, sx,
 	    sizeof *gl->celldata);
-	if (gl->cellsize < sx) {
+	if (bg == 8) {
+		for (xx = gl->cellsize; xx < sx; xx++)
+			gl->celldata[xx] = grid_cleared_entry;
+	} else {
 		memset(gl->celldata + gl->cellsize, 0,
 		    (sx - gl->cellsize) * sizeof *gl->celldata);
+		for (xx = gl->cellsize; xx < sx; xx++)
+			grid_clear_cell(gd, xx, py, bg, 0);
 	}
-	for (xx = gl->cellsize; xx < sx; xx++)
-		grid_clear_cell(gd, xx, py, bg, 0);
 	gl->cellsize = sx;
 }
 
@@ -703,7 +706,7 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
     const char *s, size_t slen)
 {
 	struct grid_line	*gl;
-	struct grid_cell_entry	*gce;
+	struct grid_cell_entry	*gce, entry;
 	struct grid_extd_entry	*gee;
 	u_int			 i, at, needed;
 
@@ -739,6 +742,14 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 				}
 			}
 		}
+	} else if (gl->extdsize == 0) {
+		/* All cells in this run share one compact style. */
+		grid_store_cell(&entry, gc, 0);
+		for (i = 0; i < slen; i++) {
+			entry.data.data = s[i];
+			gl->celldata[px + i] = entry;
+		}
+		return;
 	}
 
 	for (i = 0; i < slen; i++) {

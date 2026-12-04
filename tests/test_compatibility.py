@@ -95,6 +95,19 @@ def attached(server):
 class BasicContracts(unittest.TestCase):
     """Public core contracts that do not need the upstream comparison build."""
 
+    def test_empty_hook_counts_and_configured_hook_formats(self):
+        with Server(MASIL) as server:
+            server.run('set-window-option', 'automatic-rename', 'off')
+            query = ('show-hooks', '-gw', '-F', '#{hook_fire_count}', 'window-renamed')
+            before = int(server.text(*query))
+            server.run('rename-window', 'one')
+            self.assertEqual(int(server.text(*query)), before + 1)
+            server.run('set-hook', '-gw', 'window-renamed',
+                       'set -gF @observed "#{hook}|#{hook_window}"')
+            server.run('rename-window', 'two')
+            self.assertEqual(server.text('show', '-gv', '@observed').strip(),
+                             'window-renamed|@0')
+
     def test_default_inventory_and_prefix(self):
         with Server(MASIL) as server:
             commands = server.text('list-commands').splitlines()
@@ -138,6 +151,29 @@ class BasicContracts(unittest.TestCase):
 
 
 class Compatibility(unittest.TestCase):
+    def test_printable_runs_at_terminal_boundaries(self):
+        # Cross a row, overwrite a wide cell, interrupt UTF-8, then exercise
+        # REP, DEC graphics, insert mode, no-wrap and extended colours.
+        payload = (
+            b'A' * 119 + b'BC' + b'\x1b[4b\r\n'
+            + 'ab한글'.encode() + b'\x1b[3Gxyz\x1b[2b\r\n'
+            + b'\xe2part\x7fial\x1b[3b\r\n'
+            + b'\x1b(0qqqqq\x1b(B normal\r\n'
+            + b'12345\r\x1b[4hINSERT\x1b[4l\r\n'
+            + b'\x1b[?7l' + b'X' * 125 + b'Y\x1b[?7h\r\n'
+            + b'\x1b[38;2;90;80;70mcoloured words\x1b[0m done'
+        )
+        code = ("import os,time; os.write(1, bytes.fromhex(" + repr(payload.hex()) +
+                ") + b'\\x1b]2;capture-ready\\x07'); time.sleep(30)")
+        screens = []
+        for binary in (BASELINE, MASIL):
+            with Server(binary, [sys.executable, '-c', code]) as server:
+                wait_for(lambda: server.text('display', '-p', '#{pane_title}').strip()
+                         == 'capture-ready')
+                screens.append((server.text('capture-pane', '-e', '-p', '-S', '-'),
+                                server.text('display', '-p', '#{cursor_x},#{cursor_y}')))
+        self.assertEqual(screens[0], screens[1])
+
     def test_default_public_inventory(self):
         with Server(BASELINE) as base, Server(MASIL) as masil:
             queries = [('list-commands',), ('list-keys', '-a'),
