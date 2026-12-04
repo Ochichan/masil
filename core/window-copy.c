@@ -553,8 +553,7 @@ window_copy_sync_backing(struct window_mode_entry *wme)
 
 		/* Resize linedata to the new history plus viewport. */
 		if (new_hsize + sy != old_hsize + sy - collected) {
-			dg->linedata = xreallocarray(dg->linedata,
-			    new_hsize + sy, sizeof *dg->linedata);
+			grid_adjust_lines(dg, new_hsize + sy);
 			memset(&dg->linedata[old_hsize + sy - collected], 0,
 			    (new_hsize - kept) * sizeof *dg->linedata);
 		}
@@ -4371,6 +4370,31 @@ window_copy_cellstring(const struct grid_line *gl, u_int px, size_t *size,
 		*size = 1;
 		*allocated = 0;
 		return (" ");
+	}
+
+	if (gl->flags & GRID_LINE_PACKED) {
+		struct grid_cell gc;
+		grid_get_line_cell(gl, px, &gc);
+		if (gc.flags & GRID_FLAG_PADDING) {
+			*size = 0;
+			*allocated = 0;
+			return (NULL);
+		}
+		if (gc.flags & GRID_FLAG_TAB) {
+			*size = 1;
+			*allocated = 0;
+			return ("\t");
+		}
+		if (gc.data.size == 0) {
+			*size = 0;
+			*allocated = 0;
+			return (NULL);
+		}
+		*size = gc.data.size;
+		*allocated = 1;
+		copy = xmalloc(gc.data.size);
+		memcpy(copy, gc.data.data, gc.data.size);
+		return (copy);
 	}
 
 	gce = &gl->celldata[px];

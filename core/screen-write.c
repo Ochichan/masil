@@ -20,8 +20,47 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 #include "tmux.h"
+
+static inline size_t
+screen_write_scan_ascii(const u_char *buf, size_t len)
+{
+	size_t	n = 0;
+
+#if defined(__aarch64__)
+	const uint8x16_t lo = vdupq_n_u8(0x20);
+	const uint8x16_t range = vdupq_n_u8(0x5e);
+
+	while (n + 16 <= len) {
+		uint8x16_t v = vld1q_u8(buf + n);
+		uint8x16_t bad = vcgtq_u8(vsubq_u8(v, lo), range);
+		if (vmaxvq_u8(bad) != 0)
+			break;
+		n += 16;
+	}
+#elif defined(__x86_64__)
+	const __m128i bias = _mm_set1_epi8(0x60);
+	const __m128i thresh = _mm_set1_epi8((char)0xdf);
+
+	while (n + 16 <= len) {
+		__m128i v = _mm_loadu_si128((const __m128i *)(buf + n));
+		__m128i ok = _mm_cmpgt_epi8(thresh, _mm_add_epi8(v, bias));
+		int mask = _mm_movemask_epi8(ok);
+		if (mask != 0xffff)
+			return (n + (size_t)__builtin_ctz((u_int)(~mask & 0xffff)));
+		n += 16;
+	}
+#endif
+	while (n < len && buf[n] >= 0x20 && buf[n] <= 0x7e)
+		n++;
+	return (n);
+}
 
 static struct screen_write_citem *screen_write_collect_trim(
 		    struct screen_write_ctx *, u_int, u_int, u_int, int *);
@@ -258,6 +297,8 @@ screen_write_should_draw_lines(struct screen_write_ctx *ctx, u_int y, u_int ny)
 	u_int			 sy = screen_size_y(s);
 	bitstr_t		*bs;
 
+	if (ctx->flags & SCREEN_WRITE_NO_TTY)
+		return (0);
 	if (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP)))
 		return (0);
 	if (s->mode & MODE_SYNC) {
@@ -397,10 +438,35 @@ void
 screen_write_start_pane(struct screen_write_ctx *ctx, struct window_pane *wp,
     struct screen *s)
 {
+	struct client	*c;
+	int		 has_viewer = 0;
+
 	if (s == NULL)
 		s = wp->screen;
 	screen_write_init(ctx, s);
 	ctx->wp = wp;
+
+	if (!(s->mode & MODE_SYNC)) {
+		if (wp->flags & (PANE_REDRAW|PANE_DROP))
+			ctx->flags |= SCREEN_WRITE_NO_TTY;
+		else if (wp->layout_cell == NULL)
+			ctx->flags |= SCREEN_WRITE_NO_TTY;
+		else {
+			TAILQ_FOREACH(c, &clients, entry) {
+				if (c->session != NULL &&
+				    c->session->curw != NULL &&
+				    c->session->curw->window == wp->window &&
+				    !(c->flags & (CLIENT_CONTROL|
+				    CLIENT_SUSPENDED|CLIENT_DEAD|
+				    CLIENT_EXITED))) {
+					has_viewer = 1;
+					break;
+				}
+			}
+			if (!has_viewer)
+				ctx->flags |= SCREEN_WRITE_NO_TTY;
+		}
+	}
 
 	if (log_get_level() != 0) {
 		log_debug("%s: size %ux%u, pane %%%u (at %u,%u)",
@@ -430,6 +496,7 @@ void
 screen_write_start(struct screen_write_ctx *ctx, struct screen *s)
 {
 	screen_write_init(ctx, s);
+	ctx->flags |= SCREEN_WRITE_NO_TTY;
 
 	if (log_get_level() != 0) {
 		log_debug("%s: size %ux%u, no pane", __func__,
@@ -1789,11 +1856,14 @@ screen_write_clearline(struct screen_write_ctx *ctx, u_int bg)
 	memcpy(&gl->osc133_data, &od, sizeof gl->osc133_data);
 
 	screen_write_collect_clear(ctx, s->cy, 1);
+	if (ctx->flags & SCREEN_WRITE_NO_TTY)
+		return;
 	ci->x = 0;
 	ci->used = sx;
 	ci->type = CLEAR;
 	ci->bg = bg;
 	TAILQ_INSERT_TAIL(&ctx->s->write_list[s->cy].items, ci, entry);
+	ctx->flags |= SCREEN_WRITE_HAS_COLLECTED;
 	ctx->item = screen_write_get_citem();
 }
 
@@ -1981,8 +2051,17 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
 #endif
 
 	grid_view_scroll_region_up(gd, s->rupper, s->rlower, bg);
-	screen_write_collect_scroll(ctx, bg);
 	ctx->scrolled++;
+	if (!(ctx->flags & SCREEN_WRITE_NO_TTY)) {
+		if (ctx->wp != NULL && !(s->mode & MODE_SYNC) &&
+		    rupper == 0 && rlower == screen_size_y(s) - 1 &&
+		    ctx->scrolled >= screen_size_y(s)) {
+			ctx->wp->flags |= (PANE_REDRAW|PANE_REDRAWSCROLLBAR);
+			ctx->flags |= SCREEN_WRITE_NO_TTY;
+			screen_write_collect_flush(ctx, 0, __func__);
+		} else
+			screen_write_collect_scroll(ctx, bg);
+	}
 }
 
 /* Scroll up. */
@@ -2407,6 +2486,9 @@ screen_write_collect_scroll(struct screen_write_ctx *ctx, u_int bg)
 	char				*saved;
 	struct screen_write_citem	*ci;
 
+	if (ctx->flags & SCREEN_WRITE_NO_TTY)
+		return;
+
 	log_debug("%s: at %u,%u (region %u-%u)", __func__, s->cx, s->cy,
 	    s->rupper, s->rlower);
 
@@ -2425,6 +2507,7 @@ screen_write_collect_scroll(struct screen_write_ctx *ctx, u_int bg)
 	ci->type = CLEAR;
 	ci->bg = bg;
 	TAILQ_INSERT_TAIL(&ctx->s->write_list[s->rlower].items, ci, entry);
+	ctx->flags |= SCREEN_WRITE_HAS_COLLECTED;
 }
 
 /* Flush collected scrolling. */
@@ -2567,7 +2650,13 @@ screen_write_collect_flush(struct screen_write_ctx *ctx, int scroll_only,
 	struct screen_write_citem	*ci, *tmp;
 	struct screen_write_cline	*cl;
 
-	if (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP)))
+	if (!(ctx->flags & SCREEN_WRITE_HAS_COLLECTED) && ctx->scrolled == 0) {
+		ctx->bg = 8;
+		return;
+	}
+
+	if ((ctx->flags & SCREEN_WRITE_NO_TTY) ||
+	    (wp != NULL && (wp->flags & (PANE_REDRAW|PANE_DROP))))
 		goto discard;
 	if (s->mode & MODE_SYNC) {
 		if (ctx->scrolled != 0)
@@ -2590,21 +2679,27 @@ screen_write_collect_flush(struct screen_write_ctx *ctx, int scroll_only,
 	if (scroll_only)
 		return;
 
-	cx = s->cx; cy = s->cy;
-	for (y = 0; y < screen_size_y(s); y++)
-		items += screen_write_collect_flush_line(ctx, y);
-	s->cx = cx; s->cy = cy;
+	if (ctx->flags & SCREEN_WRITE_HAS_COLLECTED) {
+		cx = s->cx; cy = s->cy;
+		for (y = 0; y < screen_size_y(s); y++)
+			items += screen_write_collect_flush_line(ctx, y);
+		s->cx = cx; s->cy = cy;
+		ctx->flags &= ~SCREEN_WRITE_HAS_COLLECTED;
+	}
 
 	log_debug("%s: flushed %u items (%s)", __func__, items, from);
 	return;
 
 discard:
-	for (y = 0; y < screen_size_y(s); y++) {
-		cl = &s->write_list[y];
-		TAILQ_FOREACH_SAFE(ci, &cl->items, entry, tmp) {
-			TAILQ_REMOVE(&cl->items, ci, entry);
-			screen_write_free_citem(ci);
+	if (ctx->flags & SCREEN_WRITE_HAS_COLLECTED) {
+		for (y = 0; y < screen_size_y(s); y++) {
+			cl = &s->write_list[y];
+			TAILQ_FOREACH_SAFE(ci, &cl->items, entry, tmp) {
+				TAILQ_REMOVE(&cl->items, ci, entry);
+				screen_write_free_citem(ci);
+			}
 		}
+		ctx->flags &= ~SCREEN_WRITE_HAS_COLLECTED;
 	}
 	ctx->scrolled = 0;
 	ctx->bg = 8;
@@ -2619,12 +2714,19 @@ screen_write_collect_insert(struct screen_write_ctx *ctx,
 	struct screen_write_cline	*cl = &s->write_list[s->cy];
 	struct screen_write_citem	*before;
 
+	if (ctx->flags & SCREEN_WRITE_NO_TTY) {
+		ci->used = 0;
+		ci->wrapped = 0;
+		return;
+	}
+
 	before = screen_write_collect_trim(ctx, s->cy, ci->x, ci->used,
 	    &ci->wrapped);
 	if (before == NULL)
 		TAILQ_INSERT_TAIL(&cl->items, ci, entry);
 	else
 		TAILQ_INSERT_BEFORE(before, ci, entry);
+	ctx->flags |= SCREEN_WRITE_HAS_COLLECTED;
 	ctx->item = screen_write_get_citem();
 }
 
@@ -2699,61 +2801,74 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 	struct screen_write_citem	*ci = ctx->item;
 	struct screen_write_cline	*cl = &s->write_list[s->cy];
 	struct grid_cell		 gc;
+	struct grid_line		*gl;
 	u_int				 xx, bx = 0, bnx = 0;
+	u_int				 used = ci->used, cx = s->cx;
+	int				 line_extd;
 
-	if (ci->used == 0)
+	if (used == 0)
 		return;
 
-	ci->x = s->cx;
-	screen_write_collect_insert(ctx, ci);
+	ci->x = cx;
+	if (!(ctx->flags & SCREEN_WRITE_NO_TTY))
+		screen_write_collect_insert(ctx, ci);
 
-	log_debug("%s: %u %.*s (at %u,%u)", __func__, ci->used,
-	    (int)ci->used, cl->data + ci->x, s->cx, s->cy);
+	log_debug("%s: %u %.*s (at %u,%u)", __func__, used,
+	    (int)used, cl->data + cx, cx, s->cy);
 
-	if (s->cx != 0) {
-		for (xx = s->cx; xx > 0; xx--) {
+	gl = grid_get_line(s->grid, s->grid->hsize + s->cy);
+	line_extd = (gl->flags & GRID_LINE_EXTENDED) != 0;
+
+	if (line_extd && cx != 0) {
+		for (xx = cx; xx > 0; xx--) {
 			grid_view_get_cell(s->grid, xx, s->cy, &gc);
 			if (~gc.flags & GRID_FLAG_PADDING)
 				break;
 			screen_write_clear_cell(s->grid, xx, s->cy);
 			log_debug("%s: padding erased (before) at %u (cx %u)",
-			    __func__, xx, s->cx);
+			    __func__, xx, cx);
 		}
-		if (xx != s->cx) {
+		if (xx != cx) {
 			if (xx == 0)
 				grid_view_get_cell(s->grid, 0, s->cy, &gc);
 			if (gc.data.width > 1 ||
 			    (gc.flags & GRID_FLAG_PADDING)) {
 				screen_write_clear_cell(s->grid, xx, s->cy);
 				log_debug("%s: padding erased (before) at %u "
-				    "(cx %u)", __func__, xx, s->cx);
+				    "(cx %u)", __func__, xx, cx);
 			}
 			bx = xx;
-			bnx = s->cx - xx;
+			bnx = cx - xx;
 		}
 	}
 
 #ifdef ENABLE_SIXEL
-	if (image_check_area(s, s->cx, s->cy, ci->used, 1) && ctx->wp != NULL)
+	if (image_check_area(s, cx, s->cy, used, 1) && ctx->wp != NULL)
 		ctx->wp->flags |= PANE_REDRAW;
 #endif
 
-	grid_view_set_cells(s->grid, s->cx, s->cy, &ci->gc, cl->data + ci->x,
-	    ci->used);
-	if (bnx != 0)
+	grid_view_set_cells(s->grid, cx, s->cy, &ci->gc, cl->data + cx, used);
+	if (bnx != 0 && !(ctx->flags & SCREEN_WRITE_NO_TTY))
 		screen_write_insert_clears(ctx, bx, bnx);
-	screen_write_set_cursor(ctx, s->cx + ci->used, -1);
+	screen_write_set_cursor(ctx, cx + used, -1);
 
-	for (xx = s->cx; xx < screen_size_x(s); xx++) {
-		grid_view_get_cell(s->grid, xx, s->cy, &gc);
-		if (~gc.flags & GRID_FLAG_PADDING)
-			break;
-		screen_write_clear_cell(s->grid, xx, s->cy);
-		log_debug("%s: padding erased (after) at %u (cx %u)", __func__,
-		    xx, s->cx);
+	if (line_extd) {
+		for (xx = s->cx; xx < screen_size_x(s); xx++) {
+			grid_view_get_cell(s->grid, xx, s->cy, &gc);
+			if (~gc.flags & GRID_FLAG_PADDING)
+				break;
+			screen_write_clear_cell(s->grid, xx, s->cy);
+			log_debug("%s: padding erased (after) at %u (cx %u)",
+			    __func__, xx, s->cx);
+		}
+		if (xx != s->cx && !(ctx->flags & SCREEN_WRITE_NO_TTY))
+			screen_write_insert_clears(ctx, s->cx, xx - s->cx);
 	}
-	if (xx != s->cx)
-		screen_write_insert_clears(ctx, s->cx, xx - s->cx);
+
+	if (ctx->flags & SCREEN_WRITE_NO_TTY) {
+		ci->used = 0;
+		ci->wrapped = 0;
+	}
 }
 
 /* Write cell data, collecting if necessary. */
@@ -2825,13 +2940,205 @@ screen_write_collect_ascii(struct screen_write_ctx *ctx, const u_char *buf,
 	pos = s->cx + ci->used;
 	if (len > screen_size_x(s) - pos)
 		len = screen_size_x(s) - pos;
-	for (n = 0; n < len && buf[n] >= 0x20 && buf[n] <= 0x7e; n++)
-		;
+	n = screen_write_scan_ascii(buf, len);
 	if (n != 0) {
 		memcpy(s->write_list[s->cy].data + pos, buf, n);
 		ci->used += n;
 	}
 	return (n);
+}
+
+/*
+ * Fast-path writer for a printable ASCII run from buf[0..len) with style gc.
+ * When SCREEN_WRITE_NO_TTY is set, writes directly into the grid bypassing
+ * write_list completely. Returns total bytes consumed (>= 1 on entry with
+ * printable ASCII).
+ */
+size_t
+screen_write_ascii_run(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+    const u_char *buf, size_t len)
+{
+	struct screen		*s = ctx->s;
+	u_int			 sx = screen_size_x(s), xx;
+	size_t			 run_len, total = 0, avail;
+	struct grid_line	*gl;
+	struct grid_cell	 tmp;
+
+	run_len = screen_write_scan_ascii(buf, len);
+	if (run_len == 0)
+		return (0);
+
+	if (ctx->flags & SCREEN_WRITE_NO_TTY) {
+		if (ctx->item->used != 0)
+			screen_write_collect_end(ctx);
+		while (total < run_len) {
+			if (s->cx > sx - 1) {
+				screen_write_linefeed(ctx, 1, 8);
+				s->cx = 0;
+			}
+			avail = sx - s->cx;
+			if (avail > run_len - total)
+				avail = run_len - total;
+
+			gl = grid_get_line(s->grid, s->grid->hsize + s->cy);
+			if (gl->flags & GRID_LINE_EXTENDED) {
+				if (s->cx != 0) {
+					for (xx = s->cx; xx > 0; xx--) {
+						grid_view_get_cell(s->grid, xx,
+						    s->cy, &tmp);
+						if (~tmp.flags &
+						    GRID_FLAG_PADDING)
+							break;
+						screen_write_clear_cell(s->grid,
+						    xx, s->cy);
+					}
+					if (xx != s->cx) {
+						if (xx == 0) {
+							grid_view_get_cell(
+							    s->grid, 0, s->cy,
+							    &tmp);
+						}
+						if (tmp.data.width > 1 ||
+						    (tmp.flags &
+						    GRID_FLAG_PADDING)) {
+							screen_write_clear_cell(
+							    s->grid, xx, s->cy);
+						}
+					}
+				}
+			}
+#ifdef ENABLE_SIXEL
+			if (image_check_area(s, s->cx, s->cy, avail, 1) &&
+			    ctx->wp != NULL)
+				ctx->wp->flags |= PANE_REDRAW;
+#endif
+			grid_view_set_cells(s->grid, s->cx, s->cy, gc,
+			    (const char *)(buf + total), avail);
+			s->cx += (u_int)avail;
+			if (gl->flags & GRID_LINE_EXTENDED) {
+				for (xx = s->cx; xx < sx; xx++) {
+					grid_view_get_cell(s->grid, xx, s->cy,
+					    &tmp);
+					if (~tmp.flags & GRID_FLAG_PADDING)
+						break;
+					screen_write_clear_cell(s->grid, xx,
+					    s->cy);
+				}
+			}
+			total += avail;
+		}
+		screen_write_set_cursor(ctx, s->cx, -1);
+		return (total);
+	}
+
+	/* TTY-attached path: collect into write_list with SIMD-scanned chunk. */
+	while (total < run_len) {
+		struct screen_write_citem *ci;
+
+		if (s->cx > sx - 1 || ctx->item->used > sx - 1 - s->cx)
+			screen_write_collect_end(ctx);
+		ci = ctx->item;
+
+		if (s->cx > sx - 1) {
+			ci->wrapped = 1;
+			screen_write_linefeed(ctx, 1, 8);
+			screen_write_set_cursor(ctx, 0, -1);
+			if (ctx->flags & SCREEN_WRITE_NO_TTY) {
+				/* Scroll just switched us to NO_TTY! */
+				return (total + screen_write_ascii_run(ctx, gc,
+				    buf + total, run_len - total));
+			}
+		}
+
+		if (ci->used == 0)
+			memcpy(&ci->gc, gc, sizeof ci->gc);
+		if (s->write_list[s->cy].data == NULL)
+			s->write_list[s->cy].data = xmalloc(sx);
+
+		avail = sx - (s->cx + ci->used);
+		if (avail > run_len - total)
+			avail = run_len - total;
+		memcpy(s->write_list[s->cy].data + s->cx + ci->used,
+		    buf + total, avail);
+		ci->used += (u_int)avail;
+		total += avail;
+	}
+	return (total);
+}
+
+/*
+ * Fast-path writer for a run of valid 2/3-byte non-combining UTF-8 characters
+ * when SCREEN_WRITE_NO_TTY is active. Handles line wraps cleanly and returns
+ * total bytes consumed from buf.
+ */
+size_t
+screen_write_utf8_run(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+    const u_char *buf, size_t len, struct utf8_data *last_out)
+{
+	struct screen	*s = ctx->s;
+	size_t		 total = 0, n;
+
+	if (!(ctx->flags & SCREEN_WRITE_NO_TTY))
+		return (0);
+	if ((~s->mode & MODE_WRAP) || (s->mode & MODE_INSERT) ||
+	    s->sel != NULL || (gc->flags & GRID_FLAG_TAB) ||
+	    (gc->attr & GRID_ATTR_CHARSET))
+		return (0);
+
+	if (ctx->item->used != 0)
+		screen_write_collect_end(ctx);
+
+	while (total < len) {
+		int	need_wrap = 0;
+#ifdef ENABLE_SIXEL
+		u_int	start_cx = s->cx;
+#endif
+
+		n = grid_set_utf8_run(s->grid, &s->cx, s->grid->hsize + s->cy,
+		    gc, buf + total, len - total, last_out, &need_wrap);
+		if (n != 0) {
+#ifdef ENABLE_SIXEL
+			if (s->cx > start_cx &&
+			    image_check_area(s, start_cx, s->cy,
+			    s->cx - start_cx, 1) && ctx->wp != NULL)
+				ctx->wp->flags |= PANE_REDRAW;
+#endif
+			total += n;
+			if (need_wrap) {
+				screen_write_linefeed(ctx, 1, 8);
+				screen_write_set_cursor(ctx, 0, -1);
+			}
+			continue;
+		}
+		if (need_wrap) {
+			screen_write_linefeed(ctx, 1, 8);
+			screen_write_set_cursor(ctx, 0, -1);
+#ifdef ENABLE_SIXEL
+			start_cx = s->cx;
+#endif
+			n = grid_set_utf8_run(s->grid, &s->cx,
+			    s->grid->hsize + s->cy, gc, buf + total,
+			    len - total, last_out, &need_wrap);
+			if (n != 0) {
+#ifdef ENABLE_SIXEL
+				if (s->cx > start_cx &&
+				    image_check_area(s, start_cx, s->cy,
+				    s->cx - start_cx, 1) && ctx->wp != NULL)
+					ctx->wp->flags |= PANE_REDRAW;
+#endif
+				total += n;
+				if (need_wrap) {
+					screen_write_linefeed(ctx, 1, 8);
+					screen_write_set_cursor(ctx, 0, -1);
+				}
+				continue;
+			}
+		}
+		break;
+	}
+	if (total != 0)
+		screen_write_set_cursor(ctx, s->cx, -1);
+	return (total);
 }
 
 /* Write cell data. */
@@ -2887,7 +3194,8 @@ screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)
 	/* Sanity check cursor position. */
 	if (s->cx > sx - width || s->cy > sy - 1)
 		return;
-	screen_write_initctx(ctx, &ttyctx, 0, 0);
+	if (!(ctx->flags & SCREEN_WRITE_NO_TTY))
+		screen_write_initctx(ctx, &ttyctx, 0, 0);
 
 	/* Handle overwriting of UTF-8 characters. */
 	gl = grid_get_line(s->grid, s->grid->hsize + s->cy);
@@ -2913,6 +3221,8 @@ screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)
 	if (skip) {
 		if (s->cx >= gl->cellsize)
 			skip = grid_cells_equal(gc, &grid_default_cell);
+		else if (gl->flags & GRID_LINE_PACKED)
+			skip = 0;
 		else {
 			gce = &gl->celldata[s->cx];
 			if (gce->flags & GRID_FLAG_EXTENDED)
@@ -2948,6 +3258,15 @@ screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)
 		grid_view_set_cell(gd, s->cx, s->cy, gc);
 	if (selected)
 		skip = 0;
+
+	if (ctx->flags & SCREEN_WRITE_NO_TTY) {
+		not_wrap = !(s->mode & MODE_WRAP);
+		if (s->cx <= sx - not_wrap - width)
+			screen_write_set_cursor(ctx, s->cx + width, -1);
+		else
+			screen_write_set_cursor(ctx, sx - not_wrap, -1);
+		return;
+	}
 
 	/* Get visible ranges for the character before moving the cursor. */
 	if (wp != NULL) {
@@ -3055,6 +3374,38 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
 	/* Cannot combine empty character or at left. */
 	if (ud->size < 2 || cx == 0)
 		return (zero_width);
+
+	/*
+	 * Fast path: non-zero-width 2/3-byte UTF-8 that is neither Hangul Jamo
+	 * nor 4-byte emoji/regional indicator can only combine if the previous
+	 * cell ends with ZWJ (U+200D).
+	 */
+	if (!zero_width && ud->size <= 3) {
+		u_char b0 = ud->data[0];
+		int maybe_jamo = (ud->size == 3 && (b0 == 0xe1 ||
+		    (b0 == 0xea && ud->data[1] == 0xa5) ||
+		    (b0 == 0xed && ud->data[1] >= 0x9e)));
+		if (!maybe_jamo) {
+			struct grid_line *gl = &gd->linedata[gd->hsize + cy];
+			if (!(gl->flags & GRID_LINE_PACKED)) {
+				if (cx - 1 >= gl->cellsize)
+					return (0);
+				struct grid_cell_entry *pgce =
+				    &gl->celldata[cx - 1];
+				if ((pgce->flags & GRID_FLAG_PADDING) && cx > 1)
+					pgce = &gl->celldata[cx - 2];
+				if (~pgce->flags & GRID_FLAG_EXTENDED)
+					return (0);
+				if (pgce->offset < gl->extdsize) {
+					utf8_char puc =
+					    gl->extddata[pgce->offset].data;
+					if (((puc >> 24) & 0x1f) <= 3 &&
+					    (puc & 0xffffff) != 0x8d80e2)
+						return (0);
+				}
+			}
+		}
+	}
 	log_debug("%s: character %.*s at %u,%u (width %u)", __func__,
 	    (int)ud->size, ud->data, cx, cy, ud->width);
 

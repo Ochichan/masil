@@ -65,6 +65,23 @@ const struct cmd_entry cmd_clear_history_entry = {
 	.exec = cmd_capture_pane_exec
 };
 
+static void
+cmd_capture_pane_append_buf(char **buf, size_t *len, size_t *cap,
+    const char *line, size_t linelen)
+{
+	if (*len + linelen + 2 > *cap) {
+		size_t new_cap = (*cap == 0) ? 256 : *cap;
+		while (new_cap < *len + linelen + 2)
+			new_cap *= 2;
+		*buf = xrealloc(*buf, new_cap);
+		*cap = new_cap;
+	}
+	if (linelen != 0) {
+		memcpy(*buf + *len, line, linelen);
+		*len += linelen;
+	}
+}
+
 static char *
 cmd_capture_pane_append(char *buf, size_t *len, const char *line,
     size_t linelen)
@@ -152,16 +169,18 @@ cmd_capture_pane_grid(struct window_pane *wp, size_t *len)
 			snprintf(p, sizeof p, "%u", yy - gd->hsize);
 		od = &gl->osc133_data;
 		if (gl->flags & GRID_LINE_OSC133_FLAGS) {
+			u_short pflags = gl->flags & ~GRID_LINE_INTERNAL_FLAGS;
 			xasprintf(&line, "\tL %u (%s) flags=%s[%x] "
 			    "%u/%u osc133=%u,%u,%u,%u,%u\n", yy, p,
-			    grid_line_flags_string(gl->flags), gl->flags,
+			    grid_line_flags_string(pflags), pflags,
 			    gl->cellused, gl->cellsize, od->prompt_col,
 			    od->cmd_col, od->out_start_col,
 			    od->out_end_col, od->exit_status);
 		} else {
+			u_short pflags = gl->flags & ~GRID_LINE_INTERNAL_FLAGS;
 			xasprintf(&line, "\tL %u (%s) flags=%s[%x] "
 			    "%u/%u\n", yy, p,
-			    grid_line_flags_string(gl->flags), gl->flags,
+			    grid_line_flags_string(pflags), pflags,
 			    gl->cellused, gl->cellsize);
 		}
 		buf = cmd_capture_pane_append(buf, len, line, strlen(line));
@@ -347,19 +366,27 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 	if (hyperlinks)
 		links = xreallocarray(NULL, gd->sx, sizeof *links);
 
+	size_t	cap;
+
+	cap = (size_t)(bottom - top + 1) * 64;
+	if (cap < 256)
+		cap = 256;
+	else if (cap > 4 * 1024 * 1024)
+		cap = 4 * 1024 * 1024;
+	buf = xmalloc(cap);
+	buf[0] = '\0';
+
 	for (i = top; i <= bottom; i++) {
+		gl = grid_peek_line(gd, i);
 		if (hyperlinks) {
 			line = cmd_capture_pane_hyperlinks(gd, s, i, links,
 			    &nlinks, &linelen);
-		} else {
-			line = grid_string_cells(gd, 0, i, sx, &gc, flags, s);
-			linelen = strlen(line);
-		}
-		if (hyperlinks && linelen == 0) {
-			free(line);
-			continue;
-		}
-		gl = grid_peek_line(gd, i);
+			if (linelen == 0) {
+				free(line);
+				continue;
+			}
+		} else
+			line = NULL;
 
 		if (number_lines) {
 			if (i >= gd->hsize)
@@ -368,13 +395,15 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 				n = (int)i - (int)gd->hsize;
 			n = snprintf(b, sizeof b, "%d ", n);
 			if (n >= 0)
-				buf = cmd_capture_pane_append(buf, len, b, n);
+				cmd_capture_pane_append_buf(&buf, len, &cap, b,
+				    n);
 		}
 		if (show_time) {
 			n = snprintf(b, sizeof b, "%llu ",
 			    (unsigned long long)grid_line_time(gl));
 			if (n >= 0)
-				buf = cmd_capture_pane_append(buf, len, b, n);
+				cmd_capture_pane_append_buf(&buf, len, &cap, b,
+				    n);
 		}
 		if (show_flags) {
 			cp = b;
@@ -396,18 +425,24 @@ cmd_capture_pane_history(struct args *args, struct cmdq_item *item,
 				*cp++ = '-';
 			*cp++ = ' ';
 			*cp = '\0';
-			buf = cmd_capture_pane_append(buf, len, b, strlen (b));
+			cmd_capture_pane_append_buf(&buf, len, &cap, b,
+			    (size_t)(cp - b));
 		}
-		buf = cmd_capture_pane_append(buf, len, line, linelen);
+
+		if (hyperlinks) {
+			cmd_capture_pane_append_buf(&buf, len, &cap, line,
+			    linelen);
+			free(line);
+		} else {
+			grid_string_cells_append(gd, 0, i, sx, &gc, flags, s,
+			    &buf, len, &cap);
+		}
 
 		if (!join_lines || !(gl->flags & GRID_LINE_WRAPPED))
-			buf[(*len)++] = '\n';
-
-		free(line);
+			cmd_capture_pane_append_buf(&buf, len, &cap, "\n", 1);
 	}
 	free(links);
-	if (buf == NULL)
-		buf = xstrdup("");
+	buf[*len] = '\0';
 	return (buf);
 }
 

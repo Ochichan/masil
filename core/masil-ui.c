@@ -6,6 +6,8 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,6 +111,102 @@ masil_ui_settings_path(void)
 	else
 		return (NULL);
 	return (path);
+}
+
+/*
+ * Check whether plugins.toml exists and configures a non-builtin active_theme.
+ * Matches agent/src/plugin/manifest.rs config_root() so masil-ui-layer.conf
+ * skips spawning /bin/sh + masil-agent when no plugin theme is active while
+ * staying live across later theme changes and settings resets.
+ */
+int
+masil_ui_has_plugin_theme(void)
+{
+	const char	*xdg, *home;
+	char		 path[PATH_MAX], *buf, *line, *nl, *p, *val, *end;
+	struct stat	 sb;
+	int		 fd, n, found = 0;
+	size_t		 cap = 65536, len = 0, vlen;
+	ssize_t		 nr;
+
+	xdg = getenv("XDG_CONFIG_HOME");
+	if (xdg != NULL && *xdg != '\0')
+		n = snprintf(path, sizeof path, "%s/masil/plugins.toml", xdg);
+	else {
+		home = getenv("HOME");
+		if (home == NULL || *home == '\0')
+			home = find_home();
+		if (home == NULL)
+			return (0);
+		n = snprintf(path, sizeof path, "%s/.config/masil/plugins.toml",
+		    home);
+	}
+	if (n < 0 || (size_t)n >= sizeof path)
+		return (0);
+
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd == -1)
+		return (0);
+	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0) {
+		close(fd);
+		return (0);
+	}
+	if ((size_t)sb.st_size < cap)
+		cap = (size_t)sb.st_size;
+	buf = xmalloc(cap + 1);
+	while (len < cap) {
+		nr = read(fd, buf + len, cap - len);
+		if (nr > 0) {
+			len += (size_t)nr;
+			continue;
+		}
+		if (nr < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+	close(fd);
+	buf[len] = '\0';
+
+	for (line = buf; line != NULL && *line != '\0'; line = nl) {
+		nl = strchr(line, '\n');
+		if (nl != NULL)
+			*nl++ = '\0';
+		p = line;
+		while (*p == ' ' || *p == '\t' || *p == '\r')
+			p++;
+		if (*p == '\0' || *p == '#')
+			continue;
+		if (*p == '[')
+			break; /* top-level TOML keys precede any [table] */
+		if (strncmp(p, "active_theme", 12) != 0)
+			continue;
+		p += 12;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p != '=')
+			continue;
+		p++;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p != '"' && *p != '\'')
+			continue;
+		end = strchr(p + 1, *p);
+		if (end == NULL)
+			continue;
+		val = p + 1;
+		vlen = (size_t)(end - val);
+		if (vlen == 0)
+			continue;
+		if ((vlen == 4 && memcmp(val, "dark", 4) == 0) ||
+		    (vlen == 5 && memcmp(val, "light", 5) == 0) ||
+		    (vlen == 6 && memcmp(val, "system", 6) == 0) ||
+		    (vlen == 8 && memcmp(val, "terminal", 8) == 0))
+			continue;
+		found = 1;
+		break;
+	}
+	free(buf);
+	return (found);
 }
 
 /* Queue the saved choices and the layer ahead of the configuration files. */

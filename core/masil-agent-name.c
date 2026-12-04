@@ -162,9 +162,9 @@ fail:
 static int
 masil_agent_get_argv(pid_t pid, struct masil_agent_argv *args)
 {
-	char	 path[64];
+	char	 path[64], initial[4096];
 	ssize_t	 n;
-	size_t	 used = 0;
+	size_t	 used = 0, cap = 0;
 	int	 fd;
 
 	if (snprintf(path, sizeof path, "/proc/%lld/cmdline",
@@ -172,22 +172,45 @@ masil_agent_get_argv(pid_t pid, struct masil_agent_argv *args)
 		return (0);
 	if ((fd = open(path, O_RDONLY|O_CLOEXEC)) == -1)
 		return (0);
-	args->buffer = xmalloc(MASIL_AGENT_ARGV_BYTES + 1);
 	for (;;) {
-		n = read(fd, args->buffer + used,
-		    MASIL_AGENT_ARGV_BYTES + 1 - used);
+		n = read(fd, initial + used, sizeof initial - used);
 		if (n == -1 && errno == EINTR)
 			continue;
 		if (n <= 0)
 			break;
 		used += (size_t)n;
-		if (used > MASIL_AGENT_ARGV_BYTES)
+		if (used == sizeof initial)
 			break;
 	}
-	close(fd);
-	if (n == -1 || used == 0 || used > MASIL_AGENT_ARGV_BYTES ||
-	    args->buffer[used - 1] != '\0')
-		goto fail;
+	if (n == -1 || used == 0) {
+		close(fd);
+		return (0);
+	}
+	if (used < sizeof initial) {
+		close(fd);
+		if (initial[used - 1] != '\0')
+			return (0);
+		args->buffer = xmalloc(used);
+		memcpy(args->buffer, initial, used);
+	} else {
+		cap = MASIL_AGENT_ARGV_BYTES + 1;
+		args->buffer = xmalloc(cap);
+		memcpy(args->buffer, initial, used);
+		for (;;) {
+			n = read(fd, args->buffer + used, cap - used);
+			if (n == -1 && errno == EINTR)
+				continue;
+			if (n <= 0)
+				break;
+			used += (size_t)n;
+			if (used > MASIL_AGENT_ARGV_BYTES)
+				break;
+		}
+		close(fd);
+		if (n == -1 || used > MASIL_AGENT_ARGV_BYTES ||
+		    args->buffer[used - 1] != '\0')
+			goto fail;
+	}
 	if (!masil_agent_argv_split(args, args->buffer,
 	    args->buffer + used, MASIL_AGENT_ARGV_COUNT))
 		goto fail;
