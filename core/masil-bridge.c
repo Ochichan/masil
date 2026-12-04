@@ -269,8 +269,8 @@ static size_t			 masil_bridge_tx_bytes;
 static uint64_t			 masil_bridge_snapshot_updated;
 static uint64_t			 masil_bridge_snapshot_credit;
 static uint64_t			 masil_bridge_snapshot_byte_credit;
-static struct masil_bridge_watch_slot masil_bridge_watch_slots[MASIL_BRIDGE_WATCH_SLOTS];
-static uint16_t			 masil_bridge_used_slots[MASIL_BRIDGE_WATCH_SLOTS];
+static struct masil_bridge_watch_slot *masil_bridge_watch_slots;
+static uint16_t			 *masil_bridge_used_slots;
 static size_t			 masil_bridge_used_slot_count;
 static size_t			 masil_bridge_watch_pane_refs;
 static size_t			 masil_bridge_watch_clients;
@@ -279,7 +279,7 @@ static size_t			 masil_bridge_view_clients;
 static struct events_sink	*masil_bridge_lifecycle_sinks[2];
 static struct events_sink	*masil_bridge_view_sinks[10];
 static size_t			 masil_bridge_pending_dirty;
-static struct masil_bridge_journal_event masil_bridge_journal[MASIL_BRIDGE_JOURNAL_EVENTS];
+static struct masil_bridge_journal_event *masil_bridge_journal;
 static size_t			 masil_bridge_journal_head;
 static size_t			 masil_bridge_journal_count;
 static uint64_t			 masil_bridge_event_seq;
@@ -297,8 +297,90 @@ static struct event		 masil_summary_redraw_event;
 static int			 masil_summary_redraw_active;
 static struct event		 masil_summary_stale_event;
 static int			 masil_summary_stale_active;
-static u_char			 masil_bridge_codec_pool[MASIL_BRIDGE_CODEC_POOL];
-static char			 masil_bridge_response[MASIL_BRIDGE_TX_MAX];
+static u_char			 *masil_bridge_codec_pool;
+static char			 *masil_bridge_response;
+static struct event		 masil_bridge_idle_event;
+static int			 masil_bridge_idle_timer_active;
+
+static void
+masil_bridge_ensure_buffers(void)
+{
+	if (masil_bridge_idle_timer_active) {
+		event_del(&masil_bridge_idle_event);
+		masil_bridge_idle_timer_active = 0;
+	}
+	if (masil_bridge_codec_pool == NULL)
+		masil_bridge_codec_pool = xmalloc(MASIL_BRIDGE_CODEC_POOL);
+	if (masil_bridge_response == NULL)
+		masil_bridge_response = xmalloc(MASIL_BRIDGE_TX_MAX);
+}
+
+static void
+masil_bridge_ensure_watch_storage(void)
+{
+	if (masil_bridge_watch_slots == NULL)
+		masil_bridge_watch_slots = xcalloc(MASIL_BRIDGE_WATCH_SLOTS,
+		    sizeof *masil_bridge_watch_slots);
+	if (masil_bridge_used_slots == NULL)
+		masil_bridge_used_slots = xcalloc(MASIL_BRIDGE_WATCH_SLOTS,
+		    sizeof *masil_bridge_used_slots);
+}
+
+static void
+masil_bridge_ensure_journal(void)
+{
+	if (masil_bridge_journal == NULL)
+		masil_bridge_journal = xcalloc(MASIL_BRIDGE_JOURNAL_EVENTS,
+		    sizeof *masil_bridge_journal);
+}
+
+static void
+masil_bridge_release_idle_storage(void)
+{
+	if (masil_bridge_idle_timer_active) {
+		event_del(&masil_bridge_idle_event);
+		masil_bridge_idle_timer_active = 0;
+	}
+	if (masil_bridge_client_count != 0)
+		return;
+	free(masil_bridge_codec_pool);
+	masil_bridge_codec_pool = NULL;
+	free(masil_bridge_response);
+	masil_bridge_response = NULL;
+	free(masil_bridge_journal);
+	masil_bridge_journal = NULL;
+	masil_bridge_journal_head = 0;
+	masil_bridge_journal_count = 0;
+	if (masil_bridge_used_slot_count == 0) {
+		free(masil_bridge_watch_slots);
+		masil_bridge_watch_slots = NULL;
+		free(masil_bridge_used_slots);
+		masil_bridge_used_slots = NULL;
+	}
+}
+
+static void
+masil_bridge_idle_timer_cb(__unused int fd, __unused short events,
+    __unused void *data)
+{
+	masil_bridge_idle_timer_active = 0;
+	masil_bridge_release_idle_storage();
+}
+
+static void
+masil_bridge_schedule_idle_release(void)
+{
+	struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+
+	if (masil_bridge_client_count != 0)
+		return;
+	if (!masil_bridge_idle_timer_active) {
+		evtimer_set(&masil_bridge_idle_event,
+		    masil_bridge_idle_timer_cb, NULL);
+		masil_bridge_idle_timer_active = 1;
+	}
+	evtimer_add(&masil_bridge_idle_event, &tv);
+}
 
 static void printflike(2, 3) masil_json_printf(struct masil_json_builder *,
     const char *, ...);
@@ -600,6 +682,7 @@ masil_bridge_client_close(struct masil_bridge_client *client)
 		masil_bridge_client_count--;
 	masil_bridge_stats.disconnects++;
 	free(client);
+	masil_bridge_schedule_idle_release();
 }
 
 static int
@@ -681,7 +764,7 @@ masil_bridge_error(struct masil_bridge_client *client, const char *request_id,
     size_t request_id_length, const char *code, const char *message)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 
 	masil_json_puts(&builder, "{\"v\":1,\"kind\":\"error\"");
@@ -782,7 +865,7 @@ masil_bridge_hello(struct masil_bridge_client *client, const char *request_id,
     size_t request_id_length, yyjson_val *root)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	yyjson_val	*value;
 	uint64_t	 action_epoch = 0;
@@ -872,7 +955,7 @@ masil_bridge_inventory(struct masil_bridge_client *client,
     const char *request_id, size_t request_id_length, yyjson_val *root)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	struct window_pane	*wp, lookup, *page[MASIL_BRIDGE_PAGE + 1];
 	yyjson_val		*value;
@@ -1023,7 +1106,7 @@ masil_bridge_watch_slot(struct window_pane *wp)
 	struct masil_bridge_watch_slot *slot;
 	size_t index;
 
-	if (wp->masil_watch_slot == 0)
+	if (wp->masil_watch_slot == 0 || masil_bridge_watch_slots == NULL)
 		return (NULL);
 	index = wp->masil_watch_slot - 1;
 	if (index >= MASIL_BRIDGE_WATCH_SLOTS)
@@ -1039,7 +1122,9 @@ masil_bridge_watch_slot_by_id(u_int pane_id)
 {
 	size_t i;
 
-	for (i = 0; i < nitems(masil_bridge_watch_slots); i++) {
+	if (masil_bridge_watch_slots == NULL)
+		return (NULL);
+	for (i = 0; i < MASIL_BRIDGE_WATCH_SLOTS; i++) {
 		if (masil_bridge_watch_slots[i].used &&
 		    masil_bridge_watch_slots[i].pane_id == pane_id)
 			return (&masil_bridge_watch_slots[i]);
@@ -1089,11 +1174,15 @@ masil_bridge_journal_new(enum masil_bridge_event_reason reason)
 
 	if (masil_bridge_event_exhausted)
 		return (NULL);
+	if (masil_bridge_watch_clients == 0 &&
+	    !masil_bridge_coordinator_connected)
+		return (NULL);
 	if (masil_bridge_event_seq == UINT64_MAX) {
 		masil_bridge_event_exhausted = 1;
 		masil_bridge_watch_fail_closed();
 		return (NULL);
 	}
+	masil_bridge_ensure_journal();
 	if (masil_bridge_journal_count < MASIL_BRIDGE_JOURNAL_EVENTS) {
 		index = (masil_bridge_journal_head +
 		    masil_bridge_journal_count) % MASIL_BRIDGE_JOURNAL_EVENTS;
@@ -1608,6 +1697,7 @@ masil_bridge_watch_allocate(struct window_pane *wp, uint16_t *index)
 	struct masil_bridge_watch_slot *slot;
 	size_t i;
 
+	masil_bridge_ensure_watch_storage();
 	if ((slot = masil_bridge_watch_slot(wp)) != NULL) {
 		*index = slot - masil_bridge_watch_slots;
 		return (0);
@@ -1988,7 +2078,7 @@ masil_bridge_heartbeat(struct masil_bridge_client *client,
     const char *request_id, size_t request_id_length)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 
 	masil_json_puts(&builder,
@@ -2017,7 +2107,7 @@ masil_bridge_format_digest(struct masil_bridge_client *client,
     const char *request_id, size_t request_id_length, yyjson_val *root)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	struct session		*s;
 	struct winlink		*wl;
@@ -2120,7 +2210,7 @@ masil_bridge_publish_summary(struct masil_bridge_client *client,
     const char *request_id, size_t request_id_length, yyjson_val *root)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	struct masil_summary_slot *slot = NULL, *spare = NULL;
 	yyjson_val	*value;
@@ -2349,7 +2439,7 @@ masil_bridge_watch(struct masil_bridge_client *client, const char *request_id,
     size_t request_id_length, yyjson_val *root)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	struct window_pane *panes[MASIL_BRIDGE_WATCH_PANES], *wp;
 	struct masil_bridge_watch_slot *slot;
@@ -2631,7 +2721,7 @@ static int
 masil_bridge_watch_pump(struct masil_bridge_client *client)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	struct masil_bridge_journal_event *record;
 	uint64_t first, last, next;
@@ -2753,7 +2843,7 @@ static int
 masil_bridge_coordinator_launch_pump(struct masil_bridge_client *client)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	struct masil_bridge_journal_event *record;
 	uint64_t first, last, next;
@@ -2897,7 +2987,7 @@ masil_bridge_snapshot(struct masil_bridge_client *client,
 	const char *request_id, size_t request_id_length, yyjson_val *root)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 	struct window_pane	*wp;
 	struct screen		*screen;
@@ -3020,7 +3110,7 @@ masil_bridge_stats_response(struct masil_bridge_client *client,
 	const char *request_id, size_t request_id_length)
 {
 	struct masil_json_builder builder = {
-	    masil_bridge_response, 0, sizeof masil_bridge_response, 0
+	    masil_bridge_response, 0, MASIL_BRIDGE_TX_MAX, 0
 	};
 
 	masil_json_puts(&builder,
@@ -3099,8 +3189,9 @@ masil_bridge_process(struct masil_bridge_client *client, u_char *payload,
 	size_t		 request_id_length = 0;
 	int		 action_result, result;
 
+	masil_bridge_ensure_buffers();
 	if (!yyjson_alc_pool_init(&allocator, masil_bridge_codec_pool,
-	    sizeof masil_bridge_codec_pool))
+	    MASIL_BRIDGE_CODEC_POOL))
 		return (-1);
 	document = yyjson_read_opts((char *)payload, length, YYJSON_READ_NOFLAG,
 	    &allocator, NULL);
@@ -3183,7 +3274,7 @@ masil_bridge_process(struct masil_bridge_client *client, u_char *payload,
 		} else {
 			action_result = masil_action_dispatch(client->action_epoch,
 			    request_id, request_id_length, yyjson_get_str(kind), root,
-			    masil_bridge_response, sizeof masil_bridge_response);
+			    masil_bridge_response, MASIL_BRIDGE_TX_MAX);
 			if (action_result < 0)
 				result = -1;
 			else {
@@ -3557,6 +3648,7 @@ masil_bridge_accept(__unused int fd, short events, __unused void *data)
 		setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 	}
 #endif
+	masil_bridge_ensure_buffers();
 	client = xcalloc(1, sizeof *client);
 	client->fd = client_fd;
 	if (!masil_bridge_coordinator_connected &&
@@ -4138,6 +4230,7 @@ masil_bridge_stop(void)
 	masil_bridge_enabled = 0;
 	masil_bridge_path_derived = 0;
 	masil_bridge_path[0] = '\0';
+	masil_bridge_release_idle_storage();
 }
 
 /*

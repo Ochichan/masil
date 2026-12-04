@@ -145,6 +145,8 @@ struct input_ctx {
 	 */
 	struct evbuffer			*since_ground;
 	struct event			 ground_timer;
+	u_char				 ground_timer_active;
+	u_char				 since_ground_used;
 };
 
 /* Helper functions. */
@@ -362,6 +364,7 @@ struct input_state {
 	void				(*enter)(struct input_ctx *);
 	void				(*exit)(struct input_ctx *);
 	const struct input_transition	*transitions;
+	u_char				 id;
 };
 
 /* State transitions available from all states. */
@@ -393,120 +396,185 @@ static const struct input_transition input_state_consume_st_table[];
 static const struct input_state input_state_ground = {
 	"ground",
 	input_ground, NULL,
-	input_state_ground_table
+	input_state_ground_table,
+	0
 };
 
 /* esc_enter state definition. */
 static const struct input_state input_state_esc_enter = {
 	"esc_enter",
 	input_clear, NULL,
-	input_state_esc_enter_table
+	input_state_esc_enter_table,
+	1
 };
 
 /* esc_intermediate state definition. */
 static const struct input_state input_state_esc_intermediate = {
 	"esc_intermediate",
 	NULL, NULL,
-	input_state_esc_intermediate_table
+	input_state_esc_intermediate_table,
+	2
 };
 
 /* csi_enter state definition. */
 static const struct input_state input_state_csi_enter = {
 	"csi_enter",
 	input_clear, NULL,
-	input_state_csi_enter_table
+	input_state_csi_enter_table,
+	3
 };
 
 /* csi_parameter state definition. */
 static const struct input_state input_state_csi_parameter = {
 	"csi_parameter",
 	NULL, NULL,
-	input_state_csi_parameter_table
+	input_state_csi_parameter_table,
+	4
 };
 
 /* csi_intermediate state definition. */
 static const struct input_state input_state_csi_intermediate = {
 	"csi_intermediate",
 	NULL, NULL,
-	input_state_csi_intermediate_table
+	input_state_csi_intermediate_table,
+	5
 };
 
 /* csi_ignore state definition. */
 static const struct input_state input_state_csi_ignore = {
 	"csi_ignore",
 	NULL, NULL,
-	input_state_csi_ignore_table
+	input_state_csi_ignore_table,
+	6
 };
 
 /* dcs_enter state definition. */
 static const struct input_state input_state_dcs_enter = {
 	"dcs_enter",
 	input_enter_dcs, NULL,
-	input_state_dcs_enter_table
+	input_state_dcs_enter_table,
+	7
 };
 
 /* dcs_parameter state definition. */
 static const struct input_state input_state_dcs_parameter = {
 	"dcs_parameter",
 	NULL, NULL,
-	input_state_dcs_parameter_table
+	input_state_dcs_parameter_table,
+	8
 };
 
 /* dcs_intermediate state definition. */
 static const struct input_state input_state_dcs_intermediate = {
 	"dcs_intermediate",
 	NULL, NULL,
-	input_state_dcs_intermediate_table
+	input_state_dcs_intermediate_table,
+	9
 };
 
 /* dcs_handler state definition. */
 static const struct input_state input_state_dcs_handler = {
 	"dcs_handler",
 	NULL, NULL,
-	input_state_dcs_handler_table
+	input_state_dcs_handler_table,
+	10
 };
 
 /* dcs_escape state definition. */
 static const struct input_state input_state_dcs_escape = {
 	"dcs_escape",
 	NULL, NULL,
-	input_state_dcs_escape_table
+	input_state_dcs_escape_table,
+	11
 };
 
 /* dcs_ignore state definition. */
 static const struct input_state input_state_dcs_ignore = {
 	"dcs_ignore",
 	NULL, NULL,
-	input_state_dcs_ignore_table
+	input_state_dcs_ignore_table,
+	12
 };
 
 /* osc_string state definition. */
 static const struct input_state input_state_osc_string = {
 	"osc_string",
 	input_enter_osc, input_exit_osc,
-	input_state_osc_string_table
+	input_state_osc_string_table,
+	13
 };
 
 /* apc_string state definition. */
 static const struct input_state input_state_apc_string = {
 	"apc_string",
 	input_enter_apc, input_exit_apc,
-	input_state_apc_string_table
+	input_state_apc_string_table,
+	14
 };
 
 /* rename_string state definition. */
 static const struct input_state input_state_rename_string = {
 	"rename_string",
 	input_enter_rename, input_exit_rename,
-	input_state_rename_string_table
+	input_state_rename_string_table,
+	15
 };
 
 /* consume_st state definition. */
 static const struct input_state input_state_consume_st = {
 	"consume_st",
 	input_enter_rename, NULL, /* rename also waits for ST */
-	input_state_consume_st_table
+	input_state_consume_st_table,
+	16
 };
+
+#define INPUT_NUM_STATES 17
+static u_char	input_state_lut[INPUT_NUM_STATES][256];
+static int	input_state_lut_ready;
+
+static void
+input_build_state_lut(void)
+{
+	static const struct input_state *const states[INPUT_NUM_STATES] = {
+		&input_state_ground,
+		&input_state_esc_enter,
+		&input_state_esc_intermediate,
+		&input_state_csi_enter,
+		&input_state_csi_parameter,
+		&input_state_csi_intermediate,
+		&input_state_csi_ignore,
+		&input_state_dcs_enter,
+		&input_state_dcs_parameter,
+		&input_state_dcs_intermediate,
+		&input_state_dcs_handler,
+		&input_state_dcs_escape,
+		&input_state_dcs_ignore,
+		&input_state_osc_string,
+		&input_state_apc_string,
+		&input_state_rename_string,
+		&input_state_consume_st,
+	};
+	u_int	s, ch, idx;
+
+	if (input_state_lut_ready)
+		return;
+	for (s = 0; s < INPUT_NUM_STATES; s++) {
+		const struct input_transition *t = states[s]->transitions;
+		for (ch = 0; ch < 256; ch++) {
+			for (idx = 0; t[idx].first != -1; idx++) {
+				if ((int)ch >= t[idx].first &&
+				    (int)ch <= t[idx].last) {
+					input_state_lut[s][ch] = (u_char)idx;
+					break;
+				}
+			}
+			if (t[idx].first == -1)
+				fatalx("no transition from state %u for %u",
+				    s, ch);
+		}
+	}
+	input_state_lut_ready = 1;
+}
 
 /* ground state table. */
 static const struct input_transition input_state_ground_table[] = {
@@ -817,6 +885,7 @@ input_ground_timer_callback(__unused int fd, __unused short events, void *arg)
 {
 	struct input_ctx	*ictx = arg;
 
+	ictx->ground_timer_active = 0;
 	log_debug("%s: %s expired" , __func__, ictx->state->name);
 	input_reset(ictx, 0);
 }
@@ -827,8 +896,10 @@ input_start_ground_timer(struct input_ctx *ictx)
 {
 	struct timeval	tv = { .tv_sec = 5, .tv_usec = 0 };
 
-	event_del(&ictx->ground_timer);
+	if (ictx->ground_timer_active)
+		event_del(&ictx->ground_timer);
 	event_add(&ictx->ground_timer, &tv);
+	ictx->ground_timer_active = 1;
 }
 
 /* Reset cell state to default. */
@@ -878,6 +949,8 @@ input_init(struct window_pane *wp, struct bufferevent *bev,
 {
 	struct input_ctx	*ictx;
 
+	input_build_state_lut();
+
 	ictx = xcalloc(1, sizeof *ictx);
 	ictx->wp = wp;
 	ictx->event = bev;
@@ -916,7 +989,10 @@ input_free(struct input_ctx *ictx)
 
 	free(ictx->input_buf);
 	evbuffer_free(ictx->since_ground);
-	event_del(&ictx->ground_timer);
+	if (ictx->ground_timer_active) {
+		event_del(&ictx->ground_timer);
+		ictx->ground_timer_active = 0;
+	}
 
 	screen_write_stop_sync(ictx->wp);
 
@@ -966,42 +1042,398 @@ input_set_state(struct input_ctx *ictx, const struct input_transition *itr)
 		ictx->state->enter(ictx);
 }
 
+/*
+ * Fast-path parser for complete standard CSI sequences (\033[<digits;><fin>)
+ * starting at buf[*offp - 1] == '\033' with buf[*offp] == '['. Avoids
+ * state-machine transitions, evbuffer_add/drain, event_del, strsep, strtonum,
+ * and bsearch for the hottest ANSI sequences (SGR, CUP, EL, ED, cursor moves).
+ * Returns 1 if handled (advancing *offp past the final byte), 0 to fall back.
+ */
+static int
+input_fast_csi(struct input_ctx *ictx, const u_char *buf, size_t len,
+    size_t *offp)
+{
+	const u_char		*start = buf + *offp + 1; /* after '[' */
+	const u_char		*p = start;
+	const u_char		*end = buf + len;
+	int			 params[16];
+	u_char			 has_val[16];
+	u_int			 nparams = 0, i, link;
+	int			 cur = 0, have_digit = 0, n, m;
+	u_char			 fin;
+	struct screen_write_ctx	*sctx = &ictx->ctx;
+	struct grid_cell	*gc = &ictx->cell.cell;
+
+	while (p < end) {
+		u_char c = *p;
+		if (c >= '0' && c <= '9') {
+			if ((size_t)(p - start) >= sizeof ictx->param_buf - 1 ||
+			    cur > (INT_MAX - 9) / 10)
+				return (0);
+			cur = cur * 10 + (c - '0');
+			have_digit = 1;
+			p++;
+		} else if (c == ';') {
+			if ((size_t)(p - start) >= sizeof ictx->param_buf - 1 ||
+			    nparams >= 16)
+				return (0);
+			params[nparams] = cur;
+			has_val[nparams] = (u_char)have_digit;
+			nparams++;
+			cur = 0;
+			have_digit = 0;
+			p++;
+		} else
+			break;
+	}
+	if (p >= end)
+		return (0);
+
+	fin = *p;
+	/* Only fast-path standard non-private, non-intermediate sequences. */
+	switch (fin) {
+	case 'm':
+	case 'H':
+	case 'f':
+	case 'K':
+	case 'J':
+	case 'A':
+	case 'B':
+	case 'C':
+	case 'D':
+	case 'G':
+	case 'd':
+		break;
+	default:
+		return (0);
+	}
+
+	if (nparams != 0 || have_digit) {
+		if (nparams >= 16)
+			return (0);
+		params[nparams] = cur;
+		has_val[nparams] = (u_char)have_digit;
+		nparams++;
+	}
+
+	screen_write_collect_end(sctx);
+
+	if (fin == 'm') {
+		if (nparams == 0) {
+			link = gc->link;
+			memcpy(gc, &grid_default_cell, sizeof *gc);
+			gc->link = link;
+		} else {
+			for (i = 0; i < nparams; i++) {
+				n = has_val[i] ? params[i] : 0;
+				if (n == 38 || n == 48 || n == 58) {
+					i++;
+					if (i >= nparams || !has_val[i])
+						continue;
+					if (params[i] == 2) {
+						int r = (i + 1 < nparams &&
+						    has_val[i + 1]) ?
+						    params[i + 1] : -1;
+						int g = (i + 2 < nparams &&
+						    has_val[i + 2]) ?
+						    params[i + 2] : -1;
+						int b = (i + 3 < nparams &&
+						    has_val[i + 3]) ?
+						    params[i + 3] : -1;
+						if (r >= 0 && r <= 255 &&
+						    g >= 0 && g <= 255 &&
+						    b >= 0 && b <= 255) {
+							int rgb =
+							    colour_join_rgb(
+							    r, g, b);
+							if (n == 38)
+								gc->fg = rgb;
+							else if (n == 48)
+								gc->bg = rgb;
+							else
+								gc->us = rgb;
+							i += 3;
+						}
+					} else if (params[i] == 5) {
+						int c = (i + 1 < nparams &&
+						    has_val[i + 1]) ?
+						    params[i + 1] : -1;
+						if (c < 0 || c > 255) {
+							if (n == 38)
+								gc->fg = 8;
+							else if (n == 48)
+								gc->bg = 8;
+						} else {
+							int c256 =
+							    c | COLOUR_FLAG_256;
+							if (n == 38)
+								gc->fg = c256;
+							else if (n == 48)
+								gc->bg = c256;
+							else
+								gc->us = c256;
+						}
+						i++;
+					}
+					continue;
+				}
+				switch (n) {
+				case 0:
+					link = gc->link;
+					memcpy(gc, &grid_default_cell,
+					    sizeof *gc);
+					gc->link = link;
+					break;
+				case 1:
+					gc->attr |= GRID_ATTR_BRIGHT;
+					break;
+				case 2:
+					gc->attr |= GRID_ATTR_DIM;
+					break;
+				case 3:
+					gc->attr |= GRID_ATTR_ITALICS;
+					break;
+				case 4:
+					gc->attr &= ~GRID_ATTR_ALL_UNDERSCORE;
+					gc->attr |= GRID_ATTR_UNDERSCORE;
+					break;
+				case 5:
+				case 6:
+					gc->attr |= GRID_ATTR_BLINK;
+					break;
+				case 7:
+					gc->attr |= GRID_ATTR_REVERSE;
+					break;
+				case 8:
+					gc->attr |= GRID_ATTR_HIDDEN;
+					break;
+				case 9:
+					gc->attr |= GRID_ATTR_STRIKETHROUGH;
+					break;
+				case 21:
+					gc->attr &= ~GRID_ATTR_ALL_UNDERSCORE;
+					gc->attr |= GRID_ATTR_UNDERSCORE_2;
+					break;
+				case 22:
+					gc->attr &=
+					    ~(GRID_ATTR_BRIGHT|GRID_ATTR_DIM);
+					break;
+				case 23:
+					gc->attr &= ~GRID_ATTR_ITALICS;
+					break;
+				case 24:
+					gc->attr &= ~GRID_ATTR_ALL_UNDERSCORE;
+					break;
+				case 25:
+					gc->attr &= ~GRID_ATTR_BLINK;
+					break;
+				case 27:
+					gc->attr &= ~GRID_ATTR_REVERSE;
+					break;
+				case 28:
+					gc->attr &= ~GRID_ATTR_HIDDEN;
+					break;
+				case 29:
+					gc->attr &= ~GRID_ATTR_STRIKETHROUGH;
+					break;
+				case 30: case 31: case 32: case 33:
+				case 34: case 35: case 36: case 37:
+					gc->fg = n - 30;
+					break;
+				case 39:
+					gc->fg = 8;
+					break;
+				case 40: case 41: case 42: case 43:
+				case 44: case 45: case 46: case 47:
+					gc->bg = n - 40;
+					break;
+				case 49:
+					gc->bg = 8;
+					break;
+				case 53:
+					gc->attr |= GRID_ATTR_OVERLINE;
+					break;
+				case 55:
+					gc->attr &= ~GRID_ATTR_OVERLINE;
+					break;
+				case 59:
+					gc->us = 8;
+					break;
+				case 90: case 91: case 92: case 93:
+				case 94: case 95: case 96: case 97:
+					gc->fg = n;
+					break;
+				case 100: case 101: case 102: case 103:
+				case 104: case 105: case 106: case 107:
+					gc->bg = n - 10;
+					break;
+				}
+			}
+		}
+		*offp = (size_t)((p + 1) - buf);
+		ictx->flags &= ~INPUT_LAST;
+		return (1);
+	}
+
+	switch (fin) {
+	case 'H':
+	case 'f':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 1;
+		m = (nparams >= 2 && has_val[1]) ? params[1] : 1;
+		if (n < 1) n = 1;
+		if (m < 1) m = 1;
+		screen_write_cursormove(sctx, m - 1, n - 1, 1);
+		break;
+	case 'K':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 0;
+		if (n == 0)
+			screen_write_clearendofline(sctx, gc->bg);
+		else if (n == 1)
+			screen_write_clearstartofline(sctx, gc->bg);
+		else if (n == 2)
+			screen_write_clearline(sctx, gc->bg);
+		break;
+	case 'J':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 0;
+		if (n == 0)
+			screen_write_clearendofscreen(sctx, gc->bg);
+		else if (n == 1)
+			screen_write_clearstartofscreen(sctx, gc->bg);
+		else if (n == 2)
+			screen_write_clearscreen(sctx, gc->bg);
+		else if (n == 3) {
+			m = (nparams >= 2 && has_val[1]) ? params[1] : 0;
+			if (m == 0)
+				screen_write_clearhistory(sctx);
+		}
+		break;
+	case 'A':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 1;
+		if (n < 1) n = 1;
+		screen_write_cursorup(sctx, n);
+		break;
+	case 'B':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 1;
+		if (n < 1) n = 1;
+		screen_write_cursordown(sctx, n);
+		break;
+	case 'C':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 1;
+		if (n < 1) n = 1;
+		screen_write_cursorright(sctx, n);
+		break;
+	case 'D':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 1;
+		if (n < 1) n = 1;
+		screen_write_cursorleft(sctx, n);
+		break;
+	case 'G':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 1;
+		if (n < 1) n = 1;
+		screen_write_cursormove(sctx, n - 1, -1, 1);
+		break;
+	case 'd':
+		n = (nparams >= 1 && has_val[0]) ? params[0] : 1;
+		if (n < 1) n = 1;
+		screen_write_cursormove(sctx, -1, n - 1, 1);
+		break;
+	}
+
+	*offp = (size_t)((p + 1) - buf);
+	ictx->flags &= ~INPUT_LAST;
+	return (1);
+}
+
 /* Parse data. */
 static void
 input_parse(struct input_ctx *ictx, const u_char *buf, size_t len)
 {
 	struct screen_write_ctx		*sctx = &ictx->ctx;
-	const struct input_state	*state = NULL;
-	const struct input_transition	*itr = NULL;
+	struct screen			*s = sctx->s;
+	const struct input_transition	*itr;
 	size_t				 off = 0, n;
 
 	/* Parse the input. */
 	while (off < len) {
-		ictx->ch = buf[off++];
+		u_char ch = buf[off++];
 
-		/* Find the transition. */
-		if (ictx->state != state ||
-		    itr == NULL ||
-		    ictx->ch < itr->first ||
-		    ictx->ch > itr->last) {
-			itr = ictx->state->transitions;
-			while (itr->first != -1 && itr->last != -1) {
-				if (ictx->ch >= itr->first &&
-				    ictx->ch <= itr->last)
-					break;
-				itr++;
-			}
-			if (itr->first == -1 || itr->last == -1) {
-				/* No transition? Eh? */
-				fatalx("no transition from state");
+		/* Ground-state ultra-fast paths (ASCII, CSI, LF/CR, UTF-8). */
+		if (ictx->state == &input_state_ground && !ictx->utf8started) {
+			if (ch >= 0x20 && ch <= 0x7e) {
+				int set = ictx->cell.set == 0 ?
+				    ictx->cell.g0set : ictx->cell.g1set;
+				if (set == 0 && (s->mode & MODE_WRAP) &&
+				    !(s->mode & MODE_INSERT) &&
+				    s->sel == NULL) {
+					ictx->cell.cell.attr &=
+					    ~GRID_ATTR_CHARSET;
+					utf8_set(&ictx->cell.cell.data, ch);
+					n = screen_write_ascii_run(sctx,
+					    &ictx->cell.cell, buf + off - 1,
+					    len - (off - 1));
+					if (n != 0) {
+						off += n - 1;
+						ictx->ch = buf[off - 1];
+						ictx->cell.cell.data.data[0] =
+						    ictx->ch;
+						utf8_set(&ictx->last, ictx->ch);
+						ictx->flags |= INPUT_LAST;
+						continue;
+					}
+				}
+			} else if (ch == 0x1b) {
+				if (off < len && buf[off] == '[' &&
+				    input_fast_csi(ictx, buf, len, &off))
+					continue;
+			} else if (ch == '\n') {
+				screen_write_collect_end(sctx);
+				screen_write_linefeed(sctx, 0,
+				    ictx->cell.cell.bg);
+				if (s->mode & MODE_CRLF)
+					screen_write_carriagereturn(sctx);
+				ictx->flags &= ~INPUT_LAST;
+				continue;
+			} else if (ch == '\r') {
+				screen_write_collect_end(sctx);
+				screen_write_carriagereturn(sctx);
+				ictx->flags &= ~INPUT_LAST;
+				continue;
+			} else if (ch >= 0xc2 && ch <= 0xf4 &&
+			    (sctx->flags & SCREEN_WRITE_NO_TTY)) {
+				int set = ictx->cell.set == 0 ?
+				    ictx->cell.g0set : ictx->cell.g1set;
+				if (set == 0) {
+					struct grid_cell ugc = ictx->cell.cell;
+					ugc.attr &= ~GRID_ATTR_CHARSET;
+					utf8_set(&ugc.data, ' ');
+					n = screen_write_utf8_run(sctx,
+					    &ugc, buf + off - 1,
+					    len - (off - 1), &ictx->last);
+					if (n != 0) {
+						ictx->cell.cell.attr &=
+						    ~GRID_ATTR_CHARSET;
+						utf8_copy(&ictx->cell.cell.data,
+						    &ictx->last);
+						off += n - 1;
+						ictx->ch = buf[off - 1];
+						ictx->flags |= INPUT_LAST;
+						continue;
+					}
+				}
 			}
 		}
-		state = ictx->state;
+
+		ictx->ch = ch;
+
+		/* O(1) state transition lookup. */
+		itr = &ictx->state->transitions[
+		    input_state_lut[ictx->state->id][ch]];
 
 		/* Only ground-state printable ASCII uses input_print. */
 		if (itr->handler == input_print) {
 			input_print(ictx);
-			n = screen_write_collect_ascii(sctx, buf + off, len - off);
+			n = screen_write_collect_ascii(sctx, buf + off,
+			    len - off);
 			if (n != 0) {
 				off += n;
 				ictx->ch = buf[off - 1];
@@ -1032,8 +1464,10 @@ input_parse(struct input_ctx *ictx, const u_char *buf, size_t len)
 			input_set_state(ictx, itr);
 
 		/* If not in ground state, save input. */
-		if (ictx->state != &input_state_ground)
+		if (ictx->state != &input_state_ground) {
 			evbuffer_add(ictx->since_ground, &ictx->ch, 1);
+			ictx->since_ground_used = 1;
+		}
 	}
 }
 
@@ -1209,7 +1643,10 @@ input_reply(struct input_ctx *ictx, int add, const char *fmt, ...)
 static void
 input_clear(struct input_ctx *ictx)
 {
-	event_del(&ictx->ground_timer);
+	if (ictx->ground_timer_active) {
+		event_del(&ictx->ground_timer);
+		ictx->ground_timer_active = 0;
+	}
 
 	*ictx->interm_buf = '\0';
 	ictx->interm_len = 0;
@@ -1229,8 +1666,15 @@ input_clear(struct input_ctx *ictx)
 static void
 input_ground(struct input_ctx *ictx)
 {
-	event_del(&ictx->ground_timer);
-	evbuffer_drain(ictx->since_ground, EVBUFFER_LENGTH(ictx->since_ground));
+	if (ictx->ground_timer_active) {
+		event_del(&ictx->ground_timer);
+		ictx->ground_timer_active = 0;
+	}
+	if (ictx->since_ground_used) {
+		evbuffer_drain(ictx->since_ground,
+		    EVBUFFER_LENGTH(ictx->since_ground));
+		ictx->since_ground_used = 0;
+	}
 
 	if (ictx->input_space > INPUT_BUF_START) {
 		ictx->input_space = INPUT_BUF_START;
@@ -2398,7 +2842,9 @@ input_csi_dispatch_sgr(struct input_ctx *ictx)
 	int			 n;
 
 	if (ictx->param_list_len == 0) {
+		link = gc->link;
 		memcpy(gc, &grid_default_cell, sizeof *gc);
+		gc->link = link;
 		return;
 	}
 

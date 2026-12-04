@@ -33,7 +33,7 @@
 
 static void	server_client_free(int, short, void *);
 static void	server_client_check_pane_resize(struct window_pane *);
-static void	server_client_check_pane_buffer(struct window_pane *);
+static void	server_client_check_pane_buffer(struct window_pane *, int);
 static void	server_client_check_window_resize(struct window *);
 static key_code	server_client_check_mouse(struct client *, struct key_event *);
 static void	server_client_repeat_timer(int, short, void *);
@@ -1893,13 +1893,15 @@ server_client_loop(void)
 	struct window			*w;
 	struct window_pane		*wp;
 	struct window_mode_entry	*wme;
+	int				 has_control = 0;
 
-	/* Check for window resize. This is done before redrawing. */
-	RB_FOREACH(w, windows, &windows)
-		server_client_check_window_resize(w);
-
-	/* Notify modes that pane styles may have changed. */
+	/*
+	 * Check for window resize (before redrawing) and notify modes whose
+	 * pane styles changed.
+	 */
 	RB_FOREACH(w, windows, &windows) {
+		if (w->flags & WINDOW_RESIZE)
+			server_client_check_window_resize(w);
 		TAILQ_FOREACH(wp, &w->panes, entry) {
 			if (wp->flags & PANE_STYLECHANGED) {
 				wme = TAILQ_FIRST(&wp->modes);
@@ -1913,33 +1915,33 @@ server_client_loop(void)
 	/* Check clients. */
 	TAILQ_FOREACH(c, &clients, entry) {
 		server_client_check_exit(c, 0);
-		if (c->session != NULL && c->session->curw != NULL) {
-			server_client_check_modes(c);
-			server_client_check_redraw(c);
-			server_client_reset_state(c);
+		if (c->session != NULL) {
+			if (c->flags & CLIENT_CONTROL)
+				has_control = 1;
+			if (c->session->curw != NULL) {
+				server_client_check_modes(c);
+				server_client_check_redraw(c);
+				server_client_reset_state(c);
+			}
 		}
 	}
 
 	/*
 	 * Any windows will have been redrawn as part of clients, so clear
-	 * their flags now.
+	 * their flags now, check pane buffers/resizes, and send theme updates.
 	 */
 	RB_FOREACH(w, windows, &windows) {
 		TAILQ_FOREACH(wp, &w->panes, entry) {
 			if (wp->fd != -1) {
 				server_client_check_pane_resize(wp);
-				server_client_check_pane_buffer(wp);
+				server_client_check_pane_buffer(wp,
+				    has_control);
 			}
 			wp->flags &= ~(PANE_REDRAW|PANE_REDRAWSCROLLBAR|
 			    PANE_ACTIVITY);
+			window_pane_send_theme_update(wp);
 		}
 		check_window_name(w);
-	}
-
-	/* Send theme updates. */
-	RB_FOREACH(w, windows, &windows) {
-		TAILQ_FOREACH(wp, &w->panes, entry)
-			window_pane_send_theme_update(wp);
 	}
 }
 
@@ -2036,7 +2038,7 @@ server_client_check_pane_resize(struct window_pane *wp)
 
 /* Check pane buffer size. */
 static void
-server_client_check_pane_buffer(struct window_pane *wp)
+server_client_check_pane_buffer(struct window_pane *wp, int has_control)
 {
 	struct evbuffer			*evb = wp->event->input;
 	size_t				 minimum;
@@ -2045,6 +2047,10 @@ server_client_check_pane_buffer(struct window_pane *wp)
 	int				 off = 1, flag;
 	u_int				 attached_clients = 0;
 	size_t				 new_size;
+
+	if (!has_control && EVBUFFER_LENGTH(evb) == 0 &&
+	    (bufferevent_get_enabled(wp->event) & EV_READ))
+		return;
 
 	/*
 	 * Work out the minimum used size. This is the most that can be removed
@@ -2117,10 +2123,13 @@ out:
 	 * accept any more data.
 	 */
 	log_debug("%s: pane %%%u is %s", __func__, wp->id, off ? "off" : "on");
-	if (off)
-		bufferevent_disable(wp->event, EV_READ);
-	else
-		bufferevent_enable(wp->event, EV_READ);
+	if (off) {
+		if (bufferevent_get_enabled(wp->event) & EV_READ)
+			bufferevent_disable(wp->event, EV_READ);
+	} else {
+		if (~bufferevent_get_enabled(wp->event) & EV_READ)
+			bufferevent_enable(wp->event, EV_READ);
+	}
 }
 
 /* Move cursor for pane prompt. */

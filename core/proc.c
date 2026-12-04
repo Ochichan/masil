@@ -193,24 +193,29 @@ proc_start(const char *name)
 	log_open(name);
 	setproctitle("%s (%s)", name, socket_path);
 
-	if (uname(&u) < 0)
-		memset(&u, 0, sizeof u);
+	if (log_enabled) {
+		if (uname(&u) < 0)
+			memset(&u, 0, sizeof u);
 
-	log_debug("%s started (%ld): version %s, socket %s, protocol %d", name,
-	    (long)getpid(), getversion(), socket_path, PROTOCOL_VERSION);
-	log_debug("on %s %s %s", u.sysname, u.release, u.version);
-	log_debug("using libevent %s %s", event_get_version(), event_get_method());
+		log_debug("%s started (%ld): version %s, socket %s, protocol %d",
+		    name, (long)getpid(), getversion(), socket_path,
+		    PROTOCOL_VERSION);
+		log_debug("on %s %s %s", u.sysname, u.release, u.version);
+		log_debug("using libevent %s %s", event_get_version(),
+		    event_get_method());
 #ifdef HAVE_UTF8PROC
-	log_debug("using utf8proc %s", utf8proc_version());
+		log_debug("using utf8proc %s", utf8proc_version());
 #endif
 #ifdef HAVE_JEMALLOC
-	if (mallctl("version", &version, &size, NULL, 0) != 0)
-		version = "(unknown version)";
-	log_debug("using jemalloc %s", version);
+		if (mallctl("version", &version, &size, NULL, 0) != 0)
+			version = "(unknown version)";
+		log_debug("using jemalloc %s", version);
 #endif
 #ifdef NCURSES_VERSION
-	log_debug("using ncurses %s %06u", NCURSES_VERSION, NCURSES_VERSION_PATCH);
+		log_debug("using ncurses %s %06u", NCURSES_VERSION,
+		    NCURSES_VERSION_PATCH);
 #endif
+	}
 
 	tp = xcalloc(1, sizeof *tp);
 	tp->name = xstrdup(name);
@@ -362,6 +367,21 @@ void
 proc_flush_peer(struct tmuxpeer *peer)
 {
 	imsgbuf_flush(&peer->ibuf);
+	proc_update_event(peer);
+}
+
+void
+proc_try_flush_peer(struct tmuxpeer *peer)
+{
+	uint32_t	before;
+
+	while ((before = imsgbuf_queuelen(&peer->ibuf)) > 0) {
+		if (imsgbuf_write(&peer->ibuf) == -1)
+			break;
+		if (imsgbuf_queuelen(&peer->ibuf) == before)
+			break;
+	}
+	proc_update_event(peer);
 }
 
 void

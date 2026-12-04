@@ -30,6 +30,13 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__GLIBC__) && !defined(HAVE_JEMALLOC)
+#include <malloc.h>
+#endif
+
+#ifdef HAVE_JEMALLOC
+#include <jemalloc/jemalloc.h>
+#endif
 
 #include "tmux.h"
 
@@ -138,18 +145,24 @@ expand_path(const char *path, const char *home)
 	}
 
 	if (*path == '$') {
+		const char *envval;
+
 		end = strchr(path, '/');
 		if (end == NULL)
 			name = xstrdup(path + 1);
 		else
 			name = xstrndup(path + 1, end - path - 1);
-		value = environ_find(global_environ, name);
+		if (global_environ != NULL) {
+			value = environ_find(global_environ, name);
+			envval = (value != NULL) ? value->value : NULL;
+		} else
+			envval = getenv(name);
 		free(name);
-		if (value == NULL)
+		if (envval == NULL)
 			return (NULL);
 		if (end == NULL)
 			end = "";
-		xasprintf(&expanded, "%s%s", value->value, end);
+		xasprintf(&expanded, "%s%s", envval, end);
 		return (expanded);
 	}
 
@@ -391,6 +404,8 @@ find_cwd(void)
 		return (NULL);
 	if ((pwd = getenv("PWD")) == NULL || *pwd == '\0')
 		return (cwd);
+	if (strcmp(pwd, cwd) == 0)
+		return (cwd);
 
 	/*
 	 * We want to use PWD so that symbolic links are maintained,
@@ -470,16 +485,115 @@ set_default_options(void)
 	}
 }
 
+static int	server_bootstrapped;
+static int	default_cfg_pending = 1;
+
+/*
+ * Populate global_environ, global options (with command-alias), default
+ * config paths, and timezone. Deferred until a client actually fails to
+ * connect to an existing server so short-lived CLI commands skip this work.
+ */
+void
+init_server_bootstrap(void)
+{
+	const struct options_table_entry	*oe;
+	const char				*cwd;
+	char					**var;
+
+	if (server_bootstrapped)
+		return;
+	server_bootstrapped = 1;
+
+#if defined(HAVE_JEMALLOC)
+	{
+		ssize_t	decay = 2000;
+		u_int	i, narenas = 0;
+		size_t	narenas_sz = sizeof narenas;
+		size_t	dmib[3], mmib[3], dlen = 3, mlen = 3;
+		int	have_dmib, have_mmib;
+
+		/*
+		 * Configure jemalloc decay via mallctl() rather than defining
+		 * malloc_conf: exporting _malloc_conf against libjemalloc's
+		 * weak symbol sets MH_WEAK_DEFINES on macOS, forcing dyld
+		 * weak-coalescing across the shared cache on every launch.
+		 *
+		 * MALLCTL_ARENAS_ALL is only supported by purge/decay/dss and
+		 * stats queries; arena.<i>.{dirty,muzzy}_decay_ms passes the
+		 * index straight to arena_get(), so 4096 reads past
+		 * arenas[MALLOCX_ARENA_LIMIT]. Update future defaults via
+		 * arenas.*_decay_ms and iterate initialized arenas [0, narenas).
+		 */
+		mallctl("arenas.dirty_decay_ms", NULL, NULL, &decay,
+		    sizeof decay);
+		mallctl("arenas.muzzy_decay_ms", NULL, NULL, &decay,
+		    sizeof decay);
+		if (mallctl("arenas.narenas", &narenas, &narenas_sz, NULL,
+		    0) != 0 || narenas == 0)
+			narenas = 1;
+#ifdef MALLCTL_ARENAS_ALL
+		if (narenas > (u_int)MALLCTL_ARENAS_ALL)
+			narenas = (u_int)MALLCTL_ARENAS_ALL;
+#endif
+		have_dmib = (mallctlnametomib("arena.0.dirty_decay_ms", dmib,
+		    &dlen) == 0 && dlen >= 2);
+		have_mmib = (mallctlnametomib("arena.0.muzzy_decay_ms", mmib,
+		    &mlen) == 0 && mlen >= 2);
+		for (i = 0; i < narenas; i++) {
+			if (have_dmib) {
+				dmib[1] = i;
+				mallctlbymib(dmib, dlen, NULL, NULL, &decay,
+				    sizeof decay);
+			}
+			if (have_mmib) {
+				mmib[1] = i;
+				mallctlbymib(mmib, mlen, NULL, NULL, &decay,
+				    sizeof decay);
+			}
+		}
+	}
+#elif defined(__GLIBC__)
+	/*
+	 * Single-threaded server: 1 arena, direct mmap/munmap for 64 KiB
+	 * packed grid slabs, and tight top-of-heap trim threshold.
+	 */
+	mallopt(M_ARENA_MAX, 1);
+	mallopt(M_MMAP_THRESHOLD, 65536);
+	mallopt(M_TRIM_THRESHOLD, 65536);
+#endif
+
+	setlocale(LC_TIME, "");
+	tzset();
+
+	global_environ = environ_create();
+	for (var = environ; *var != NULL; var++)
+		environ_put(global_environ, *var, 0);
+	if ((cwd = find_cwd()) != NULL)
+		environ_set(global_environ, "PWD", 0, "%s", cwd);
+	if (default_cfg_pending) {
+		expand_paths(TMUX_CONF, &cfg_files, &cfg_nfiles, 1);
+		default_cfg_pending = 0;
+	}
+
+	global_options = options_create(NULL);
+	global_s_options = options_create(NULL);
+	global_w_options = options_create(NULL);
+	for (oe = options_table; oe->name != NULL; oe++) {
+		if (strcmp(oe->name, "command-alias") == 0) {
+			options_default(global_options, oe);
+			break;
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
-	char					*path = NULL, *label = NULL;
-	char					*cause, **var;
-	const char				*s, *cwd;
-	int					 opt, feat = 0, fflag = 0;
-	uint64_t				 flags = 0;
-	const struct options_table_entry	*oe;
-	u_int					 i;
+	char		*path = NULL, *label = NULL;
+	char		*cause;
+	const char	*s;
+	int		 opt, feat = 0, fflag = 0;
+	uint64_t	 flags = 0;
 
 	if (setlocale(LC_CTYPE, "en_US.UTF-8") == NULL &&
 	    setlocale(LC_CTYPE, "C.UTF-8") == NULL) {
@@ -490,18 +604,8 @@ main(int argc, char **argv)
 			errx(1, "need UTF-8 locale (LC_CTYPE) but have %s", s);
 	}
 
-	setlocale(LC_TIME, "");
-	tzset();
-
 	if (**argv == '-')
 		flags = CLIENT_LOGIN;
-
-	global_environ = environ_create();
-	for (var = environ; *var != NULL; var++)
-		environ_put(global_environ, *var, 0);
-	if ((cwd = find_cwd()) != NULL)
-		environ_set(global_environ, "PWD", 0, "%s", cwd);
-	expand_paths(TMUX_CONF, &cfg_files, &cfg_nfiles, 1);
 
 	while ((opt = getopt(argc, argv, "2c:CDdf:hlL:NqS:T:uUvV")) != -1) {
 		switch (opt) {
@@ -524,8 +628,7 @@ main(int argc, char **argv)
 			if (!fflag) {
 				fflag = 1;
 				masil_ui_enabled = 0;
-				for (i = 0; i < cfg_nfiles; i++)
-					free(cfg_files[i]);
+				default_cfg_pending = 0;
 				cfg_nfiles = 0;
 			}
 			cfg_files = xreallocarray(cfg_files, cfg_nfiles + 1,
@@ -602,16 +705,6 @@ main(int argc, char **argv)
 		if (strcasestr(s, "UTF-8") != NULL ||
 		    strcasestr(s, "UTF8") != NULL)
 			flags |= CLIENT_UTF8;
-	}
-
-	global_options = options_create(NULL);
-	global_s_options = options_create(NULL);
-	global_w_options = options_create(NULL);
-	for (oe = options_table; oe->name != NULL; oe++) {
-		if (strcmp(oe->name, "command-alias") == 0) {
-			options_default(global_options, oe);
-			break;
-		}
 	}
 
 	/*

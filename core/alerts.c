@@ -140,18 +140,20 @@ alerts_reset(struct window *w)
 {
 	struct timeval	tv;
 
-	if (!event_initialized(&w->alerts_timer))
-		evtimer_set(&w->alerts_timer, alerts_timer, w);
-
 	w->flags &= ~WINDOW_SILENCE;
-	event_del(&w->alerts_timer);
+	if (event_initialized(&w->alerts_timer) &&
+	    evtimer_pending(&w->alerts_timer, NULL))
+		event_del(&w->alerts_timer);
 
 	timerclear(&tv);
 	tv.tv_sec = options_get_number(w->options, "monitor-silence");
 
 	log_debug("@%u alerts timer reset %u", w->id, (u_int)tv.tv_sec);
-	if (tv.tv_sec != 0)
+	if (tv.tv_sec != 0) {
+		if (!event_initialized(&w->alerts_timer))
+			evtimer_set(&w->alerts_timer, alerts_timer, w);
 		event_add(&w->alerts_timer, &tv);
+	}
 }
 
 void

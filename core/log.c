@@ -28,6 +28,7 @@
 
 static FILE	*log_file;
 static int	 log_level;
+int		 log_enabled;
 
 /* Log callback for libevent. */
 static void
@@ -66,6 +67,7 @@ log_open(const char *name)
 	if (log_file == NULL)
 		return;
 
+	log_enabled = 1;
 	setvbuf(log_file, NULL, _IOLBF, 0);
 	event_set_log_callback(log_event_cb);
 }
@@ -92,6 +94,7 @@ log_close(void)
 	if (log_file != NULL)
 		fclose(log_file);
 	log_file = NULL;
+	log_enabled = 0;
 
 	event_set_log_callback(NULL);
 }
@@ -123,7 +126,7 @@ log_vwrite(const char *msg, va_list ap, const char *prefix)
 
 /* Log a debug message. */
 void
-log_debug(const char *msg, ...)
+log_debug_real(const char *msg, ...)
 {
 	va_list	ap;
 
