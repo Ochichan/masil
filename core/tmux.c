@@ -507,34 +507,50 @@ init_server_bootstrap(void)
 #if defined(HAVE_JEMALLOC)
 	{
 		ssize_t	decay = 2000;
+		u_int	i, narenas = 0;
+		size_t	narenas_sz = sizeof narenas;
+		size_t	dmib[3], mmib[3], dlen = 3, mlen = 3;
+		int	have_dmib, have_mmib;
 
 		/*
 		 * Configure jemalloc decay via mallctl() rather than defining
 		 * malloc_conf: exporting _malloc_conf against libjemalloc's
 		 * weak symbol sets MH_WEAK_DEFINES on macOS, forcing dyld
 		 * weak-coalescing across the shared cache on every launch.
+		 *
+		 * MALLCTL_ARENAS_ALL is only supported by purge/decay/dss and
+		 * stats queries; arena.<i>.{dirty,muzzy}_decay_ms passes the
+		 * index straight to arena_get(), so 4096 reads past
+		 * arenas[MALLOCX_ARENA_LIMIT]. Update future defaults via
+		 * arenas.*_decay_ms and iterate initialized arenas [0, narenas).
 		 */
 		mallctl("arenas.dirty_decay_ms", NULL, NULL, &decay,
 		    sizeof decay);
 		mallctl("arenas.muzzy_decay_ms", NULL, NULL, &decay,
 		    sizeof decay);
+		if (mallctl("arenas.narenas", &narenas, &narenas_sz, NULL,
+		    0) != 0 || narenas == 0)
+			narenas = 1;
 #ifdef MALLCTL_ARENAS_ALL
-		{
-			char	ctl[64];
-
-			xsnprintf(ctl, sizeof ctl, "arena.%u.dirty_decay_ms",
-			    (unsigned)MALLCTL_ARENAS_ALL);
-			mallctl(ctl, NULL, NULL, &decay, sizeof decay);
-			xsnprintf(ctl, sizeof ctl, "arena.%u.muzzy_decay_ms",
-			    (unsigned)MALLCTL_ARENAS_ALL);
-			mallctl(ctl, NULL, NULL, &decay, sizeof decay);
-		}
-#else
-		mallctl("arena.0.dirty_decay_ms", NULL, NULL, &decay,
-		    sizeof decay);
-		mallctl("arena.0.muzzy_decay_ms", NULL, NULL, &decay,
-		    sizeof decay);
+		if (narenas > (u_int)MALLCTL_ARENAS_ALL)
+			narenas = (u_int)MALLCTL_ARENAS_ALL;
 #endif
+		have_dmib = (mallctlnametomib("arena.0.dirty_decay_ms", dmib,
+		    &dlen) == 0 && dlen >= 2);
+		have_mmib = (mallctlnametomib("arena.0.muzzy_decay_ms", mmib,
+		    &mlen) == 0 && mlen >= 2);
+		for (i = 0; i < narenas; i++) {
+			if (have_dmib) {
+				dmib[1] = i;
+				mallctlbymib(dmib, dlen, NULL, NULL, &decay,
+				    sizeof decay);
+			}
+			if (have_mmib) {
+				mmib[1] = i;
+				mallctlbymib(mmib, mlen, NULL, NULL, &decay,
+				    sizeof decay);
+			}
+		}
 	}
 #elif defined(__GLIBC__)
 	/*
