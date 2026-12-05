@@ -13,7 +13,7 @@ runs:
         sudo apt-get update
         sudo apt-get install --no-install-recommends -y \
           build-essential clang autoconf automake m4 bison pkg-config \
-          libevent-dev libncurses-dev libutf8proc-dev libjemalloc-dev
+          libevent-dev libncurses-dev libutf8proc-dev
     - name: Install macOS dependencies
       if: runner.os == 'macOS'
       shell: bash

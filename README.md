@@ -43,7 +43,7 @@ masil fixes this without wrapping your shell in Electron or inserting a proxy in
 
 ## Install
 
-Package managers (Homebrew, Nix, AUR) install `masil`, `masil-agent`, and their C runtime libraries (`libevent`, `ncurses`, `utf8proc`, `jemalloc`) together. The direct installer downloads a SHA-256 verified archive (or builds from source with `--build`) and checks those libraries for you.
+Package managers (Homebrew, Nix, AUR) install `masil`, `masil-agent`, and their C runtime libraries (`libevent`, `ncurses`, `utf8proc`, and `jemalloc` on macOS) together. The direct installer downloads a SHA-256 verified archive (or builds from source with `--build`) and checks those libraries for you.
 
 | Target / Channel | Command |
 | --- | --- |
@@ -84,7 +84,7 @@ See [SECURITY.md](SECURITY.md) and [packaging/README.md](packaging/README.md) fo
 For prebuilt archives (`macos-arm64`, `macos-x86_64`, `linux-x86_64`, `linux-arm64`) or building from source, ensure these runtime libraries are present:
 
 - **macOS:** `brew install libevent ncurses utf8proc jemalloc`
-- **Ubuntu 24.04:** `sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3 libjemalloc2`
+- **Ubuntu 24.04:** `sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3`
 
 `make install` stages a content-addressed bundle under `$(PREFIX)/lib/masil/<sha256>` and atomically flips `current`, leaving running servers intact until you restart them. See [docs/public/install.md](docs/public/install.md) for full instructions.
 
@@ -132,7 +132,7 @@ The four-tab TUI wizard configures marker hooks (without touching your existing 
 
 ## Performance & footprint
 
-On 2026-12-04, the masil core processed a 20.5 MiB ASCII scrollback workload **2.4–2.7× faster** than revision `4a07fab` on an Apple M5 Pro, Ryzen 5 7530U and Core i5-1340P. Server CPU time fell 60–61%. With the default UI open, the server used 104–112 KiB less dirty RAM. Starting a fresh session with warm OS file caches took 0.15 ms less on the Mac and 0.79–2.03 ms more on the Linux hosts. [Per-host measurements and methodology](https://github.com/Ochichan/masil/pull/3)
+On 2026-12-04, alternating A/B runs on an Apple M5 Pro, Ryzen 5 7530U, and Core i5-1340P measured [PR #4](https://github.com/Ochichan/masil/pull/4) against [PR #3](https://github.com/Ochichan/masil/pull/3) (`0c7298c`, itself **2.4–2.7× faster** on ASCII than `4a07fab`). Scrollback throughput rose **1.13–1.46×** on 20.5 MiB ASCII, **2.48–3.61×** on 10 MiB 256/truecolor ANSI, and **6.14–6.65×** on 10 MiB UTF-8, while scrollback memory fell **61–88%** and `capture-pane -e` ran **5.88–15.0× faster** with identical output SHA-256 on all three hosts. On the two idle Linux hosts, default-UI dirty RAM fell **49.8–51.4%**, warm `new-session -d` startup dropped **36.3–37.5%**, and warm `list-panes` ran **2.05× faster**. On the Mac, measured under concurrent background build load, default-UI footprint fell **9.5%**, warm startup dropped **11.2%**, and warm `list-panes` dropped **7.3%**. [Per-host measurements and methodology](https://github.com/Ochichan/masil/pull/4)
 
 Measured on macOS arm64 (`2026-11-18`) across two alternating rounds comparing `masil` core against [Herdr 0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5) on 1, 15, and 50 panes (93×39 fixture grids, 120×40 host PTY, ~1 MiB/s aggregate paced output). Full methodology, hashes, and caveats live in [performance-2026-11-18.md](docs/public/performance-2026-11-18.md) and [validation.md](docs/public/validation.md).
 

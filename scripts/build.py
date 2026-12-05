@@ -32,8 +32,12 @@ def configure_flags():
         flags.append('--enable-jemalloc')
     return flags
 # The pkg-config modules configure.ac probes.
-PKG_MODULES = ['libevent_core', 'libevent', 'tinfow', 'tinfo', 'ncursesw', 'ncurses',
-               'libutf8proc', 'jemalloc']
+def pkg_modules():
+    modules = ['libevent_core', 'libevent', 'tinfow', 'tinfo', 'ncursesw', 'ncurses',
+               'libutf8proc']
+    if platform.system() == 'Darwin':
+        modules.append('jemalloc')
+    return modules
 
 
 def run(args, cwd, env, name):
@@ -80,8 +84,9 @@ def environment():
             tools.append(str(keg_m4))
     env['PATH'] = os.pathsep.join(tools + [env['PATH']])
     paths = []
+    brew_deps = ('libevent', 'ncurses', 'utf8proc', 'jemalloc') if platform.system() == 'Darwin' else ('libevent', 'ncurses', 'utf8proc')
     for prefix in brew_prefixes:
-        for dep in ('libevent', 'ncurses', 'utf8proc', 'jemalloc'):
+        for dep in brew_deps:
             pc = prefix / 'opt' / dep / 'lib/pkgconfig'
             if pc.is_dir():
                 paths.append(str(pc))
@@ -109,7 +114,7 @@ def dependency_flags(env):
     if not pkg_config:
         return {}
     flags = {}
-    for module in PKG_MODULES:
+    for module in pkg_modules():
         result = subprocess.run([pkg_config, '--cflags', '--libs', module], env=env,
                                 capture_output=True, text=True)
         if result.returncode == 0:
@@ -303,8 +308,8 @@ DIST_README = """masil core {rev}
 
 bin/masil is the tmux-derived terminal core alone, built from tmux {sha}
 with the masil changes in this revision. It links libevent, ncurses,
-utf8proc and jemalloc from the paths of the machine that built it
-(otool -L or ldd shows them); install the same libraries there.
+utf8proc, and jemalloc on macOS from the paths of the machine that built
+it (otool -L or ldd shows them); install the same libraries there.
 
 Agent features (masil-agent) are not included. Started without -f, masil
 loads its UI layer, whose buttons and session autosave call masil-agent;

@@ -51,6 +51,7 @@
               pkgs.libevent
               pkgs.ncurses
               pkgs.utf8proc
+            ] ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
               pkgs.jemalloc
             ];
 
@@ -63,8 +64,9 @@
               "--disable-debug"
               "--enable-optimizations"
               "--enable-utf8proc"
-              "--enable-jemalloc"
               "--sysconfdir=/etc"
+            ] ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+              "--enable-jemalloc"
             ];
 
             installPhase = ''
@@ -202,6 +204,7 @@
             pkgs.libevent
             pkgs.ncurses
             pkgs.utf8proc
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
             pkgs.jemalloc
           ];
         };

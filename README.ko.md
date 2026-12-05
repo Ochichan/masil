@@ -43,7 +43,7 @@ masil은 무거운 일렉트론으로 터미널을 감싸거나 셸 입출력 �
 
 ## 설치
 
-패키지 관리자(Homebrew, Nix, AUR)는 `masil`, `masil-agent`와 필요한 C 런타임 라이브러리(`libevent`, `ncurses`, `utf8proc`, `jemalloc`)를 한 번에 설치합니다. 직접 설치 스크립트(`install.sh`)는 SHA-256을 검증해 사전 빌드 아카이브를 설치하며(`--build`로 소스 빌드 가능), 누락된 라이브러리를 안내합니다.
+패키지 관리자(Homebrew, Nix, AUR)는 `masil`, `masil-agent`와 필요한 C 런타임 라이브러리(`libevent`, `ncurses`, `utf8proc`, macOS에서는 `jemalloc` 포함)를 한 번에 설치합니다. 직접 설치 스크립트(`install.sh`)는 SHA-256을 검증해 사전 빌드 아카이브를 설치하며(`--build`로 소스 빌드 가능), 누락된 라이브러리를 안내합니다.
 
 | 환경 / 채널 | 명령어 |
 | --- | --- |
@@ -84,7 +84,7 @@ gh attestation verify masil-vX.Y.Z-linux-x86_64.tar.gz --repo Ochichan/masil
 사전 빌드 아카이브(`macos-arm64`, `macos-x86_64`, `linux-x86_64`, `linux-arm64`)나 소스 빌드에는 아래 런타임 라이브러리가 필요합니다.
 
 - **macOS:** `brew install libevent ncurses utf8proc jemalloc`
-- **Ubuntu 24.04:** `sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3 libjemalloc2`
+- **Ubuntu 24.04:** `sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3`
 
 `make install`은 `$(PREFIX)/lib/masil/<sha256>` 아래에 버전별 번들을 준비한 뒤 `current` 심볼릭 링크를 원자적으로 교체하므로 실행 중인 서버에 영향을 주지 않습니다. 자세한 내용은 [docs/public/install.md](docs/public/install.md)를 참고하세요.
 
@@ -132,7 +132,7 @@ masil-agent remote setup
 
 ## 성능 및 리소스
 
-2026-12-04에 Apple M5 Pro, Ryzen 5 7530U, Core i5-1340P에서 ASCII 로그 20.5 MiB를 스크롤백에 기록했습니다. masil 코어의 처리량은 `4a07fab` 대비 **2.4~2.7배**였고, 서버 CPU 시간은 60~61% 줄었습니다. 기본 UI를 연 서버의 dirty RAM은 104~112 KiB 줄었습니다. OS 파일 캐시를 유지한 채 새 세션을 시작하는 데 걸린 시간은 Mac에서 0.15 ms 짧아졌고 Linux 두 기기에서는 0.79~2.03 ms 길어졌습니다. [기기별 측정값과 측정 방법](https://github.com/Ochichan/masil/pull/3)
+2026-12-04에 Apple M5 Pro, Ryzen 5 7530U, Core i5-1340P에서 [PR #3](https://github.com/Ochichan/masil/pull/3)(`0c7298c`, `4a07fab` 대비 ASCII 처리량 **2.4~2.7배**) 위에 적용한 [PR #4](https://github.com/Ochichan/masil/pull/4)를 교차 A/B 측정했습니다. 세 기기 모두 동일한 출력 SHA-256을 유지하면서 스크롤백 처리량이 20.5 MiB ASCII에서 **1.13~1.46배**, 10 MiB 256/트루컬러 ANSI에서 **2.48~3.61배**, 10 MiB UTF-8에서 **6.14~6.65배** 높아졌고, 스크롤백 메모리는 **61~88%** 줄었으며 `capture-pane -e`는 **5.88~15.0배** 빨라졌습니다. 유휴 상태의 Linux 두 기기에서는 기본 UI dirty RAM이 **49.8~51.4%**, 웜 `new-session -d` 기동 시간이 **36.3~37.5%** 줄었고 웜 `list-panes` CLI는 **2.05배** 빨라졌습니다. 백그라운드 빌드 부하 상태에서 측정한 Mac에서는 기본 UI 메모리 footprint가 **9.5%**, 웜 기동이 **11.2%**, 웜 `list-panes`가 **7.3%** 줄었습니다. [기기별 측정값과 측정 방법](https://github.com/Ochichan/masil/pull/4)
 
 macOS arm64 환경(`2026-11-18`)에서 `masil` 코어와 [Herdr 0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5)를 1·15·50개 패널(93×39 그리드, 120×40 호스트 PTY, 약 1 MiB/s 페이싱 출력) 기준으로 교차 2라운드 측정한 결과입니다. 전체 측정 조건과 재현 방법은 [performance-2026-11-18.md](docs/public/performance-2026-11-18.md) 및 [validation.md](docs/public/validation.md)에 공개되어 있습니다.
 
