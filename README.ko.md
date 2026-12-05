@@ -134,15 +134,16 @@ masil-agent remote setup
 
 2026-12-04에 Apple M5 Pro, Ryzen 5 7530U, Core i5-1340P에서 [PR #3](https://github.com/Ochichan/masil/pull/3)(`0c7298c`, `4a07fab` 대비 ASCII 처리량 **2.4~2.7배**) 위에 적용한 [PR #4](https://github.com/Ochichan/masil/pull/4)를 교차 A/B 측정했습니다. 세 기기 모두 동일한 출력 SHA-256을 유지하면서 스크롤백 처리량이 20.5 MiB ASCII에서 **1.13~1.46배**, 10 MiB 256/트루컬러 ANSI에서 **2.48~3.61배**, 10 MiB UTF-8에서 **6.14~6.65배** 높아졌고, 스크롤백 메모리는 **61~88%** 줄었으며 `capture-pane -e`는 **5.88~15.0배** 빨라졌습니다. 유휴 상태의 Linux 두 기기에서는 기본 UI dirty RAM이 **49.8~51.4%**, 웜 `new-session -d` 기동 시간이 **36.3~37.5%** 줄었고 웜 `list-panes` CLI는 **2.05배** 빨라졌습니다. 백그라운드 빌드 부하 상태에서 측정한 Mac에서는 기본 UI 메모리 footprint가 **9.5%**, 웜 기동이 **11.2%**, 웜 `list-panes`가 **7.3%** 줄었습니다. [기기별 측정값과 측정 방법](https://github.com/Ochichan/masil/pull/4)
 
-macOS arm64 환경(`2026-11-18`)에서 `masil` 코어와 [Herdr 0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5)를 1·15·50개 패널(93×39 그리드, 120×40 호스트 PTY, 약 1 MiB/s 페이싱 출력) 기준으로 교차 2라운드 측정한 결과입니다. 전체 측정 조건과 재현 방법은 [performance-2026-11-18.md](docs/public/performance-2026-11-18.md) 및 [validation.md](docs/public/validation.md)에 공개되어 있습니다.
+macOS arm64 환경(`2026-12-05`, 리비전 `9a72f9d`)에서 `masil` 코어와 [Herdr 0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5)를 1·15·50개 패널(93×39 그리드, 120×40 호스트 PTY, 약 1 MiB/s 페이싱 출력) 기준으로 교차 2라운드 측정한 결과입니다. 전체 측정 조건과 재현 방법은 [performance-2026-12-05.md](docs/public/performance-2026-12-05.md) 및 [validation.md](docs/public/validation.md)에 공개되어 있습니다.
 
 | 지표 | masil 코어 | Herdr 0.9.5 |
 | --- | --- | --- |
-| **50개 패널 유휴 서버 RSS** | **4.69–4.73 MiB** | 27.63–27.92 MiB |
-| **입력 RTT (중앙값)** | **2.44–2.47 ms** | 3.03–3.11 ms |
-| **입력 RTT (P99)** | **2.59–2.84 ms** | 3.24–3.32 ms |
-| **단일 패널 페이싱 출력 CPU** | 4.63–5.16% | 2.58–2.78% |
-| **50개 패널 페이싱 출력 CPU** | **4.32–4.84%** | 9.80–10.62% |
+| **50개 패널 유휴 서버 RSS** | **4.61–4.64 MiB** | 27.52–27.56 MiB |
+| **50개 패널 페이싱 출력 서버 RSS** | **17.53–17.75 MiB** | 77.22–77.38 MiB |
+| **입력 RTT (중앙값)** | **2.59–2.90 ms** | 3.54–4.23 ms |
+| **입력 RTT (P99)** | **3.41–3.68 ms** | 4.83–6.29 ms |
+| **단일 패널 페이싱 출력 CPU** | **1.39–1.88%** | 1.56–2.43% |
+| **50개 패널 페이싱 출력 CPU** | **0.86–1.39%** | 6.91–9.50% |
 
 > 범위는 교차 스모크 라운드의 관측값입니다. `core/`는 순수 C로 유지되어 터미널 바이트 경로에 Rust 런타임이 끼어들지 않으며, 관리 기능(`coordinator`·`Agent Desk`)은 로컬 브리지 소켓을 통해 대역 외(out-of-band)로 동작합니다.
 
@@ -439,7 +440,7 @@ masil-agent remote install-service | uninstall-service
   - [로컬 플러그인 및 AI 스킬 가이드](docs/public/plugins.md)
   - [프로바이더 지원 및 설정](docs/public/providers.md) · [실측 관측 카탈로그](docs/public/provider-observations.md)
   - [아키텍처 및 호환성 경계](docs/public/architecture.md)
-  - [검증 및 벤치마크](docs/public/validation.md) · [성능 측정 기록 (2026-11-18)](docs/public/performance-2026-11-18.md)
+  - [검증 및 벤치마크](docs/public/validation.md) · [성능 측정 기록 (2026-12-05)](docs/public/performance-2026-12-05.md)
 
 <details>
 <summary><b>기여자용 빌드 & 검증 명령어</b></summary>

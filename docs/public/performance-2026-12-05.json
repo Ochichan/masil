@@ -1,0 +1,1226 @@
+{
+  "schema_version": 1,
+  "kind": "selected_metrics_not_raw_process_logs",
+  "masil_revision": "9a72f9de26f9e90f65f42a356f1fedde34ec3fd3",
+  "terminal_raw_sha256": "8205f8001de76e99c08a421cc820ff97dc43ddd7a4a5aad23c74aa60a2e64d30",
+  "management_raw_sha256": "125c6d955f84b7fcfae9caf47945cc5dea2f8eeaf51fa9935c173fa944e0a179",
+  "terminal_scope": "Repeated terminal PTY workloads with alternating product order. No agent management, provider account, model request, or full-product comparison.",
+  "terminal_started_at_utc": "2026-12-05T00:59:14.935119+00:00",
+  "terminal_completed_at_utc": "2026-12-05T01:04:11.561550+00:00",
+  "orders": [
+    [
+      "masil",
+      "herdr"
+    ],
+    [
+      "herdr",
+      "masil"
+    ]
+  ],
+  "performance_budget_pass": null,
+  "runs": [
+    {
+      "round": 0,
+      "product": "masil",
+      "binary": {
+        "sha256": "92cbac8efa1548683c798f8361ed142da51a3728ef39ccc41294da5851a6093a",
+        "version_output": "tmux next-3.9"
+      },
+      "harness": {
+        "agent_management": "not exercised",
+        "benchmark_sha256": "ce26c7b1d49b26105da059d3770db1ceaab646e2197ca3c5cab5036fbefe732f",
+        "fixture_scope": "deterministic local PTY traffic; no provider, account, model, or network request",
+        "fixture_sha256": "78765abecae6574d8dbeb3faaaae584c9f13628d7c04742b6e2813cc076e7bab"
+      },
+      "host": {
+        "logical_cpus": 18,
+        "machine": "arm64",
+        "platform": "macOS-27.3-arm64-arm-64bit",
+        "python": "3.11.15 (main, Mar 10 2026, 18:01:34) [Clang 21.1.4 ]"
+      },
+      "methodology": {
+        "aggregate_burst_bytes": 1048576,
+        "aggregate_offered_rate_bytes_per_second": 1048576,
+        "cpu": "process CPU time delta and ps point samples; percentages are of one logical core",
+        "host_pty": {
+          "columns": 120,
+          "rows": 40
+        },
+        "idle_seconds": 5.0,
+        "input_rtt": "attached client PTY round trip to a unique marker in a pyte 0.8.2 reconstructed screen; timestamp at read before parser/log work",
+        "memory": "per-process RSS from ps; shared pages may be double-counted when summed",
+        "output_style": "scroll",
+        "pane_counts": [
+          1,
+          15,
+          50
+        ],
+        "required_inner_geometry": {
+          "active": {
+            "columns": 93,
+            "rows": 39
+          },
+          "hidden": {
+            "columns": 93,
+            "rows": 39
+          }
+        },
+        "scrollback": "product defaults; inplace workload overwrites the first row without scrolling",
+        "startup": "CLI/server readiness and fixture-child readiness are separate",
+        "startup_samples": 10,
+        "throughput": "headless PTY acceptance; offered and fixture-completed byte counts are equal by sidechannel evidence",
+        "throughput_repeats": 2,
+        "throughput_seconds": 5.0
+      },
+      "rtt": {
+        "max": 3.469875,
+        "mean": 2.14342128,
+        "median": 2.896375,
+        "min": 0.565125,
+        "p95": 3.104459,
+        "p99": 3.406709,
+        "samples": 100,
+        "stdev": 1.1285038904825648
+      },
+      "idle": [
+        {
+          "pane_count": 1,
+          "server": {
+            "average_percent_of_one_core": 0.0,
+            "cpu_seconds_delta": 0.0,
+            "rss_kib_end_sum": 4256,
+            "rss_kib_sample_max_sum": 4256
+          }
+        },
+        {
+          "pane_count": 15,
+          "server": {
+            "average_percent_of_one_core": 0.0,
+            "cpu_seconds_delta": 0.0,
+            "rss_kib_end_sum": 4416,
+            "rss_kib_sample_max_sum": 4416
+          }
+        },
+        {
+          "pane_count": 50,
+          "server": {
+            "average_percent_of_one_core": 0.0,
+            "cpu_seconds_delta": 0.0,
+            "rss_kib_end_sum": 4720,
+            "rss_kib_sample_max_sum": 4720
+          }
+        }
+      ],
+      "output": [
+        {
+          "pane_count": 1,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.018919459,
+              "server": {
+                "average_percent_of_one_core": 1.316097213578431,
+                "cpu_seconds_delta": 0.01,
+                "rss_kib_end_sum": 4768,
+                "rss_kib_sample_max_sum": 4768
+              }
+            },
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.015609333,
+              "server": {
+                "average_percent_of_one_core": 1.3185260658592248,
+                "cpu_seconds_delta": 0.01,
+                "rss_kib_end_sum": 4752,
+                "rss_kib_sample_max_sum": 4768
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.00731275,
+              "server": {
+                "average_percent_of_one_core": 1.3237877207105224,
+                "cpu_seconds_delta": 0.010000000000000002,
+                "rss_kib_end_sum": 7584,
+                "rss_kib_sample_max_sum": 7584
+              }
+            },
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.005189792,
+              "server": {
+                "average_percent_of_one_core": 0.0,
+                "cpu_seconds_delta": 0.0,
+                "rss_kib_end_sum": 7584,
+                "rss_kib_sample_max_sum": 7584
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.012111917,
+              "server": {
+                "average_percent_of_one_core": 1.32724518710311,
+                "cpu_seconds_delta": 0.010000000000000009,
+                "rss_kib_end_sum": 8720,
+                "rss_kib_sample_max_sum": 8720
+              }
+            },
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.010844667,
+              "server": {
+                "average_percent_of_one_core": 1.3155420877241224,
+                "cpu_seconds_delta": 0.010000000000000009,
+                "rss_kib_end_sum": 8560,
+                "rss_kib_sample_max_sum": 8560
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 1,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000734083,
+              "server": {
+                "average_percent_of_one_core": 1.390295265477547,
+                "cpu_seconds_delta": 0.08,
+                "rss_kib_end_sum": 4800,
+                "rss_kib_sample_max_sum": 4800
+              }
+            },
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000760792,
+              "server": {
+                "average_percent_of_one_core": 1.5404289427087845,
+                "cpu_seconds_delta": 0.09,
+                "rss_kib_end_sum": 4816,
+                "rss_kib_sample_max_sum": 4816
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.003866208,
+              "server": {
+                "average_percent_of_one_core": 0.856543918905592,
+                "cpu_seconds_delta": 0.049999999999999996,
+                "rss_kib_end_sum": 11360,
+                "rss_kib_sample_max_sum": 11424
+              }
+            },
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.004319917,
+              "server": {
+                "average_percent_of_one_core": 1.5499341643935718,
+                "cpu_seconds_delta": 0.09,
+                "rss_kib_end_sum": 11424,
+                "rss_kib_sample_max_sum": 11424
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.002183917,
+              "server": {
+                "average_percent_of_one_core": 0.8564093241071981,
+                "cpu_seconds_delta": 0.04999999999999999,
+                "rss_kib_end_sum": 18016,
+                "rss_kib_sample_max_sum": 18016
+              }
+            },
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.001160958,
+              "server": {
+                "average_percent_of_one_core": 1.2122630101581264,
+                "cpu_seconds_delta": 0.06999999999999998,
+                "rss_kib_end_sum": 17952,
+                "rss_kib_sample_max_sum": 17952
+              }
+            }
+          ]
+        }
+      ],
+      "geometry_matched": true
+    },
+    {
+      "round": 0,
+      "product": "herdr",
+      "binary": {
+        "sha256": "fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2",
+        "version_output": "herdr 0.9.5",
+        "version": "0.9.5",
+        "api_protocol": 22
+      },
+      "harness": {
+        "agent_management": "not exercised",
+        "benchmark_sha256": "ce26c7b1d49b26105da059d3770db1ceaab646e2197ca3c5cab5036fbefe732f",
+        "fixture_scope": "deterministic local PTY traffic; no provider, account, model, or network request",
+        "fixture_sha256": "78765abecae6574d8dbeb3faaaae584c9f13628d7c04742b6e2813cc076e7bab"
+      },
+      "host": {
+        "logical_cpus": 18,
+        "machine": "arm64",
+        "platform": "macOS-27.3-arm64-arm-64bit",
+        "python": "3.11.15 (main, Mar 10 2026, 18:01:34) [Clang 21.1.4 ]"
+      },
+      "methodology": {
+        "aggregate_burst_bytes": 1048576,
+        "aggregate_offered_rate_bytes_per_second": 1048576,
+        "cpu": "process CPU time delta and ps point samples; percentages are of one logical core",
+        "host_pty": {
+          "columns": 120,
+          "rows": 40
+        },
+        "idle_seconds": 5.0,
+        "input_rtt": "attached client PTY round trip to a unique marker in a pyte 0.8.2 reconstructed screen; timestamp at read before parser/log work",
+        "memory": "per-process RSS from ps; shared pages may be double-counted when summed",
+        "output_style": "scroll",
+        "pane_counts": [
+          1,
+          15,
+          50
+        ],
+        "required_inner_geometry": {
+          "active": {
+            "columns": 93,
+            "rows": 39
+          },
+          "hidden": {
+            "columns": 93,
+            "rows": 39
+          }
+        },
+        "scrollback": "product defaults; inplace workload overwrites the first row without scrolling",
+        "startup": "CLI/server readiness and fixture-child readiness are separate",
+        "startup_samples": 10,
+        "throughput": "headless PTY acceptance; offered and fixture-completed byte counts are equal by sidechannel evidence",
+        "throughput_repeats": 2,
+        "throughput_seconds": 5.0
+      },
+      "rtt": {
+        "max": 4.897375,
+        "mean": 2.66255713,
+        "median": 3.5393965,
+        "min": 0.540958,
+        "p95": 4.049083,
+        "p99": 4.8295,
+        "samples": 100,
+        "stdev": 1.5014643168366575
+      },
+      "idle": [
+        {
+          "pane_count": 1,
+          "server": {
+            "average_percent_of_one_core": 0.19592938416351569,
+            "cpu_seconds_delta": 0.009999999999999998,
+            "rss_kib_end_sum": 20288,
+            "rss_kib_sample_max_sum": 20288
+          }
+        },
+        {
+          "pane_count": 15,
+          "server": {
+            "average_percent_of_one_core": 0.3925903062294924,
+            "cpu_seconds_delta": 0.01999999999999999,
+            "rss_kib_end_sum": 22512,
+            "rss_kib_sample_max_sum": 22512
+          }
+        },
+        {
+          "pane_count": 50,
+          "server": {
+            "average_percent_of_one_core": 1.7760208327240026,
+            "cpu_seconds_delta": 0.08999999999999997,
+            "rss_kib_end_sum": 28224,
+            "rss_kib_sample_max_sum": 28224
+          }
+        }
+      ],
+      "output": [
+        {
+          "pane_count": 1,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.011838083,
+              "server": {
+                "average_percent_of_one_core": 1.164147290695063,
+                "cpu_seconds_delta": 0.010000000000000002,
+                "rss_kib_end_sum": 29936,
+                "rss_kib_sample_max_sum": 29936
+              }
+            },
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.007575583,
+              "server": {
+                "average_percent_of_one_core": 2.5582903809038364,
+                "cpu_seconds_delta": 0.020000000000000004,
+                "rss_kib_end_sum": 29568,
+                "rss_kib_sample_max_sum": 29568
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.011065125,
+              "server": {
+                "average_percent_of_one_core": 7.8469568765603555,
+                "cpu_seconds_delta": 0.06000000000000001,
+                "rss_kib_end_sum": 32000,
+                "rss_kib_sample_max_sum": 32000
+              }
+            },
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.011719875,
+              "server": {
+                "average_percent_of_one_core": 9.267319130079061,
+                "cpu_seconds_delta": 0.06999999999999999,
+                "rss_kib_end_sum": 32192,
+                "rss_kib_sample_max_sum": 32192
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.012484958,
+              "server": {
+                "average_percent_of_one_core": 9.26048929966937,
+                "cpu_seconds_delta": 0.07,
+                "rss_kib_end_sum": 35600,
+                "rss_kib_sample_max_sum": 35600
+              }
+            },
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.010432166,
+              "server": {
+                "average_percent_of_one_core": 8.978383891776295,
+                "cpu_seconds_delta": 0.06999999999999998,
+                "rss_kib_end_sum": 35776,
+                "rss_kib_sample_max_sum": 35776
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 1,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000931708,
+              "server": {
+                "average_percent_of_one_core": 1.8916320539204179,
+                "cpu_seconds_delta": 0.11000000000000001,
+                "rss_kib_end_sum": 29968,
+                "rss_kib_sample_max_sum": 29968
+              }
+            },
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000254583,
+              "server": {
+                "average_percent_of_one_core": 1.5620679116758815,
+                "cpu_seconds_delta": 0.09,
+                "rss_kib_end_sum": 30080,
+                "rss_kib_sample_max_sum": 30080
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.004909,
+              "server": {
+                "average_percent_of_one_core": 3.121693836278414,
+                "cpu_seconds_delta": 0.18,
+                "rss_kib_end_sum": 74208,
+                "rss_kib_sample_max_sum": 74208
+              }
+            },
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.004840667,
+              "server": {
+                "average_percent_of_one_core": 2.747187672301601,
+                "cpu_seconds_delta": 0.15999999999999998,
+                "rss_kib_end_sum": 74224,
+                "rss_kib_sample_max_sum": 74224
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.000440167,
+              "server": {
+                "average_percent_of_one_core": 6.909681011552017,
+                "cpu_seconds_delta": 0.4,
+                "rss_kib_end_sum": 79120,
+                "rss_kib_sample_max_sum": 79120
+              }
+            },
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.000949583,
+              "server": {
+                "average_percent_of_one_core": 7.02206979486321,
+                "cpu_seconds_delta": 0.41000000000000003,
+                "rss_kib_end_sum": 79232,
+                "rss_kib_sample_max_sum": 79232
+              }
+            }
+          ]
+        }
+      ],
+      "geometry_matched": true
+    },
+    {
+      "round": 1,
+      "product": "herdr",
+      "binary": {
+        "sha256": "fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2",
+        "version_output": "herdr 0.9.5",
+        "version": "0.9.5",
+        "api_protocol": 22
+      },
+      "harness": {
+        "agent_management": "not exercised",
+        "benchmark_sha256": "ce26c7b1d49b26105da059d3770db1ceaab646e2197ca3c5cab5036fbefe732f",
+        "fixture_scope": "deterministic local PTY traffic; no provider, account, model, or network request",
+        "fixture_sha256": "78765abecae6574d8dbeb3faaaae584c9f13628d7c04742b6e2813cc076e7bab"
+      },
+      "host": {
+        "logical_cpus": 18,
+        "machine": "arm64",
+        "platform": "macOS-27.3-arm64-arm-64bit",
+        "python": "3.11.15 (main, Mar 10 2026, 18:01:34) [Clang 21.1.4 ]"
+      },
+      "methodology": {
+        "aggregate_burst_bytes": 1048576,
+        "aggregate_offered_rate_bytes_per_second": 1048576,
+        "cpu": "process CPU time delta and ps point samples; percentages are of one logical core",
+        "host_pty": {
+          "columns": 120,
+          "rows": 40
+        },
+        "idle_seconds": 5.0,
+        "input_rtt": "attached client PTY round trip to a unique marker in a pyte 0.8.2 reconstructed screen; timestamp at read before parser/log work",
+        "memory": "per-process RSS from ps; shared pages may be double-counted when summed",
+        "output_style": "scroll",
+        "pane_counts": [
+          1,
+          15,
+          50
+        ],
+        "required_inner_geometry": {
+          "active": {
+            "columns": 93,
+            "rows": 39
+          },
+          "hidden": {
+            "columns": 93,
+            "rows": 39
+          }
+        },
+        "scrollback": "product defaults; inplace workload overwrites the first row without scrolling",
+        "startup": "CLI/server readiness and fixture-child readiness are separate",
+        "startup_samples": 10,
+        "throughput": "headless PTY acceptance; offered and fixture-completed byte counts are equal by sidechannel evidence",
+        "throughput_repeats": 2,
+        "throughput_seconds": 5.0
+      },
+      "rtt": {
+        "max": 7.062417,
+        "mean": 3.37132917,
+        "median": 4.225167,
+        "min": 0.575042,
+        "p95": 5.628458,
+        "p99": 6.289125,
+        "samples": 100,
+        "stdev": 2.042602766726336
+      },
+      "idle": [
+        {
+          "pane_count": 1,
+          "server": {
+            "average_percent_of_one_core": 0.0,
+            "cpu_seconds_delta": 0.0,
+            "rss_kib_end_sum": 20352,
+            "rss_kib_sample_max_sum": 20336
+          }
+        },
+        {
+          "pane_count": 15,
+          "server": {
+            "average_percent_of_one_core": 0.3940425980242676,
+            "cpu_seconds_delta": 0.020000000000000004,
+            "rss_kib_end_sum": 22944,
+            "rss_kib_sample_max_sum": 22944
+          }
+        },
+        {
+          "pane_count": 50,
+          "server": {
+            "average_percent_of_one_core": 0.9934870138737438,
+            "cpu_seconds_delta": 0.04999999999999999,
+            "rss_kib_end_sum": 28176,
+            "rss_kib_sample_max_sum": 28176
+          }
+        }
+      ],
+      "output": [
+        {
+          "pane_count": 1,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.008234792,
+              "server": {
+                "average_percent_of_one_core": 1.2698469797196508,
+                "cpu_seconds_delta": 0.010000000000000002,
+                "rss_kib_end_sum": 30064,
+                "rss_kib_sample_max_sum": 30064
+              }
+            },
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.007928916,
+              "server": {
+                "average_percent_of_one_core": 1.3283278998020673,
+                "cpu_seconds_delta": 0.010000000000000002,
+                "rss_kib_end_sum": 29696,
+                "rss_kib_sample_max_sum": 29696
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.010328709,
+              "server": {
+                "average_percent_of_one_core": 7.924000478220059,
+                "cpu_seconds_delta": 0.06,
+                "rss_kib_end_sum": 32288,
+                "rss_kib_sample_max_sum": 32288
+              }
+            },
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.010963583,
+              "server": {
+                "average_percent_of_one_core": 7.870622704001516,
+                "cpu_seconds_delta": 0.06000000000000001,
+                "rss_kib_end_sum": 31952,
+                "rss_kib_sample_max_sum": 31952
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.011799209,
+              "server": {
+                "average_percent_of_one_core": 9.17553201983047,
+                "cpu_seconds_delta": 0.07,
+                "rss_kib_end_sum": 35760,
+                "rss_kib_sample_max_sum": 35760
+              }
+            },
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.012181667,
+              "server": {
+                "average_percent_of_one_core": 10.538441930870453,
+                "cpu_seconds_delta": 0.07999999999999996,
+                "rss_kib_end_sum": 35984,
+                "rss_kib_sample_max_sum": 35984
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 1,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000756125,
+              "server": {
+                "average_percent_of_one_core": 2.083388944626445,
+                "cpu_seconds_delta": 0.12,
+                "rss_kib_end_sum": 30160,
+                "rss_kib_sample_max_sum": 30160
+              }
+            },
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000751042,
+              "server": {
+                "average_percent_of_one_core": 2.4282018472308726,
+                "cpu_seconds_delta": 0.14,
+                "rss_kib_end_sum": 30048,
+                "rss_kib_sample_max_sum": 30048
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.004773083,
+              "server": {
+                "average_percent_of_one_core": 3.9858812861735005,
+                "cpu_seconds_delta": 0.22999999999999998,
+                "rss_kib_end_sum": 74304,
+                "rss_kib_sample_max_sum": 74304
+              }
+            },
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.005035625,
+              "server": {
+                "average_percent_of_one_core": 3.9576682640310756,
+                "cpu_seconds_delta": 0.23,
+                "rss_kib_end_sum": 74672,
+                "rss_kib_sample_max_sum": 74656
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.004370542,
+              "server": {
+                "average_percent_of_one_core": 9.49552204957532,
+                "cpu_seconds_delta": 0.5499999999999999,
+                "rss_kib_end_sum": 79152,
+                "rss_kib_sample_max_sum": 79152
+              }
+            },
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.001376208,
+              "server": {
+                "average_percent_of_one_core": 8.434339994051,
+                "cpu_seconds_delta": 0.49,
+                "rss_kib_end_sum": 79072,
+                "rss_kib_sample_max_sum": 79072
+              }
+            }
+          ]
+        }
+      ],
+      "geometry_matched": true
+    },
+    {
+      "round": 1,
+      "product": "masil",
+      "binary": {
+        "sha256": "92cbac8efa1548683c798f8361ed142da51a3728ef39ccc41294da5851a6093a",
+        "version_output": "tmux next-3.9"
+      },
+      "harness": {
+        "agent_management": "not exercised",
+        "benchmark_sha256": "ce26c7b1d49b26105da059d3770db1ceaab646e2197ca3c5cab5036fbefe732f",
+        "fixture_scope": "deterministic local PTY traffic; no provider, account, model, or network request",
+        "fixture_sha256": "78765abecae6574d8dbeb3faaaae584c9f13628d7c04742b6e2813cc076e7bab"
+      },
+      "host": {
+        "logical_cpus": 18,
+        "machine": "arm64",
+        "platform": "macOS-27.3-arm64-arm-64bit",
+        "python": "3.11.15 (main, Mar 10 2026, 18:01:34) [Clang 21.1.4 ]"
+      },
+      "methodology": {
+        "aggregate_burst_bytes": 1048576,
+        "aggregate_offered_rate_bytes_per_second": 1048576,
+        "cpu": "process CPU time delta and ps point samples; percentages are of one logical core",
+        "host_pty": {
+          "columns": 120,
+          "rows": 40
+        },
+        "idle_seconds": 5.0,
+        "input_rtt": "attached client PTY round trip to a unique marker in a pyte 0.8.2 reconstructed screen; timestamp at read before parser/log work",
+        "memory": "per-process RSS from ps; shared pages may be double-counted when summed",
+        "output_style": "scroll",
+        "pane_counts": [
+          1,
+          15,
+          50
+        ],
+        "required_inner_geometry": {
+          "active": {
+            "columns": 93,
+            "rows": 39
+          },
+          "hidden": {
+            "columns": 93,
+            "rows": 39
+          }
+        },
+        "scrollback": "product defaults; inplace workload overwrites the first row without scrolling",
+        "startup": "CLI/server readiness and fixture-child readiness are separate",
+        "startup_samples": 10,
+        "throughput": "headless PTY acceptance; offered and fixture-completed byte counts are equal by sidechannel evidence",
+        "throughput_repeats": 2,
+        "throughput_seconds": 5.0
+      },
+      "rtt": {
+        "max": 3.988,
+        "mean": 2.0453733499999998,
+        "median": 2.592542,
+        "min": 0.547208,
+        "p95": 3.184417,
+        "p99": 3.676417,
+        "samples": 100,
+        "stdev": 0.9778497663047995
+      },
+      "idle": [
+        {
+          "pane_count": 1,
+          "server": {
+            "average_percent_of_one_core": 0.0,
+            "cpu_seconds_delta": 0.0,
+            "rss_kib_end_sum": 4304,
+            "rss_kib_sample_max_sum": 4304
+          }
+        },
+        {
+          "pane_count": 15,
+          "server": {
+            "average_percent_of_one_core": 0.0,
+            "cpu_seconds_delta": 0.0,
+            "rss_kib_end_sum": 4448,
+            "rss_kib_sample_max_sum": 4448
+          }
+        },
+        {
+          "pane_count": 50,
+          "server": {
+            "average_percent_of_one_core": 0.0,
+            "cpu_seconds_delta": 0.0,
+            "rss_kib_end_sum": 4752,
+            "rss_kib_sample_max_sum": 4752
+          }
+        }
+      ],
+      "output": [
+        {
+          "pane_count": 1,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.007279292,
+              "server": {
+                "average_percent_of_one_core": 1.3164492139407833,
+                "cpu_seconds_delta": 0.01,
+                "rss_kib_end_sum": 4784,
+                "rss_kib_sample_max_sum": 4784
+              }
+            },
+            {
+              "offered_bytes": 1048576,
+              "completed_bytes": 1048576,
+              "fixture_write_seconds": 0.015660417,
+              "server": {
+                "average_percent_of_one_core": 2.581597577593996,
+                "cpu_seconds_delta": 0.02,
+                "rss_kib_end_sum": 4768,
+                "rss_kib_sample_max_sum": 4768
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.005264916,
+              "server": {
+                "average_percent_of_one_core": 0.0,
+                "cpu_seconds_delta": 0.0,
+                "rss_kib_end_sum": 7488,
+                "rss_kib_sample_max_sum": 7488
+              }
+            },
+            {
+              "offered_bytes": 1048575,
+              "completed_bytes": 1048575,
+              "fixture_write_seconds": 0.0054935,
+              "server": {
+                "average_percent_of_one_core": 0.0,
+                "cpu_seconds_delta": 0.0,
+                "rss_kib_end_sum": 7344,
+                "rss_kib_sample_max_sum": 7344
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "burst",
+          "repeats": [
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.008068,
+              "server": {
+                "average_percent_of_one_core": 0.0,
+                "cpu_seconds_delta": 0.0,
+                "rss_kib_end_sum": 8576,
+                "rss_kib_sample_max_sum": 8576
+              }
+            },
+            {
+              "offered_bytes": 1048550,
+              "completed_bytes": 1048550,
+              "fixture_write_seconds": 0.008086542,
+              "server": {
+                "average_percent_of_one_core": 0.0,
+                "cpu_seconds_delta": 0.0,
+                "rss_kib_end_sum": 8544,
+                "rss_kib_sample_max_sum": 8544
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 1,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000743666,
+              "server": {
+                "average_percent_of_one_core": 1.5496198722361803,
+                "cpu_seconds_delta": 0.09,
+                "rss_kib_end_sum": 4800,
+                "rss_kib_sample_max_sum": 4816
+              }
+            },
+            {
+              "offered_bytes": 5242880,
+              "completed_bytes": 5242880,
+              "fixture_write_seconds": 5.000595458,
+              "server": {
+                "average_percent_of_one_core": 1.8815666947051501,
+                "cpu_seconds_delta": 0.11,
+                "rss_kib_end_sum": 4784,
+                "rss_kib_sample_max_sum": 4784
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 15,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.004250292,
+              "server": {
+                "average_percent_of_one_core": 1.7199920583220785,
+                "cpu_seconds_delta": 0.1,
+                "rss_kib_end_sum": 11424,
+                "rss_kib_sample_max_sum": 11424
+              }
+            },
+            {
+              "offered_bytes": 5242875,
+              "completed_bytes": 5242875,
+              "fixture_write_seconds": 5.004619917,
+              "server": {
+                "average_percent_of_one_core": 0.8566353985214157,
+                "cpu_seconds_delta": 0.049999999999999996,
+                "rss_kib_end_sum": 11408,
+                "rss_kib_sample_max_sum": 11408
+              }
+            }
+          ]
+        },
+        {
+          "pane_count": 50,
+          "pattern": "paced",
+          "repeats": [
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.00109925,
+              "server": {
+                "average_percent_of_one_core": 1.3870949868765754,
+                "cpu_seconds_delta": 0.07999999999999999,
+                "rss_kib_end_sum": 18176,
+                "rss_kib_sample_max_sum": 18176
+              }
+            },
+            {
+              "offered_bytes": 5242750,
+              "completed_bytes": 5242750,
+              "fixture_write_seconds": 5.001141666,
+              "server": {
+                "average_percent_of_one_core": 1.030340353570735,
+                "cpu_seconds_delta": 0.06,
+                "rss_kib_end_sum": 17968,
+                "rss_kib_sample_max_sum": 17968
+              }
+            }
+          ]
+        }
+      ],
+      "geometry_matched": true
+    }
+  ],
+  "management": {
+    "schema_version": 1,
+    "status": "measured",
+    "scope": "masil only: synthetic provider, custom detection rules, inbox, coordinator, full-screen desk and list; no native provider, model calls, SSH or Herdr comparison",
+    "started_at_utc": "2026-12-05T01:04:11.647817+00:00",
+    "binary_sha256": {
+      "masil": "92cbac8efa1548683c798f8361ed142da51a3728ef39ccc41294da5851a6093a",
+      "masil-agent": "d6b0a49bb3ab9509d17cfb13068264a920bff2e6ffdc52d96ad9daaa1e31a7a2"
+    },
+    "harness_sha256": "970d7f31debd9d4212aadcc7583868dd494e850c241880128505d1a573fd210e",
+    "fixture_sha256": "d5ef7cb866ae138693158d9be074f94a1efafc86c28484071a7a4fde316679c6",
+    "fixture_setup_sha256": "5f72c5276821495a40118b803a866a5699239343cf51230d3b2f7b342f57147d",
+    "parameters": {
+      "counts": [
+        1,
+        15,
+        50
+      ],
+      "seconds": 5.0,
+      "samples": 10
+    },
+    "measurements": [
+      {
+        "agents": 1,
+        "status": "measured",
+        "list_ms": [
+          4.192958998828544,
+          4.457999999431195,
+          4.4003749990224605,
+          3.891166999892448,
+          4.212208999888389,
+          4.381999999168329,
+          4.089666999789188,
+          4.08791699919675,
+          3.87458300065191,
+          3.9349590006168
+        ],
+        "list_median_ms": 4.141312999308866,
+        "wall_seconds": 5.026539249998677,
+        "roles": {
+          "core": {
+            "rss_kib_end": 6000,
+            "rss_kib_sample_peak": 6032,
+            "cpu_seconds": 0.0,
+            "percent_of_one_core": 0.0
+          },
+          "coordinator": {
+            "rss_kib_end": 10512,
+            "rss_kib_sample_peak": 10512,
+            "cpu_seconds": 0.0,
+            "percent_of_one_core": 0.0
+          },
+          "desk": {
+            "rss_kib_end": 10672,
+            "rss_kib_sample_peak": 10672,
+            "cpu_seconds": 0.010000000000000002,
+            "percent_of_one_core": 0.1989440349043854
+          }
+        },
+        "desk_output_bytes": 0
+      },
+      {
+        "agents": 15,
+        "status": "measured",
+        "list_ms": [
+          4.814832998818019,
+          5.295458999171387,
+          4.6018339999136515,
+          4.732916000648402,
+          5.205542000112473,
+          5.431499999758671,
+          4.944833000990911,
+          5.2230830006010365,
+          5.191000000195345,
+          5.152917001396418
+        ],
+        "list_median_ms": 5.171958500795881,
+        "wall_seconds": 5.0269932499995775,
+        "roles": {
+          "core": {
+            "rss_kib_end": 6496,
+            "rss_kib_sample_peak": 6512,
+            "cpu_seconds": 0.0,
+            "percent_of_one_core": 0.0
+          },
+          "coordinator": {
+            "rss_kib_end": 12096,
+            "rss_kib_sample_peak": 12096,
+            "cpu_seconds": 0.0,
+            "percent_of_one_core": 0.0
+          },
+          "desk": {
+            "rss_kib_end": 11280,
+            "rss_kib_sample_peak": 11280,
+            "cpu_seconds": 0.02,
+            "percent_of_one_core": 0.39785213556834753
+          }
+        },
+        "desk_output_bytes": 0
+      },
+      {
+        "agents": 50,
+        "status": "measured",
+        "list_ms": [
+          7.234249998873565,
+          8.031416999074281,
+          7.795583000188344,
+          7.472208000763203,
+          7.658542001081514,
+          7.3979169992526295,
+          7.6687909986503655,
+          7.529832999352948,
+          7.593500000439235,
+          7.531582999945385
+        ],
+        "list_median_ms": 7.56254150019231,
+        "wall_seconds": 5.034142999998949,
+        "roles": {
+          "core": {
+            "rss_kib_end": 7360,
+            "rss_kib_sample_peak": 7360,
+            "cpu_seconds": 0.020000000000000018,
+            "percent_of_one_core": 0.3972870854086623
+          },
+          "coordinator": {
+            "rss_kib_end": 15840,
+            "rss_kib_sample_peak": 15840,
+            "cpu_seconds": 0.009999999999999898,
+            "percent_of_one_core": 0.19864354270432896
+          },
+          "desk": {
+            "rss_kib_end": 12432,
+            "rss_kib_sample_peak": 12432,
+            "cpu_seconds": 0.020000000000000004,
+            "percent_of_one_core": 0.397287085408662
+          }
+        },
+        "desk_output_bytes": 0
+      }
+    ],
+    "performance_budget_pass": null,
+    "completed_at_utc": "2026-12-05T01:04:41.295147+00:00"
+  }
+}
