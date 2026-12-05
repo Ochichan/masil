@@ -164,7 +164,7 @@ THIRD-PARTY-LICENSES.txt holds the licences of the Rust crates in masil-agent.
 macOS (arm64 / x86_64): macOS 15 or newer with Homebrew (/opt/homebrew or /usr/local):
   brew install libevent ncurses utf8proc jemalloc
 Linux (x86_64 / arm64): Ubuntu 24.04 (glibc 2.39), with these runtime packages:
-  sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3 libjemalloc2
+  sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3
 Other distributions/library versions can install via Homebrew, Nix (`nix run github:Ochichan/masil`),
 AUR (`yay -S masil`), or `./install.sh --build`.
 

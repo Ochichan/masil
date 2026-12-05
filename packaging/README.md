@@ -16,13 +16,13 @@ the Homebrew tap and AUR package in sync automatically.
 > **Why no Windows / Scoop channel?**
 > `masil`'s terminal multiplexer core (`core/`) is a POSIX C fork of `tmux` requiring
 > Unix PTYs, Unix domain sockets, and POSIX C libraries (`libevent`, `ncurses`,
-> `utf8proc`, `jemalloc`). Windows is not supported as a masil host.
+> `utf8proc`, and `jemalloc` on macOS). Windows is not supported as a masil host.
 
 > **Why Homebrew and AUR build from the release source archive?**
 > `bin/masil` dynamically links `libevent`, `ncurses` (with separate `libtinfo` on
-> Debian/Ubuntu vs combined `libncursesw` on Arch), `utf8proc`, and `jemalloc`. Building
-> from the attested `masil-vX.Y.Z-source.tar.gz` guarantees exact ABI linkage on every
-> macOS version (arm64/x86_64), Linuxbrew, and Arch Linux (`x86_64`/`aarch64`).
+> Debian/Ubuntu vs combined `libncursesw` on Arch), `utf8proc`, and `jemalloc` on macOS.
+> Building from the attested `masil-vX.Y.Z-source.tar.gz` guarantees exact ABI linkage on
+> every macOS version (arm64/x86_64), Linuxbrew, and Arch Linux (`x86_64`/`aarch64`).
 > Prebuilt binary tarballs are shipped on GitHub Releases for all 4 Unix targets
 > (`macos-arm64`, `macos-x86_64`, `linux-x86_64`, `linux-arm64`) and consumed by
 > `install.sh`.

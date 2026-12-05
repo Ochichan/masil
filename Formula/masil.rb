@@ -11,10 +11,13 @@ class Masil < Formula
   depends_on "pkgconf" => :build
   depends_on "python@3.13" => :build
   depends_on "rust" => :build
-  depends_on "jemalloc"
   depends_on "libevent"
   depends_on "ncurses"
   depends_on "utf8proc"
+
+  on_macos do
+    depends_on "jemalloc"
+  end
 
   on_linux do
     depends_on "bison" => :build
@@ -25,7 +28,9 @@ class Masil < Formula
   end
 
   def install
-    %w[libevent ncurses utf8proc jemalloc].each do |dependency|
+    dependencies = %w[libevent ncurses utf8proc]
+    dependencies << "jemalloc" if OS.mac?
+    dependencies.each do |dependency|
       ENV.prepend_path "PKG_CONFIG_PATH", formula_opt_lib(dependency)/"pkgconfig"
     end
     ENV.prepend_path "ACLOCAL_PATH", formula_opt_prefix("pkgconf")/"share/aclocal"

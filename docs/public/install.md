@@ -27,8 +27,8 @@ brew upgrade Ochichan/tap/masil              # or: brew upgrade --fetch-HEAD Och
 masil-agent doctor
 ```
 
-Homebrew compiles `masil` against the exact `libevent`, `ncurses`, `utf8proc`, and
-`jemalloc` libraries installed on your machine.
+Homebrew compiles `masil` against the exact `libevent`, `ncurses`, and `utf8proc`
+libraries installed on your machine, plus `jemalloc` on macOS.
 
 ## Nix flake (Linux / macOS)
 
@@ -57,7 +57,7 @@ yay -S masil
 ```
 
 The `PKGBUILD` builds from the release source archive against Arch's native `libevent`,
-`ncurses`, `libutf8proc`, and `jemalloc`.
+`ncurses`, and `libutf8proc`.
 
 ## Direct installer (`install.sh`)
 
@@ -81,9 +81,9 @@ SHA-256 digest before extracting anything.
 
 Use Python 3.12 or newer, Rust with edition 2024 support, a C compiler, make,
 pkg-config, autoconf, automake and m4. CI uses Rust 1.96.0 and Python 3.13.
-Install libevent, ncurses, utf8proc and jemalloc development libraries. On
-Debian/Ubuntu the package names are `libevent-dev`, `libncurses-dev`,
-`libutf8proc-dev` and `libjemalloc-dev`; the build also needs bison.
+Install libevent, ncurses, and utf8proc development libraries, plus jemalloc on
+macOS. On Debian/Ubuntu the package names are `libevent-dev`, `libncurses-dev`,
+and `libutf8proc-dev`; the build also needs bison.
 
 ```sh
 make all
