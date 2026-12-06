@@ -1211,6 +1211,19 @@ fn open_connection(path: &Path, mode: OpenFlags, busy: Duration) -> Result<Conne
     Ok(conn)
 }
 
+/// Run a query that must return exactly one row.
+fn query_one<T, P>(
+    conn: &Connection,
+    query: &str,
+    params: P,
+    map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<T, String>
+where
+    P: rusqlite::Params,
+{
+    conn.query_row(query, params, map).map_err(sql)
+}
+
 /// Run a query expected to return at most one row.
 fn query_opt<T, P>(
     conn: &Connection,
@@ -1357,14 +1370,14 @@ fn apply_features(
 
 /// Bytes in pages that hold data; freed pages stay in the file.
 fn live_bytes(conn: &Connection) -> Result<i64, String> {
-    conn.query_row(
+    query_one(
+        &conn,
         "SELECT ((SELECT page_count FROM pragma_page_count())
                  - (SELECT freelist_count FROM pragma_freelist_count()))
                 * (SELECT page_size FROM pragma_page_size())",
         [],
         |row| row.get(0),
     )
-    .map_err(sql)
 }
 
 impl Store {
@@ -1435,14 +1448,12 @@ impl Store {
         }
         // A count, not records: a store no writer of this version opened
         // yet lacks later columns.
-        let unresolved: i64 = store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM operations WHERE state IN (?1, ?2)",
-                [DISPATCHING, UNKNOWN],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let unresolved: i64 = query_one(
+            &store.conn,
+            "SELECT COUNT(*) FROM operations WHERE state IN (?1, ?2)",
+            [DISPATCHING, UNKNOWN],
+            |row| row.get(0),
+        )?;
         status["unresolved"] = json!(unresolved);
         Ok(Some(status))
     }
@@ -1576,9 +1587,7 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE,
             Duration::from_secs(2),
         )?;
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
-            .map_err(sql)?;
+        let mode: String = query_one(&conn, "PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(format!(
                 "store_unsupported: operation store journal mode is {mode}"
@@ -1602,8 +1611,7 @@ impl Store {
     }
 
     fn user_version(conn: &Connection) -> Result<i64, String> {
-        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(sql)
+        query_one(&conn, "PRAGMA user_version", [], |row| row.get(0))
     }
 
     fn migrate(&mut self) -> Result<(), String> {
@@ -1672,10 +1680,12 @@ impl Store {
     }
 
     fn meta_i64(conn: &Connection, name: &str) -> Result<i64, String> {
-        conn.query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
-            row.get(0)
-        })
-        .map_err(sql)
+        query_one(
+            &conn,
+            "SELECT value FROM meta WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
     }
 
     /// Run inside every write transaction, so a long-lived connection
@@ -1695,12 +1705,12 @@ impl Store {
 
     fn next_seq(tx: &Connection) -> Result<i64, String> {
         Self::check_reader_in(tx)?;
-        tx.query_row(
+        query_one(
+            &tx,
             "UPDATE meta SET value = value + 1 WHERE name = 'store_seq' RETURNING value",
             [],
             |row| row.get(0),
         )
-        .map_err(sql)
     }
 
     fn append(
@@ -2306,12 +2316,12 @@ impl Store {
 
     /// Whole and compacted records.
     fn counts_in(conn: &Connection) -> Result<(i64, i64), String> {
-        conn.query_row(
+        query_one(
+            &conn,
             "SELECT COUNT(*) - COUNT(compacted_ms), COUNT(compacted_ms) FROM operations",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql)
     }
 
     fn prompt_records_in(conn: &Connection, run: &str) -> Result<Vec<Record>, String> {
@@ -2337,13 +2347,13 @@ impl Store {
     }
 
     fn prompt_unresolved_in(conn: &Connection, run: &str) -> Result<bool, String> {
-        conn.query_row(
+        query_one(
+            &conn,
             "SELECT EXISTS (SELECT 1 FROM operations
               WHERE namespace = ?1 AND action = 'prompt' AND state IN (?2, ?3))",
             params![format!("run:{run}"), DISPATCHING, UNKNOWN],
             |row| row.get(0),
         )
-        .map_err(sql)
     }
 
     fn prompt_next_in(conn: &Connection, run: &str) -> Result<u64, String> {
@@ -2700,13 +2710,12 @@ impl Store {
             return Err("operation receipt changed concurrently; query it again".into());
         }
         Self::append(&tx, ticket.op, stage, source, evidence, now)?;
-        let key: String = tx
-            .query_row(
-                "SELECT key FROM operations WHERE id = ?1",
-                [ticket.op],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let key: String = query_one(
+            &tx,
+            "SELECT key FROM operations WHERE id = ?1",
+            [ticket.op],
+            |row| row.get(0),
+        )?;
         let record = Self::record_in(&tx, &key)?.ok_or("operation disappeared")?;
         tx.commit().map_err(sql)?;
         Ok(record)
@@ -2838,11 +2847,12 @@ impl Store {
             return Err("operation receipt changed concurrently; query it again".into());
         }
         Self::append(&tx, op, state, source, evidence, now)?;
-        let key: String = tx
-            .query_row("SELECT key FROM operations WHERE id = ?1", [op], |row| {
-                row.get(0)
-            })
-            .map_err(sql)?;
+        let key: String = query_one(
+            &tx,
+            "SELECT key FROM operations WHERE id = ?1",
+            [op],
+            |row| row.get(0),
+        )?;
         let record = Self::record_in(&tx, &key)?.ok_or("operation disappeared")?;
         if state == UNKNOWN {
             // An unknown outcome needs a person; the inbox records each
@@ -2958,27 +2968,23 @@ impl Store {
     /// the checks are spaced out (`PRUNE_EVERY_MS`, `PRUNE_PRESSED_MS`)
     /// instead of running a prune on every store open.
     pub fn needs_prune(&self, now: u64) -> Result<bool, String> {
-        let pruned: i64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE((SELECT value FROM meta WHERE name = 'pruned_ms'), 0)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let pruned: i64 = query_one(
+            &self.conn,
+            "SELECT COALESCE((SELECT value FROM meta WHERE name = 'pruned_ms'), 0)",
+            [],
+            |row| row.get(0),
+        )?;
         // A prune recorded in the future (the clock went back) is stale.
         let pruned = pruned.max(0) as u64;
         let since = if pruned > now { u64::MAX } else { now - pruned };
         let (count, compacted) = Self::counts_in(&self.conn)?;
-        let old: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM operations WHERE state != ?1 AND updated_ms < ?2
+        let old: bool = query_one(
+            &self.conn,
+            "SELECT EXISTS (SELECT 1 FROM operations WHERE state != ?1 AND updated_ms < ?2
                    AND compacted_ms IS NULL)",
-                params![DISPATCHING, now.saturating_sub(RETENTION_MS) as i64],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+            params![DISPATCHING, now.saturating_sub(RETENTION_MS) as i64],
+            |row| row.get(0),
+        )?;
         // Nearly full: a namespace that just ended frees room now.
         if count >= CAPACITY - CAPACITY / 8
             || compacted >= COMPACTED_CAPACITY - COMPACTED_CAPACITY / 8
@@ -3001,16 +3007,11 @@ impl Store {
         if size < WAL_PRESSURE_BYTES {
             return Ok(());
         }
-        let (log, moved): (i64, i64) = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        let (log, moved): (i64, i64) =
+            query_one(&self.conn, "PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
                 Ok((row.get(1)?, row.get(2)?))
-            })
-            .map_err(sql)?;
-        let page: i64 = self
-            .conn
-            .query_row("PRAGMA page_size", [], |row| row.get(0))
-            .map_err(sql)?;
+            })?;
+        let page: i64 = query_one(&self.conn, "PRAGMA page_size", [], |row| row.get(0))?;
         if (log - moved).max(0) * page >= WAL_PRESSURE_BYTES {
             return Err("store_busy: a reader holds the operation store's write-ahead log; close long-running masil-agent readers and retry".into());
         }
@@ -3588,13 +3589,8 @@ impl Store {
         bytes: usize,
     ) -> Result<(), String> {
         let usage = |profile: Option<&str>| -> Result<(i64, i64), String> {
-            tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB)) + length(CAST(attachments AS BLOB))), 0)
-                 FROM composer_drafts WHERE (?1 IS NULL OR profile = ?1) AND id IS NOT ?2",
-                params![profile, except],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(sql)
+            query_one(&tx, "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB)) + length(CAST(attachments AS BLOB))), 0)
+                 FROM composer_drafts WHERE (?1 IS NULL OR profile = ?1) AND id IS NOT ?2", params![profile, except], |row| Ok((row.get(0)?, row.get(1)?)))
         };
         let bytes = bytes as i64;
         let (items, used) = usage(Some(profile))?;
@@ -3658,13 +3654,12 @@ impl Store {
     ) -> Result<(), String> {
         let tx = self.begin_write()?;
         if enabled {
-            let on: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM extensions WHERE enabled = 1 AND name != ?1",
-                    [name],
-                    |row| row.get(0),
-                )
-                .map_err(sql)?;
+            let on: i64 = query_one(
+                &tx,
+                "SELECT COUNT(*) FROM extensions WHERE enabled = 1 AND name != ?1",
+                [name],
+                |row| row.get(0),
+            )?;
             if on >= limit {
                 return Err(format!(
                     "extension_limit: at most {limit} resident extensions per server"
@@ -3736,14 +3731,12 @@ impl Store {
         let Some(store) = Self::readonly(socket)? else {
             return Ok(Vec::new());
         };
-        let has_table: bool = store
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'remote_links')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let has_table: bool = query_one(
+            &store.conn,
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'remote_links')",
+            [],
+            |row| row.get(0),
+        )?;
         if !has_table {
             return Ok(Vec::new());
         }
@@ -3776,16 +3769,15 @@ impl Store {
         if !connected {
             Self::link_settle_in(&tx, endpoint, "remote_disconnected", now)?;
         }
-        let row = tx
-            .query_row(
-                &format!(
-                    "SELECT {} FROM remote_links WHERE endpoint = ?1",
-                    Self::LINK_COLUMNS
-                ),
-                [endpoint],
-                Self::link_row,
-            )
-            .map_err(sql)?;
+        let row = query_one(
+            &tx,
+            &format!(
+                "SELECT {} FROM remote_links WHERE endpoint = ?1",
+                Self::LINK_COLUMNS
+            ),
+            [endpoint],
+            Self::link_row,
+        )?;
         tx.commit().map_err(sql)?;
         Ok(row)
     }
@@ -3812,12 +3804,12 @@ impl Store {
     }
 
     fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
-        conn.query_row(
+        query_one(
+            &conn,
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
             [name],
             |row| row.get(0),
         )
-        .map_err(sql)
     }
 
     fn inbox_table_in(tx: &Connection) -> Result<bool, String> {
@@ -4252,14 +4244,13 @@ impl Store {
             });
         }
         let fence = meta("inbox_fence")?;
-        let unseen: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM inbox_events
+        let unseen: i64 = query_one(
+            &tx,
+            "SELECT COUNT(*) FROM inbox_events
                  WHERE acked_ms IS NULL AND resolved_ms IS NULL AND store_seq > ?1",
-                [fence],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+            [fence],
+            |row| row.get(0),
+        )?;
         let total = Self::inbox_attention_count_in(&tx, ceiling)?;
         let predicate = inbox_attention_predicate("?1");
         let mut events = {
@@ -4284,7 +4275,8 @@ impl Store {
         }
 
         let exists = |comparison: &str, cursor: i64| -> Result<bool, String> {
-            tx.query_row(
+            query_one(
+                &tx,
                 &format!(
                     "SELECT EXISTS (SELECT 1 FROM inbox_events
                      WHERE {predicate} AND store_seq <= ?2 AND store_seq {comparison} ?3)"
@@ -4292,7 +4284,6 @@ impl Store {
                 params![fence, ceiling, cursor],
                 |row| row.get(0),
             )
-            .map_err(sql)
         };
         let (has_before, has_after) = match (events.first(), events.last()) {
             (Some(first), Some(last)) => (exists("<", first.seq)?, exists(">", last.seq)?),
@@ -4342,11 +4333,33 @@ impl Store {
         if !Self::inbox_enabled_in(&tx)? {
             return Err("inbox_off: the inbox is off".into());
         }
-        let exact: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM inbox_events
+        let exact: bool = query_one(
+            &tx,
+            "SELECT EXISTS (SELECT 1 FROM inbox_events
                  WHERE id = ?1 AND store_seq = ?2 AND source = ?3 AND pane = ?4 AND run = ?5)",
+            params![
+                target.id,
+                target.seq,
+                &target.source,
+                &target.pane,
+                &target.run
+            ],
+            |row| row.get(0),
+        )?;
+        if !exact {
+            return Err("identity_mismatch: inbox incident changed or disappeared".into());
+        }
+        if require_attention {
+            let fence = Self::meta_i64(&tx, "inbox_fence")?;
+            let predicate = inbox_attention_predicate("?1");
+            let attentive: bool = query_one(
+                &tx,
+                &format!(
+                        "SELECT EXISTS (SELECT 1 FROM inbox_events WHERE {predicate}
+                         AND id = ?2 AND store_seq = ?3 AND source = ?4 AND pane = ?5 AND run = ?6)"
+                    ),
                 params![
+                    fence,
                     target.id,
                     target.seq,
                     &target.source,
@@ -4354,31 +4367,7 @@ impl Store {
                     &target.run
                 ],
                 |row| row.get(0),
-            )
-            .map_err(sql)?;
-        if !exact {
-            return Err("identity_mismatch: inbox incident changed or disappeared".into());
-        }
-        if require_attention {
-            let fence = Self::meta_i64(&tx, "inbox_fence")?;
-            let predicate = inbox_attention_predicate("?1");
-            let attentive: bool = tx
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS (SELECT 1 FROM inbox_events WHERE {predicate}
-                         AND id = ?2 AND store_seq = ?3 AND source = ?4 AND pane = ?5 AND run = ?6)"
-                    ),
-                    params![
-                        fence,
-                        target.id,
-                        target.seq,
-                        &target.source,
-                        &target.pane,
-                        &target.run
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(sql)?;
+            )?;
             if !attentive {
                 return Err("target_absent: inbox incident no longer needs attention".into());
             }
@@ -4389,12 +4378,12 @@ impl Store {
     fn inbox_attention_count_in(conn: &Connection, ceiling: i64) -> Result<i64, String> {
         let fence = Self::meta_i64(&conn, "inbox_fence")?;
         let predicate = inbox_attention_predicate("?1");
-        conn.query_row(
+        query_one(
+            &conn,
             &format!("SELECT COUNT(*) FROM inbox_events WHERE {predicate} AND store_seq <= ?2"),
             params![fence, ceiling],
             |row| row.get(0),
         )
-        .map_err(sql)
     }
 
     /// Whether the inbox is switched on; false before the inbox feature
@@ -4542,16 +4531,14 @@ impl Store {
         // Most passes find nothing new; they take no write lock. The cursor
         // follows `store_seq` (operations move it too), so this stays false
         // until something is recorded.
-        let pending: bool = self
-            .conn
-            .query_row(
-                "SELECT COALESCE((SELECT value FROM meta WHERE name = 'notify_enabled') = 1
+        let pending: bool = query_one(
+            &self.conn,
+            "SELECT COALESCE((SELECT value FROM meta WHERE name = 'notify_enabled') = 1
                    AND (SELECT value FROM meta WHERE name = 'store_seq')
                      > (SELECT value FROM meta WHERE name = 'notify_seq'), 0)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+            [],
+            |row| row.get(0),
+        )?;
         if !pending {
             return Ok(claim);
         }
@@ -4749,9 +4736,7 @@ impl Store {
         now: u64,
     ) -> Result<ScheduleRow, String> {
         let tx = self.begin_write()?;
-        let count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM schedules", [], |row| row.get(0))
-            .map_err(sql)?;
+        let count: i64 = query_one(&tx, "SELECT COUNT(*) FROM schedules", [], |row| row.get(0))?;
         if count >= crate::schedule::MAX_SCHEDULES {
             return Err(format!(
                 "schedule_invalid: a server holds at most {} schedules",
@@ -4960,14 +4945,12 @@ impl Store {
         let Some(store) = Self::readonly(socket)? else {
             return Ok(None);
         };
-        let has_table: bool = store
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'notify_log')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let has_table: bool = query_one(
+            &store.conn,
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'notify_log')",
+            [],
+            |row| row.get(0),
+        )?;
         if !has_table {
             return Ok(None);
         }
@@ -4995,14 +4978,12 @@ impl Store {
                 }))
             },
         )?;
-        let unsent: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM notify_log WHERE outcome = 'sending'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let unsent: i64 = query_one(
+            &self.conn,
+            "SELECT COUNT(*) FROM notify_log WHERE outcome = 'sending'",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(json!({
             "enabled": self.notify_enabled()?,
             "inbox_enabled": self.inbox_enabled()?,
@@ -5032,17 +5013,11 @@ impl Store {
             // A provider callback already recorded this request more
             // precisely than the screen can. A run whose turn ends a hook
             // records needs no screen return to idle.
-            let covered: bool = tx
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM inbox_events
+            let covered: bool = query_one(&tx, "SELECT EXISTS (SELECT 1 FROM inbox_events
                        WHERE run = ?1 AND (source LIKE 'hook:%' OR source LIKE 'api:%') AND (
                          (?2 = 'blocked' AND kind IN ('blocked', 'approval_requested', 'question_asked')
                             AND resolved_ms IS NULL)
-                         OR (?2 = 'returned_idle' AND kind = 'turn_completed')))",
-                    params![event.run, event.kind],
-                    |row| row.get(0),
-                )
-                .map_err(sql)?;
+                         OR (?2 = 'returned_idle' AND kind = 'turn_completed')))", params![event.run, event.kind], |row| row.get(0))?;
             if covered {
                 return Ok(None);
             }
@@ -5174,9 +5149,9 @@ impl Store {
             [now.saturating_sub(INBOX_RETENTION_MS) as i64],
         )
         .map_err(sql)?;
-        let count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM inbox_events", [], |row| row.get(0))
-            .map_err(sql)?;
+        let count: i64 = query_one(&tx, "SELECT COUNT(*) FROM inbox_events", [], |row| {
+            row.get(0)
+        })?;
         if count <= INBOX_KEEP {
             return Ok(());
         }
@@ -5220,13 +5195,12 @@ impl Store {
         if !Self::inbox_enabled_in(&tx)? {
             return Ok(());
         }
-        let known: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM inbox_events WHERE source = ?1 AND source_ref = ?2)",
-                params![source, source_ref],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let known: bool = query_one(
+            &tx,
+            "SELECT EXISTS (SELECT 1 FROM inbox_events WHERE source = ?1 AND source_ref = ?2)",
+            params![source, source_ref],
+            |row| row.get(0),
+        )?;
         if known {
             tx.execute(
                 "UPDATE inbox_events SET resolved_ms = ?3, resolution = ?4
@@ -5251,14 +5225,13 @@ impl Store {
     fn queue_retention_in(tx: &Connection, now: u64) -> Result<(), String> {
         let body_before = now.saturating_sub(QUEUE_SENT_BODY_MS) as i64;
         let row_before = now.saturating_sub(QUEUE_SENT_ROW_MS) as i64;
-        let due: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM prompt_queue WHERE sent_ms IS NOT NULL
+        let due: bool = query_one(
+            &tx,
+            "SELECT EXISTS (SELECT 1 FROM prompt_queue WHERE sent_ms IS NOT NULL
                    AND (sent_ms <= ?2 OR (body IS NOT NULL AND sent_ms <= ?1)))",
-                params![body_before, row_before],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+            params![body_before, row_before],
+            |row| row.get(0),
+        )?;
         if due {
             tx.execute(
                 "DELETE FROM prompt_queue WHERE sent_ms IS NOT NULL AND sent_ms <= ?1",
@@ -5282,16 +5255,15 @@ impl Store {
         added_items: i64,
         added_bytes: i64,
     ) -> Result<(), String> {
-        let (items, bytes, run_items): (i64, i64, i64) = tx
-            .query_row(
-                "SELECT COUNT(*),
+        let (items, bytes, run_items): (i64, i64, i64) = query_one(
+            &tx,
+            "SELECT COUNT(*),
                    COALESCE(SUM(length(CAST(body AS BLOB)) + length(CAST(attachments AS BLOB))), 0),
                    COALESCE(SUM(run = ?1), 0)
                  FROM prompt_queue WHERE body IS NOT NULL",
-                [run],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(sql)?;
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         if items + added_items > QUEUE_ITEMS
             || run_items + added_items > QUEUE_RUN_ITEMS
             || bytes + added_bytes > QUEUE_BYTES
@@ -5327,13 +5299,12 @@ impl Store {
         Self::queue_retention_in(&tx, now)?;
         let attachments = attachments.to_string();
         Self::queue_quota_in(&tx, run, 1, (body.len() + attachments.len()) as i64)?;
-        let position: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(position), 0) + 1 FROM prompt_queue WHERE run = ?1",
-                [run],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let position: i64 = query_one(
+            &tx,
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM prompt_queue WHERE run = ?1",
+            [run],
+            |row| row.get(0),
+        )?;
         tx.execute(
             "INSERT INTO prompt_queue (run, pane, provider, position, body, attachments, revision,
                created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
@@ -5381,13 +5352,12 @@ impl Store {
             .map(|draft| draft.len() + attachments.len())
             .sum();
         Self::queue_quota_in(&tx, run, fresh.len() as i64, bytes as i64)?;
-        let mut position: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(position), 0) FROM prompt_queue WHERE run = ?1",
-                [run],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let mut position: i64 = query_one(
+            &tx,
+            "SELECT COALESCE(MAX(position), 0) FROM prompt_queue WHERE run = ?1",
+            [run],
+            |row| row.get(0),
+        )?;
         for draft in &fresh {
             position += 1;
             tx.execute(
@@ -5552,14 +5522,13 @@ impl Store {
     /// Whether a prompt of `run` admitted (or retried) at or after `since` is
     /// still being delivered.
     pub fn prompt_dispatching(&self, run: &str, since: u64) -> Result<bool, String> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM operations
+        query_one(
+            &self.conn,
+            "SELECT EXISTS (SELECT 1 FROM operations
                    WHERE namespace = ?1 AND action = 'prompt' AND state = ?2 AND updated_ms >= ?3)",
-                params![format!("run:{run}"), DISPATCHING, since as i64],
-                |row| row.get(0),
-            )
-            .map_err(sql)
+            params![format!("run:{run}"), DISPATCHING, since as i64],
+            |row| row.get(0),
+        )
     }
 
     /// What followed a delivered interrupt key (`provider_stopped`,
@@ -5593,15 +5562,14 @@ impl Store {
         if !Self::inbox_table_in(&self.conn)? {
             return Ok(0);
         }
-        self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM inbox_events
+        query_one(
+            &self.conn,
+            "SELECT COUNT(*) FROM inbox_events
                  WHERE run = ?1 AND resolved_ms IS NULL
                    AND kind IN ('approval_requested', 'question_asked')",
-                [run],
-                |row| row.get(0),
-            )
-            .map_err(sql)
+            [run],
+            |row| row.get(0),
+        )
     }
 
     /// Records that the provider took a delivered prompt in as a turn of
@@ -5867,15 +5835,14 @@ impl Store {
 
     /// The events a client lists as unseen, counted the same way.
     pub fn inbox_unseen_count(&self) -> Result<i64, String> {
-        self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM inbox_events
+        query_one(
+            &self.conn,
+            "SELECT COUNT(*) FROM inbox_events
                  WHERE acked_ms IS NULL AND resolved_ms IS NULL
                    AND store_seq > (SELECT value FROM meta WHERE name = 'inbox_fence')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)
+            [],
+            |row| row.get(0),
+        )
     }
 
     /// Marks everything up to `through` (default: now) read; events written
@@ -5969,16 +5936,14 @@ impl Store {
 
     pub fn status(&self) -> Result<Value, String> {
         let pragma = |name: &str| -> Result<Value, String> {
-            self.conn
-                .query_row(&format!("PRAGMA {name}"), [], |row| {
-                    row.get::<_, rusqlite::types::Value>(0)
-                })
-                .map(|value| match value {
-                    rusqlite::types::Value::Integer(n) => json!(n),
-                    rusqlite::types::Value::Text(text) => json!(text),
-                    _ => Value::Null,
-                })
-                .map_err(sql)
+            query_one(&self.conn, &format!("PRAGMA {name}"), [], |row| {
+                row.get::<_, rusqlite::types::Value>(0)
+            })
+            .map(|value| match value {
+                rusqlite::types::Value::Integer(n) => json!(n),
+                rusqlite::types::Value::Text(text) => json!(text),
+                _ => Value::Null,
+            })
         };
         let counts: serde_json::Map<String, Value> = query_all(
             &self.conn,
@@ -6435,19 +6400,19 @@ impl Store {
 
     pub fn count_focus_held_events(&self, since_ms: Option<u64>) -> Result<u64, String> {
         let count: i64 = if let Some(since) = since_ms {
-            self.conn
-                .query_row(
-                    "SELECT COUNT(*) FROM focus_held_events WHERE created_ms >= ?1",
-                    params![since as i64],
-                    |row| row.get(0),
-                )
-                .map_err(sql)?
+            query_one(
+                &self.conn,
+                "SELECT COUNT(*) FROM focus_held_events WHERE created_ms >= ?1",
+                params![since as i64],
+                |row| row.get(0),
+            )?
         } else {
-            self.conn
-                .query_row("SELECT COUNT(*) FROM focus_held_events", [], |row| {
-                    row.get(0)
-                })
-                .map_err(sql)?
+            query_one(
+                &self.conn,
+                "SELECT COUNT(*) FROM focus_held_events",
+                [],
+                |row| row.get(0),
+            )?
         };
         Ok(count.max(0) as u64)
     }
@@ -6815,14 +6780,12 @@ impl Store {
     }
 
     pub fn count_dvr_turns(&self, run_id: &str) -> Result<u64, String> {
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM dvr_turns WHERE run_id = ?1",
-                params![run_id],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let count: i64 = query_one(
+            &self.conn,
+            "SELECT COUNT(*) FROM dvr_turns WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )?;
         Ok(count.max(0) as u64)
     }
 }
