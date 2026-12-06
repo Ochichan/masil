@@ -3,7 +3,7 @@
 - 기준일: 2026-11-28
 - 기준 브랜치: `feat/agent-workspace`
 - 제품 코드 기준 커밋: `718c2a5`
-- 상태: M-12까지 구현·검증·커밋한 뒤 사용자 요청으로 일시 중단. 2026-11-28 재개 후 M-02, M-01 완료. 2026-11-29 M-13 완료
+- 상태: M-12까지 구현·검증·커밋한 뒤 사용자 요청으로 일시 중단. 2026-11-28 재개 후 M-02, M-01 완료. 2026-11-29 M-13, M-14 완료
 
 이 문서는 지금까지 구현한 사용자 기능, 검증 근거, 남은 작업, 다음 작업자가 알아야 할 실행 경계를 정리한다. 이 문서를 작성하면서 제품 구현을 다시 시작하지 않았다. 아래의 재개 순서와 미확정 설계는 다음 구현을 위한 제안이다.
 
@@ -20,7 +20,7 @@
 
 ## 1. 현재 위치
 
-승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-01부터 M-13까지 13개다. M-02와 M-01은 재개 후 2026-11-28에, M-13은 2026-11-29에 완료했다. M-14부터 M-44까지 31개는 이 계획의 완료 기준으로 아직 미완료다.
+승인한 범위는 M-01부터 M-44까지 44개 기능이다. 현재 완료는 M-01부터 M-14까지 14개다. M-02와 M-01은 재개 후 2026-11-28에, M-13과 M-14는 2026-11-29에 완료했다. M-15부터 M-44까지 30개는 이 계획의 완료 기준으로 아직 미완료다.
 
 미완료가 기존 기능 자체의 부재를 뜻하지는 않는다. 큐, worktree, 파일 diff, 알림, 모바일 연결, 음성 입력 등의 기반은 이미 있다. 이번 계획은 이 기반을 사용자 진입점, 상태 보존, 충돌 처리, 원격 식별자와 연결하고 완료 조건을 검증하는 작업이다. 기능 개수만으로 남은 개발 시간을 산정하지 않는다.
 
@@ -317,7 +317,7 @@ masil-agent session policy
 
 활성화 계약: 기존 기능 유지 후 단계별 활성화.
 
-### M-14. 편집 가능한 후속 프롬프트 대기열
+### M-14. 편집 가능한 후속 프롬프트 대기열 (2026-11-29 완료)
 
 사용자 결과: 바쁜 에이전트에게 줄 다음 지시를 쌓고 수정·순서 변경·삭제한다.
 
@@ -338,6 +338,31 @@ masil-agent session policy
 검토할 기존 파일: [agent/src/managed/queue.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/queue.rs), [agent/src/managed/operations.rs](/Users/ochi/Documents/Projects/masil/agent/src/managed/operations.rs), [agent/src/ui/queue.rs](/Users/ochi/Documents/Projects/masil/agent/src/ui/queue.rs), [mobile/src/components/MobileComposer.tsx](/Users/ochi/Documents/Projects/masil/mobile/src/components/MobileComposer.tsx).
 
 활성화 계약: 기존 기능 유지 후 단계별 활성화.
+
+2026-11-29 구현과 확인(규칙은 [docs/prompt-queue.md](/Users/ochi/Documents/Projects/masil/docs/prompt-queue.md)):
+
+- 공통 model: `managed::queue::actions(state, held, has_body)`가 항목마다 허용하는 동작을 정한다. CLI·endpoint 목록은 이를 `actions`로 내보내고, TUI 키와 모바일 버튼이 같은 표를 쓴다. 이전 run 항목은 상태와 관계없이 지우기와 복사(본문이 있을 때)만 허용한다. `show`도 대상 agent의 지금 run과 비교해 `held`를 보인다.
+- 원격 RPC: `agent.queue.{show,edit,move,copy}.request`를 더했고, send·remove는 `revision`을 받는다. 인자는 `queue_rpc_args`가 만들며 `-`로 시작하는 target, 음수 id, 옵션 이름과 같은 본문을 거절한다. `host.info`의 `capabilities.queue_editing`이 이를 알린다.
+- 모바일: 화면 아래의 대기열 막대가 sheet를 연다. sheet는 이 run 항목과 이전 run 항목을 나눠 보이고 `actions`에 있는 버튼만 보인다. 보내기·전송 확인·지우기는 확인 창을 거친다. 목록은 화면을 열 때, 호스트가 연결될 때, run이 바뀔 때 다시 읽는다. 이전 화면은 화면을 연 순간에 연결돼 있지 않으면 목록을 끝내 읽지 않았다.
+- 충돌 해결: 고치기가 `queue_stale`·`queue_held`·`queue_not_staged`·`queue_sending`으로 거절되면 TUI는 그 글을 새 prompt 편집기로 다시 열고, 모바일 편집기는 "새로 저장"으로 바뀐다. 다른 거절은 다음에 할 일(복사, 기다림, 다시 누르기)을 함께 보인다.
+- M-13 연결: TUI prompt 창의 Ctrl-Q(또는 "대기열 ^Q" 버튼)가 글을 보내지 않고 대기열에 넣는다. 넣기 전에 초안을 저장하고 결과 모름 표시를 붙이며, 성공하면 지우고 거절되면 표시만 뗀다. 창을 연 뒤 run이 바뀌었으면 `queue_held`로 거절한다.
+- 검증: `cargo test` 1088개 통과, clippy 경고 0, 모바일 `tsc --noEmit` 통과, `vitest` 97개 통과(1개 skip). 로컬 전용 `tests/test_queue.py` 7개, `test_remote_parity.py` 8개(1개 skip), `test_composer_drafts.py` 6개 통과. 적대적 리뷰 지적 5건 중 4건과 Ctrl-Q 지적의 일부(넣기 전 결과 모름 표시)를 반영했고 재확인에서 회귀가 없었다.
+- Android emulator: 격리한 server·relay·`remote daemon`과 가짜 codex agent에 release APK를 pairing해 확인했다.
+  - 옮기기와 고치기가 host 저장소에 반영됐다.
+  - 편집기를 연 채 desk에서 같은 항목을 고치면 저장이 거절되고 "새로 저장"으로 바뀌었다. 새로 저장한 글은 새 항목으로 들어갔고 desk의 글이 남았다.
+  - daemon을 SIGSTOP한 채 보내면 60초 뒤 결과 모름 안내가 보였다. 같은 항목을 다시 보낸 뒤 daemon을 재개하자 agent 입력은 1회였다(`INPUTS:1`). 두 번째 요청은 앱이 연결 끊김으로 막았다. 이어서 host에서 같은 항목을 이전 revision과 revision 없이 다시 보내도 `queue_not_staged`로 거절되고 입력은 그대로 1회였다.
+  - 같은 pane의 이전 run 항목(저장소 행의 run을 바꿔 만듦)은 "이전 run" 칸에 복사·지우기만 보였다. host에서 보내기는 `queue_held`로 거절됐고 새 run의 agent 입력은 0회였다. 복사는 이 run에 새 항목을 만들었고, 지우기는 확인 뒤에만 지웠다.
+- 남은 한계:
+  - `queue add`에는 operation key가 없다. 답을 받지 못한 add를 다시 하면 두 번 들어갈 수 있다.
+  - agent를 닫고 새 pane에서 다시 시작하면 이전 항목은 `queue --held`에만 남는다. 모바일에는 이 목록을 여는 RPC가 없다.
+  - 모바일의 첨부 붙이기·떼기 편집은 M-16 범위로 남겼다.
+  - 대기열 행과 AgentRow에 boot·generation이 없어 run만 비교한다.
+  - TUI에서 Ctrl-Q가 거절될 때 dialog에 초안 연결이 없으면(초안 꺼짐, 플러그인이 채운 글) 글이 남지 않는다. Enter 전송도 같다.
+  - endpoint agent가 다시 시작된 뒤의 Ctrl-Q는 `queue_held`가 아니라 `identity_mismatch`로 거절된다. 초안은 남는다.
+  - 결과 모름으로 표시된 queue 초안의 TUI note는 "보내기" 기준 문장을 쓴다.
+  - `failure.rs`의 `queue_remote_unsupported`는 더 이상 내보내지 않는다.
+  - 모바일 `outcomeOfReceipt`는 `rejected_before_effect` 같은 미전달 stage도 결과 모름으로 본다. 안전한 쪽의 오판이며 queue send에서 그런 receipt가 나오는 경로는 찾지 못했다.
+  - iOS는 확인하지 않았다.
 
 ### M-15. 자주 쓰는 지시·명령 프리셋
 
@@ -1126,7 +1151,7 @@ env -u LIBRARY_PATH cargo test --locked --manifest-path agent/Cargo.toml managed
 
 - [ ] 현재 branch, HEAD, 작업 트리와 다른 작업자의 변경을 확인한다. 이 문서의 `718c2a5`는 제품 checkpoint이며 영구적인 최신 HEAD를 뜻하지 않는다.
 - [ ] 이번에 재개할 기능 범위를 정하고 해당 카드의 완료 조건을 읽는다. 사용자 중단 요청은 새 재개 요청 전까지 유지한다.
-- [ ] M-13 초안 모델(6.1)을 M-14·M-16·M-31·M-43이 그대로 쓰는지 확인한다. M-01·M-02·M-13은 완료했다.
+- [ ] M-13 초안 모델(6.1)을 M-16·M-31·M-43이 그대로 쓰는지 확인한다. M-01·M-02·M-13·M-14는 완료했다.
 - [ ] 저장 데이터의 소유자, identity, revision, 보관·삭제 조건을 먼저 정한다.
 - [ ] 사용자가 보는 동작과 실패·충돌·unknown 처리까지 같은 구현 범위에 포함한다.
 - [ ] 새 공개 테스트의 추적 여부와 gate 포함 여부를 확인한다.

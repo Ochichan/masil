@@ -241,6 +241,8 @@ enum DialogHit {
     Field(usize),
     Cancel,
     Submit,
+    /// The prompt dialog's "Queue": the text goes into the agent's queue.
+    Queue,
 }
 
 struct Dialog {
@@ -264,6 +266,8 @@ enum DialogResult {
     None,
     Cancel,
     Submit,
+    /// Put the prompt dialog's text into the agent's queue (Ctrl-Q).
+    Queue,
 }
 
 impl Dialog {
@@ -463,8 +467,8 @@ impl Dialog {
             ),
             note: word(
                 language,
-                "Sends this text with Enter to the verified idle agent. Delivery does not prove provider acceptance or task success.",
-                "검증된 대기 에이전트에 이 텍스트와 Enter를 전달합니다. 전달은 제공자 수락이나 작업 성공을 뜻하지 않습니다.",
+                "Sends this text with Enter to the verified idle agent; Ctrl-Q puts it in the agent's queue instead. Delivery does not prove provider acceptance or task success.",
+                "검증된 대기 에이전트에 이 텍스트와 Enter를 전달합니다. Ctrl-Q는 대신 에이전트의 대기열에 넣습니다. 전달은 제공자 수락이나 작업 성공을 뜻하지 않습니다.",
             )
             .to_owned(),
             notice: None,
@@ -650,6 +654,11 @@ impl Dialog {
         self.hover
     }
 
+    /// Whether this dialog can put its text into the agent's queue.
+    fn queues(&self) -> bool {
+        matches!(self.kind, DialogKind::Prompt(_))
+    }
+
     /// The field and the reason this dialog cannot be submitted as it
     /// stands. Checked while the dialog is open, so typed text is kept.
     fn refusal(&self) -> Option<(usize, String)> {
@@ -778,6 +787,7 @@ impl Dialog {
                                 }
                                 Some((_, DialogHit::Cancel)) => return DialogResult::Cancel,
                                 Some((_, DialogHit::Submit)) => return DialogResult::Submit,
+                                Some((_, DialogHit::Queue)) => return DialogResult::Queue,
                                 None => {}
                             }
                         }
@@ -793,6 +803,9 @@ impl Dialog {
     fn key(&mut self, key: KeyEvent) -> DialogResult {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            // A terminal that does not pass Ctrl-Q on does nothing: the key
+            // never falls through to Enter, which sends.
+            KeyCode::Char('q') if control && self.queues() => DialogResult::Queue,
             KeyCode::Esc => DialogResult::Cancel,
             KeyCode::Enter => DialogResult::Submit,
             KeyCode::Tab => {
@@ -1116,6 +1129,13 @@ impl Dialog {
             cancel_width,
             1,
         );
+        // The prompt dialog's queue button, where it fits beside the others.
+        let queue_label = word(self.language, " Queue ^Q ", " 대기열 ^Q ");
+        let queue_width = cell_width(queue_label) as u16;
+        let queue = (self.queues()
+            && cancel_width > 0
+            && queue_width + 1 + cancel_width + 1 + submit_width <= inner.width)
+            .then(|| Rect::new(cancel.x.saturating_sub(queue_width + 1), button_y, queue_width, 1));
         let submit_style = if self.pressed == Some(DialogHit::Submit) {
             Style::default()
                 .bg(palette.warning)
@@ -1153,6 +1173,32 @@ impl Dialog {
                 palette.raise(frame, cancel);
             }
             self.hits.push((cancel, DialogHit::Cancel));
+        }
+        if let Some(queue) = queue {
+            let (queue_style, raised) = if self.pressed == Some(DialogHit::Queue) {
+                (
+                    Style::default()
+                        .bg(palette.warning)
+                        .fg(accent_text)
+                        .add_modifier(Modifier::BOLD),
+                    false,
+                )
+            } else if self.hover == Some(DialogHit::Queue) {
+                (
+                    Style::default()
+                        .bg(accent)
+                        .fg(accent_text)
+                        .add_modifier(Modifier::BOLD),
+                    false,
+                )
+            } else {
+                (Style::default().fg(text).bg(palette.raised_fill()), true)
+            };
+            frame.render_widget(Paragraph::new(queue_label).style(queue_style), queue);
+            if raised {
+                palette.raise(frame, queue);
+            }
+            self.hits.push((queue, DialogHit::Queue));
         }
         self.hits.push((submit, DialogHit::Submit));
     }
@@ -2063,6 +2109,17 @@ async fn desk(socket: PathBuf, options: Options) -> Result<i32, String> {
                                     // The conflict note said what Esc keeps.
                                     if let Some(closed) = dialog.take() {
                                         let _ = close_draft(closed, &book, &mut tasks);
+                                    }
+                                }
+                                DialogResult::Queue => {
+                                    if let Some((field, reason)) = active.refusal() {
+                                        active.focus = field;
+                                        active.notice = Some(reason);
+                                    } else if composer_text(&active.fields).trim().is_empty() {
+                                        active.notice = Some(word(app.language, "Write the prompt first", "먼저 프롬프트를 쓰세요").into());
+                                    } else {
+                                        let submitted = dialog.take().expect("active dialog");
+                                        queue_dialog(submitted, fleet.clone(), &book, &mut tasks, app.language, &current_epoch);
                                     }
                                 }
                                 DialogResult::Submit => {
@@ -4518,7 +4575,7 @@ fn queue_task(
         let done = match op {
             Some(op) => {
                 let kind = match &op {
-                    QueueOp::Add { .. } | QueueOp::AddFrom { .. } => "added",
+                    QueueOp::Add { .. } | QueueOp::AddFor { .. } | QueueOp::AddFrom { .. } => "added",
                     QueueOp::Show { .. } => "show",
                     QueueOp::Edit { .. } => "saved",
                     QueueOp::Attach { .. } => "attached",
@@ -4864,6 +4921,75 @@ fn submit_answer(
             ActionResult::Receipt(message(language, english, korean))
         });
         action_message(epoch, Some(target), result)
+    });
+}
+
+/// The prompt dialog's text into its agent's queue, for the run it was
+/// written against. The draft holds the text until the add is confirmed: a
+/// queued item is itself kept until sent or removed, so the draft goes then,
+/// unless a newer revision was written meanwhile.
+fn queue_dialog(
+    dialog: Dialog,
+    fleet: Arc<Fleet>,
+    book: &Arc<Book>,
+    tasks: &mut JoinSet<Work>,
+    language: Language,
+    current_epoch: &str,
+) {
+    let DialogKind::Prompt(agent) = dialog.kind else {
+        return;
+    };
+    let link = dialog.draft;
+    let text = composer_text(&dialog.fields).to_owned();
+    let epoch = current_epoch.to_owned();
+    let target = TargetIdentity::for_agent(&agent);
+    let book = book.clone();
+    tasks.spawn(async move {
+        let saved = keep_draft(&book, link.as_ref(), &text).await;
+        // Marked unknown before it goes, as a send is, so a desk that quits
+        // or crashes mid-add still warns before the text is queued twice.
+        if let Some(Saving::Kept { id, .. }) = &saved {
+            let (book, id) = (book.clone(), id.clone());
+            let _ = tokio::task::spawn_blocking(move || book.set_unknown(&id, Some(""))).await;
+        }
+        let op = crate::managed::queue::QueueOp::AddFor {
+            body: text,
+            run: agent.run.clone(),
+        };
+        let result = fleet.queue_op(&agent, op).await;
+        if let Some(Saving::Kept { id, revision }) = &saved {
+            let (id, revision) = (id.clone(), *revision);
+            let book = book.clone();
+            match &result {
+                Ok(_) => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if book.discard(&id, revision).is_err() {
+                            let _ = book.set_unknown(&id, None);
+                        }
+                    })
+                    .await;
+                }
+                // An endpoint that did not answer may have queued it: the
+                // draft stays, marked, until someone looks at the queue.
+                Err(error) if outcome_is_unknown(error) => {}
+                // Refused: the draft stays, without the mark.
+                Err(_) => {
+                    let _ = tokio::task::spawn_blocking(move || book.set_unknown(&id, None)).await;
+                }
+            }
+        }
+        let result = result.map(|_| {
+            ActionResult::Receipt(message(
+                language,
+                format!("Queued for {}; send it from the queue (e)", subject(&agent)),
+                format!("{} 대기열에 넣었습니다. 대기열(e)에서 보내세요", subject(&agent)),
+            ))
+        });
+        action_message(
+            epoch,
+            Some(target),
+            with_draft_failure(language, result, saved.as_ref()),
+        )
     });
 }
 
@@ -5516,6 +5642,36 @@ mod tests {
         dialog.handle(Event::Paste("a\r\nb\rc\td\u{1b}e".into()));
         assert_eq!(dialog.fields[0].value, "a b c de");
         assert!(dialog.notice.is_none());
+    }
+
+    #[test]
+    fn ctrl_q_queues_the_prompt_and_no_enter_does() {
+        let event = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let mut dialog = Dialog::prompt(&agent("builder", "idle"), Language::English);
+        dialog.handle(Event::Paste("run the tests".into()));
+        assert!(matches!(
+            dialog.handle(event(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            DialogResult::Queue
+        ));
+        // Alt-Enter is still Enter, which sends: queueing never depends on it.
+        assert!(matches!(
+            dialog.handle(event(KeyCode::Enter, KeyModifiers::ALT)),
+            DialogResult::Submit
+        ));
+        assert!(matches!(
+            dialog.handle(event(KeyCode::Char('q'), KeyModifiers::NONE)),
+            DialogResult::None
+        ));
+        let (text, _) = screen(&mut dialog, 80, 24);
+        assert!(text.contains("Queue ^Q"), "{text}");
+        // The tmux-buffer draft dialog has no queue.
+        let mut draft = Dialog::draft(&agent("builder", "idle"), Language::English);
+        assert!(!matches!(
+            draft.handle(event(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            DialogResult::Queue
+        ));
+        let (text, _) = screen(&mut draft, 80, 24);
+        assert!(!text.contains("Queue ^Q"), "{text}");
     }
 
     #[test]

@@ -746,7 +746,7 @@ pub(super) async fn queue_words(
     let agent = agent.clone();
     let value = match words[..] {
         [] => manager.queue_view(&agent).await?,
-        ["show", id] => manager.queue_show(number(id)?).await?,
+        ["show", id] => manager.queue_show(number(id)?, &agent.run).await?,
         ["add", "--from", id] => manager.queue_add_from(&agent, number(id)?).await?,
         ["add", ref rest @ ..] if !rest.is_empty() => {
             let mut body = None;

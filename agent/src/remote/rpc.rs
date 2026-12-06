@@ -108,6 +108,7 @@ fn host_capabilities(config: &RemoteConfig) -> Value {
     let sb = crate::sandbox::status();
     json!({
         "live_terminal": true,
+        "queue_editing": true,
         "interactive_prompts": true,
         "structured_answers": true,
         "transcript_providers": ["claude", "codex", "agy", "opencode"],
@@ -696,50 +697,27 @@ async fn dispatch_authenticated(
                 Err(e) => RpcResponse::err(id, &kind, "close_failed", e),
             }
         }
-        "agent.queue.list.request" => {
+        "agent.queue.list.request"
+        | "agent.queue.add.request"
+        | "agent.queue.show.request"
+        | "agent.queue.edit.request"
+        | "agent.queue.move.request"
+        | "agent.queue.send.request"
+        | "agent.queue.remove.request"
+        | "agent.queue.copy.request" => {
             let socket = resolve_socket_param(&params);
             let target = preferred_agent_target(&params);
-            match run_blocking_agent(socket, vec!["queue".into(), target]).await {
-                Ok(val) => RpcResponse::ok(id, &kind, val),
-                Err(e) => RpcResponse::err(id, &kind, "queue_failed", e),
-            }
-        }
-        "agent.queue.add.request" => {
-            let socket = resolve_socket_param(&params);
-            let target = preferred_agent_target(&params);
-            let text = params["text"].as_str().unwrap_or("").to_owned();
-            match run_blocking_agent(socket, vec!["queue".into(), target, "add".into(), text]).await
-            {
-                Ok(val) => RpcResponse::ok(id, &kind, val),
-                Err(e) => RpcResponse::err(id, &kind, "queue_add_failed", e),
-            }
-        }
-        "agent.queue.send.request" => {
-            let socket = resolve_socket_param(&params);
-            let target = preferred_agent_target(&params);
-            let mut args = vec!["queue".into(), target, "send".into()];
-            if let Some(item_id) = json_id_to_string(params.get("item_id")) {
-                args.push(item_id);
-            }
+            let queue_kind = kind
+                .strip_prefix("agent.queue.")
+                .and_then(|rest| rest.strip_suffix(".request"))
+                .unwrap_or("");
+            let args = match queue_rpc_args(queue_kind, target, &params) {
+                Ok(args) => args,
+                Err(e) => return RpcResponse::err(id, &kind, "invalid_argument", e),
+            };
             match run_blocking_agent(socket, args).await {
                 Ok(val) => RpcResponse::ok(id, &kind, val),
-                Err(e) => RpcResponse::err(id, &kind, "queue_send_failed", e),
-            }
-        }
-        "agent.queue.remove.request" => {
-            let socket = resolve_socket_param(&params);
-            let target = preferred_agent_target(&params);
-            let Some(item_id) = json_id_to_string(params.get("item_id")) else {
-                return RpcResponse::err(id, &kind, "queue_remove_failed", "missing item_id");
-            };
-            match run_blocking_agent(
-                socket,
-                vec!["queue".into(), target, "remove".into(), item_id],
-            )
-            .await
-            {
-                Ok(val) => RpcResponse::ok(id, &kind, val),
-                Err(e) => RpcResponse::err(id, &kind, "queue_remove_failed", e),
+                Err(e) => RpcResponse::err(id, &kind, queue_error_code(queue_kind), e),
             }
         }
         "inbox.list.request" => {
@@ -3045,6 +3023,127 @@ fn preferred_agent_target(params: &Value) -> String {
         .to_owned()
 }
 
+/// The outer error code of a failed queue command. The message keeps the
+/// CLI's stderr (`error[queue_stale]` and so on), which clients parse.
+fn queue_error_code(kind: &str) -> &'static str {
+    match kind {
+        "list" => "queue_failed",
+        "add" => "queue_add_failed",
+        "send" => "queue_send_failed",
+        "remove" => "queue_remove_failed",
+        "show" => "queue_show_failed",
+        "edit" => "queue_edit_failed",
+        "move" => "queue_move_failed",
+        "copy" => "queue_copy_failed",
+        _ => "queue_failed",
+    }
+}
+
+/// An integer given as a JSON integer or a string of ASCII digits.
+fn queue_integer(params: &Value, name: &str) -> Result<Option<i64>, String> {
+    let bad = || format!("invalid_argument: {name} must be a non-negative integer");
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_i64().filter(|n| *n >= 0).map(Some).ok_or_else(bad),
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<i64>().map(Some).map_err(|_| bad())
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
+fn queue_required(params: &Value, name: &str) -> Result<i64, String> {
+    queue_integer(params, name)?.ok_or_else(|| format!("invalid_argument: {name} is required"))
+}
+
+/// Text the CLI would read as an option: `queue_revision` takes every
+/// `--revision` word, and `add` takes `--attach` and `--from` as flags.
+fn queue_text(params: &Value) -> Result<String, String> {
+    let text = params
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .ok_or("invalid_argument: text is required")?;
+    if matches!(text, "--revision" | "--attach" | "--from") {
+        return Err(format!(
+            "invalid_argument: the text {text:?} would be read as a command option; change the text"
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+/// The `agent queue` words for one RPC kind (`list`, `add`, `show`, `edit`,
+/// `move`, `send`, `remove`, `copy`). Pure, so the argument rules are
+/// testable without a host. Errors start with `invalid_argument:`.
+fn queue_rpc_args(kind: &str, target: String, params: &Value) -> Result<Vec<String>, String> {
+    if target.is_empty() || target.starts_with('-') {
+        return Err("invalid_argument: target must be a non-empty agent name or pane id".into());
+    }
+    let mut args = vec!["queue".to_owned(), target];
+    let revision = |args: &mut Vec<String>, n: i64| {
+        args.push("--revision".into());
+        args.push(n.to_string());
+    };
+    match kind {
+        "list" => {}
+        "add" => {
+            args.push("add".into());
+            args.push(queue_text(params)?);
+        }
+        "show" => {
+            args.extend([
+                "show".into(),
+                queue_required(params, "item_id")?.to_string(),
+            ]);
+        }
+        "edit" => {
+            let id = queue_required(params, "item_id")?;
+            let text = queue_text(params)?;
+            let rev = queue_required(params, "revision")?;
+            args.extend(["edit".into(), id.to_string(), text]);
+            revision(&mut args, rev);
+        }
+        "move" => {
+            let id = queue_required(params, "item_id")?;
+            let position = queue_required(params, "position")?;
+            if position < 1 {
+                return Err("invalid_argument: position must be at least 1".into());
+            }
+            let rev = queue_required(params, "revision")?;
+            args.extend(["move".into(), id.to_string(), position.to_string()]);
+            revision(&mut args, rev);
+        }
+        "send" => {
+            let id = queue_integer(params, "item_id")?;
+            let rev = queue_integer(params, "revision")?;
+            if id.is_none() && rev.is_some() {
+                return Err("invalid_argument: revision needs item_id; without one the host picks the first staged item".into());
+            }
+            args.push("send".into());
+            if let Some(id) = id {
+                args.push(id.to_string());
+            }
+            if let Some(rev) = rev {
+                revision(&mut args, rev);
+            }
+        }
+        "remove" => {
+            let id = queue_required(params, "item_id")?;
+            let rev = queue_integer(params, "revision")?;
+            args.extend(["remove".into(), id.to_string()]);
+            if let Some(rev) = rev {
+                revision(&mut args, rev);
+            }
+        }
+        "copy" => {
+            let id = queue_required(params, "item_id")?;
+            args.extend(["add".into(), "--from".into(), id.to_string()]);
+        }
+        _ => return Err(format!("invalid_argument: unknown queue request {kind}")),
+    }
+    Ok(args)
+}
+
 fn json_id_to_string(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
@@ -4128,6 +4227,109 @@ fn query_opencode_models() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    fn qargs(kind: &str, params: Value) -> Result<Vec<String>, String> {
+        queue_rpc_args(kind, "%1".into(), &params)
+    }
+
+    fn strs(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn queue_rpc_args_build_every_kind() {
+        assert_eq!(qargs("list", json!({})).unwrap(), strs(&["queue", "%1"]));
+        assert_eq!(
+            qargs("add", json!({"text": "hi"})).unwrap(),
+            strs(&["queue", "%1", "add", "hi"])
+        );
+        assert_eq!(
+            qargs("show", json!({"item_id": "7"})).unwrap(),
+            strs(&["queue", "%1", "show", "7"])
+        );
+        assert_eq!(
+            qargs("edit", json!({"item_id": 7, "text": "t", "revision": 3})).unwrap(),
+            strs(&["queue", "%1", "edit", "7", "t", "--revision", "3"])
+        );
+        assert_eq!(
+            qargs(
+                "move",
+                json!({"item_id": 7, "position": 2, "revision": "0"})
+            )
+            .unwrap(),
+            strs(&["queue", "%1", "move", "7", "2", "--revision", "0"])
+        );
+        assert_eq!(
+            qargs("send", json!({})).unwrap(),
+            strs(&["queue", "%1", "send"])
+        );
+        assert_eq!(
+            qargs("send", json!({"item_id": 7})).unwrap(),
+            strs(&["queue", "%1", "send", "7"])
+        );
+        assert_eq!(
+            qargs("send", json!({"item_id": 7, "revision": 4})).unwrap(),
+            strs(&["queue", "%1", "send", "7", "--revision", "4"])
+        );
+        assert_eq!(
+            qargs("remove", json!({"item_id": 7})).unwrap(),
+            strs(&["queue", "%1", "remove", "7"])
+        );
+        assert_eq!(
+            qargs("remove", json!({"item_id": 7, "revision": 1})).unwrap(),
+            strs(&["queue", "%1", "remove", "7", "--revision", "1"])
+        );
+        assert_eq!(
+            qargs("copy", json!({"item_id": 7})).unwrap(),
+            strs(&["queue", "%1", "add", "--from", "7"])
+        );
+    }
+
+    #[test]
+    fn queue_rpc_args_refuse_bad_input() {
+        let invalid = |r: Result<Vec<String>, String>| {
+            let e = r.unwrap_err();
+            assert!(e.starts_with("invalid_argument:"), "{e}");
+        };
+        invalid(qargs("send", json!({"revision": 2})));
+        invalid(qargs("show", json!({"item_id": "7x"})));
+        invalid(qargs("show", json!({"item_id": -1})));
+        invalid(qargs("show", json!({"item_id": 1.5})));
+        invalid(qargs("show", json!({"item_id": [1]})));
+        invalid(qargs("show", json!({})));
+        invalid(qargs("edit", json!({"item_id": 1, "text": "t"})));
+        invalid(qargs(
+            "edit",
+            json!({"item_id": 1, "text": "t", "revision": -1}),
+        ));
+        invalid(qargs(
+            "move",
+            json!({"item_id": 1, "position": 0, "revision": 1}),
+        ));
+        invalid(qargs("add", json!({"text": "  "})));
+        invalid(qargs("remove", json!({})));
+        invalid(qargs("bogus", json!({})));
+        for target in ["", "-x", "--revision"] {
+            invalid(queue_rpc_args("list", target.into(), &json!({})));
+        }
+        for text in ["--revision", "--attach", "--from"] {
+            invalid(qargs("add", json!({"text": text})));
+            invalid(qargs(
+                "edit",
+                json!({"item_id": 1, "text": text, "revision": 1}),
+            ));
+        }
+        assert!(qargs("add", json!({"text": "--revision 3"})).is_ok());
+    }
+
+    #[test]
+    fn queue_error_codes_keep_the_old_names() {
+        assert_eq!(queue_error_code("list"), "queue_failed");
+        assert_eq!(queue_error_code("add"), "queue_add_failed");
+        assert_eq!(queue_error_code("send"), "queue_send_failed");
+        assert_eq!(queue_error_code("remove"), "queue_remove_failed");
+        assert_eq!(queue_error_code("copy"), "queue_copy_failed");
+    }
+
     use super::*;
 
     #[test]

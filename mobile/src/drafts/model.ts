@@ -101,7 +101,7 @@ export type SendOutcome =
   | { kind: "unknown"; operationKey: string };
 
 /** Codes whose outcome is unknown, mirroring `managed::failure` Class::Unknown. */
-const UNKNOWN_CODES = new Set([
+export const UNKNOWN_CODES: ReadonlySet<string> = new Set([
   "wait_timeout",
   "interrupt_partial",
   "ticket_gap",
@@ -155,7 +155,7 @@ export function outcomeOfReceipt(value: unknown): SendOutcome {
  * stderr, `masil-agent: error[CODE]: CODE: detail`, and the managed store
  * wraps codes as `store_unavailable: CODE: detail`.
  */
-function detailCode(detail: string): string | null {
+export function detailCode(detail: string): string | null {
   const printed = /error\[([a-z_]+)\]/.exec(detail)?.[1];
   if (printed) return printed;
   const bare = detail.replace(/^store_unavailable: /, "");

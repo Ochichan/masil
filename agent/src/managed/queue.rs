@@ -236,6 +236,31 @@ fn attachments_of(item: &QueueItem) -> Vec<Attachment> {
     serde_json::from_value(item.attachments.clone()).unwrap_or_default()
 }
 
+/// What a person may do with an item now. This is the one definition every
+/// client (TUI, mobile, endpoint) reads, as the `actions` field of `public`.
+/// The store still enforces the rules (`changeable`, `queue_remove`,
+/// `queue_send`, `queue_add_from`), so a client that ignores this list gets
+/// the same refusals.
+///
+/// `held` is an item of an earlier run. `has_body` is false once the body
+/// was cleared a day after the item was sent.
+pub(crate) fn actions(state: &str, held: bool, has_body: bool) -> Vec<&'static str> {
+    let mut actions = match (held, state) {
+        (false, "staged") => return vec!["edit", "attach", "move", "remove", "send"],
+        // Sending again past the 30 s lease settles a cut-off send; the
+        // host refuses within the lease.
+        (false, "sending") => return vec!["settle"],
+        // Informational: settled by `agent operation resolve KEY`.
+        (false, "unknown") => return vec!["resolve"],
+        (true, _) | (false, "sent" | "not_sent") => vec!["remove"],
+        (false, _) => return Vec::new(),
+    };
+    if has_body {
+        actions.push("copy");
+    }
+    actions
+}
+
 /// What a list shows of an item: its state, a preview, never more of the
 /// body than PREVIEW_CHARS.
 pub(super) fn public(item: &QueueItem, held: bool) -> Value {
@@ -248,6 +273,7 @@ pub(super) fn public(item: &QueueItem, held: bool) -> Value {
         "position": item.position,
         "state": item.state(),
         "held": held,
+        "actions": actions(item.state(), held, body.is_some()),
         "revision": item.revision,
         "preview": preview,
         "bytes": body.map(str::len),
@@ -265,7 +291,8 @@ impl QueueOp {
     pub(crate) fn words(&self) -> Vec<String> {
         let revision = |revision: &i64| ["--revision".to_owned(), revision.to_string()];
         match self {
-            Self::Add { body } => vec!["add".into(), body.clone()],
+            // The endpoint side already verifies the expected identity.
+            Self::Add { body } | Self::AddFor { body, .. } => vec!["add".into(), body.clone()],
             Self::Show { id } => vec!["show".into(), id.to_string()],
             Self::Edit {
                 id,
@@ -315,6 +342,14 @@ pub(crate) enum QueueOp {
     Add {
         body: String,
     },
+    /// An add for the run the text was written against. `queue_op` refuses
+    /// it when the pane runs another run now. The check and the add are not
+    /// one step: a restart between them leaves the item staged on the new
+    /// run, and nothing sends it automatically.
+    AddFor {
+        body: String,
+        run: String,
+    },
     Show {
         id: i64,
     },
@@ -354,7 +389,13 @@ impl Manager {
         let base = PathBuf::from(&agent.cwd);
         match op {
             QueueOp::Add { body } => self.queue_add(&agent, &body, &[], &base).await,
-            QueueOp::Show { id } => self.queue_show(id).await,
+            QueueOp::AddFor { body, run } => {
+                if agent.run != run {
+                    return Err("queue_held: the agent was restarted since this text was written; open the prompt again".into());
+                }
+                self.queue_add(&agent, &body, &[], &base).await
+            }
+            QueueOp::Show { id } => self.queue_show(id, &agent.run).await,
             QueueOp::Edit { id, body, revision } => {
                 self.queue_edit(&agent, id, &body, Some(revision)).await
             }
@@ -426,8 +467,9 @@ impl Manager {
         Ok(json!({"held": held}))
     }
 
-    /// The whole body of one item.
-    pub(crate) async fn queue_show(&self, id: i64) -> Result<Value, String> {
+    /// The whole body of one item. It is held when it belongs to a run other
+    /// than `current_run`, the target agent's run now.
+    pub(crate) async fn queue_show(&self, id: i64, current_run: &str) -> Result<Value, String> {
         let store = self
             .queue_store_for_read()
             .await?
@@ -435,7 +477,7 @@ impl Manager {
         let item = store
             .queue_item(id, now_ms())?
             .ok_or_else(|| format!("target_absent: queued prompt {id} does not exist"))?;
-        let mut value = public(&item, false);
+        let mut value = public(&item, item.run != current_run);
         value["body"] = json!(item.body);
         Ok(value)
     }
@@ -764,6 +806,49 @@ mod tests {
             bytes: 1,
             checked_ms: 0,
         }
+    }
+
+    #[test]
+    fn actions_table() {
+        for held in [true, false] {
+            for state in ["staged", "sending", "sent", "not_sent", "unknown", "other"] {
+                let with = actions(state, held, true);
+                let without = actions(state, held, false);
+                assert!(!without.contains(&"copy"), "{state} {held}");
+                if held {
+                    assert_eq!(with, ["remove", "copy"], "{state}");
+                    assert_eq!(without, ["remove"], "{state}");
+                }
+            }
+        }
+        assert_eq!(
+            actions("staged", false, true),
+            ["edit", "attach", "move", "remove", "send"]
+        );
+        assert_eq!(actions("sending", false, true), ["settle"]);
+        assert_eq!(actions("sent", false, true), ["remove", "copy"]);
+        assert_eq!(actions("sent", false, false), ["remove"]);
+        assert_eq!(actions("not_sent", false, true), ["remove", "copy"]);
+        assert_eq!(actions("unknown", false, true), ["resolve"]);
+        assert!(actions("other", false, true).is_empty());
+    }
+
+    #[test]
+    fn a_held_staged_item_cannot_be_edited_or_sent() {
+        let held = actions("staged", true, true);
+        assert!(!held.contains(&"edit") && !held.contains(&"send"));
+        assert!(!held.contains(&"move") && !held.contains(&"attach"));
+    }
+
+    #[test]
+    fn add_for_uses_the_words_of_add() {
+        let add = QueueOp::Add { body: "x".into() }.words();
+        let add_for = QueueOp::AddFor {
+            body: "x".into(),
+            run: "r".into(),
+        }
+        .words();
+        assert_eq!(add, add_for);
     }
 
     #[test]
