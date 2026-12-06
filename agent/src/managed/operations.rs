@@ -7046,6 +7046,36 @@ mod tests {
         (dir, store)
     }
 
+    /// The sorted feature list of a fresh store plus any `extra` names.
+    fn expected_features(extra: &[&str]) -> Value {
+        let mut names = vec![
+            "arenas",
+            "cache_warmth",
+            "circuit_breakers",
+            "collision_snapshots",
+            "composer_drafts",
+            "dvr_turns",
+            "extensions",
+            "focus_shield",
+            "inbox",
+            "notify",
+            "operations_compaction",
+            "permission_audit_log",
+            "permission_policies",
+            "prompt_queue",
+            "provider_secrets",
+            "remote_links",
+            "restore_plans",
+            "schedules",
+            "turn_audits",
+            "view_preferences",
+            "workspace_closures",
+        ];
+        names.extend_from_slice(extra);
+        names.sort_unstable();
+        json!(names)
+    }
+
     fn request<'a>(digest: &'a str) -> NewOperation<'a> {
         NewOperation {
             namespace: "run:r1",
@@ -8222,32 +8252,7 @@ mod tests {
         assert!(!backup_path(&path).exists());
         let status = store.status().unwrap();
         assert_eq!(status["min_reader"], 2);
-        assert_eq!(
-            status["features"],
-            json!([
-                "arenas",
-                "cache_warmth",
-                "circuit_breakers",
-                "collision_snapshots",
-                "composer_drafts",
-                "dvr_turns",
-                "extensions",
-                "focus_shield",
-                "inbox",
-                "notify",
-                "operations_compaction",
-                "permission_audit_log",
-                "permission_policies",
-                "prompt_queue",
-                "provider_secrets",
-                "remote_links",
-                "restore_plans",
-                "schedules",
-                "turn_audits",
-                "view_preferences",
-                "workspace_closures"
-            ])
-        );
+        assert_eq!(status["features"], expected_features(&[]));
     }
 
     #[test]
@@ -8355,30 +8360,7 @@ mod tests {
         let store = Store::open_path(&path).unwrap();
         assert_eq!(
             store.status().unwrap()["features"],
-            json!([
-                "arenas",
-                "cache_warmth",
-                "circuit_breakers",
-                "collision_snapshots",
-                "composer_drafts",
-                "dvr_turns",
-                "extensions",
-                "focus_shield",
-                "inbox",
-                "later",
-                "notify",
-                "operations_compaction",
-                "permission_audit_log",
-                "permission_policies",
-                "prompt_queue",
-                "provider_secrets",
-                "remote_links",
-                "restore_plans",
-                "schedules",
-                "turn_audits",
-                "view_preferences",
-                "workspace_closures"
-            ])
+            expected_features(&["later"])
         );
     }
 
@@ -8901,32 +8883,7 @@ mod tests {
         apply_features(&mut store.conn, &second, 3).unwrap();
         assert_eq!(
             store.status().unwrap()["features"],
-            json!([
-                "alpha",
-                "arenas",
-                "beta",
-                "cache_warmth",
-                "circuit_breakers",
-                "collision_snapshots",
-                "composer_drafts",
-                "dvr_turns",
-                "extensions",
-                "focus_shield",
-                "gamma",
-                "inbox",
-                "notify",
-                "operations_compaction",
-                "permission_audit_log",
-                "permission_policies",
-                "prompt_queue",
-                "provider_secrets",
-                "remote_links",
-                "restore_plans",
-                "schedules",
-                "turn_audits",
-                "view_preferences",
-                "workspace_closures"
-            ])
+            expected_features(&["alpha", "beta", "gamma"])
         );
     }
 
