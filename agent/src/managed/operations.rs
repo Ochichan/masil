@@ -1718,6 +1718,13 @@ impl Store {
         Ok(tx)
     }
 
+    fn meta_i64(conn: &Connection, name: &str) -> Result<i64, String> {
+        conn.query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .map_err(sql)
+    }
+
     /// Run inside every write transaction, so a long-lived connection
     /// notices a newer binary raising min_reader before it writes again.
     fn check_reader_in(conn: &Connection) -> Result<(), String> {
@@ -4227,13 +4234,7 @@ impl Store {
         if !Self::inbox_table_in(&tx)? {
             return Ok(None);
         }
-        let seq: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'store_seq'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let seq = Self::meta_i64(&tx, "store_seq")?;
         let Some(after) = after else {
             return Ok(Some((Vec::new(), seq)));
         };
@@ -4346,12 +4347,7 @@ impl Store {
             }
             return Ok(AttentionPage::default());
         }
-        let meta = |name: &str| -> Result<i64, String> {
-            tx.query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
-                row.get(0)
-            })
-            .map_err(sql)
-        };
+        let meta = |name: &str| Self::meta_i64(&tx, name);
         let instance = meta("instance")?;
         if query.instance.is_some_and(|expected| expected != instance) {
             return Err("store_replaced: the operation store identity changed".into());
@@ -4451,13 +4447,7 @@ impl Store {
         if !Self::inbox_table_in(&tx)? {
             return Err("store_replaced: the operation store is missing or replaced".into());
         }
-        let instance: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'instance'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let instance = Self::meta_i64(&tx, "instance")?;
         if instance != target.instance {
             return Err("store_replaced: the operation store identity changed".into());
         }
@@ -4482,13 +4472,7 @@ impl Store {
             return Err("identity_mismatch: inbox incident changed or disappeared".into());
         }
         if require_attention {
-            let fence: i64 = tx
-                .query_row(
-                    "SELECT value FROM meta WHERE name = 'inbox_fence'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(sql)?;
+            let fence = Self::meta_i64(&tx, "inbox_fence")?;
             let predicate = inbox_attention_predicate("?1");
             let attentive: bool = tx
                 .query_row(
@@ -4515,13 +4499,7 @@ impl Store {
     }
 
     fn inbox_attention_count_in(conn: &Connection, ceiling: i64) -> Result<i64, String> {
-        let fence: i64 = conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'inbox_fence'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let fence = Self::meta_i64(&conn, "inbox_fence")?;
         let predicate = inbox_attention_predicate("?1");
         conn.query_row(
             &format!("SELECT COUNT(*) FROM inbox_events WHERE {predicate} AND store_seq <= ?2"),
@@ -4733,12 +4711,7 @@ impl Store {
         if !Self::notify_enabled_in(&tx)? {
             return Ok(false);
         }
-        let meta = |name: &str| -> Result<i64, String> {
-            tx.query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
-                row.get(0)
-            })
-            .map_err(sql)
-        };
+        let meta = |name: &str| Self::meta_i64(&tx, name);
         let (cursor, fence, latest) = (
             meta("notify_seq")?,
             meta("inbox_fence")?,
@@ -5333,13 +5306,7 @@ impl Store {
             [INBOX_KEEP],
         )
         .map_err(sql)?;
-        let fence: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'inbox_fence'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let fence = Self::meta_i64(&tx, "inbox_fence")?;
         tx.execute(
             "DELETE FROM inbox_events WHERE observed_ms < ?1",
             [now.saturating_sub(INBOX_RETENTION_MS) as i64],
@@ -5990,13 +5957,7 @@ impl Store {
         if !Self::inbox_table_in(&tx)? {
             return Err("store_replaced: the operation store is missing or replaced".into());
         }
-        let instance: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'instance'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let instance = Self::meta_i64(&tx, "instance")?;
         if instance != target.instance {
             return Err("store_replaced: the operation store identity changed".into());
         }
@@ -6064,26 +6025,14 @@ impl Store {
     /// later stay unread.
     pub fn read_all(&mut self, through: Option<i64>) -> Result<i64, String> {
         let tx = self.begin_write()?;
-        let latest: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'store_seq'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let latest = Self::meta_i64(&tx, "store_seq")?;
         let through = through.unwrap_or(latest).min(latest);
         tx.execute(
             "UPDATE meta SET value = MAX(value, ?1) WHERE name = 'inbox_fence'",
             [through],
         )
         .map_err(sql)?;
-        let fence: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'inbox_fence'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let fence = Self::meta_i64(&tx, "inbox_fence")?;
         tx.commit().map_err(sql)?;
         Ok(fence)
     }
@@ -6097,38 +6046,20 @@ impl Store {
             );
         }
         let tx = self.begin_write()?;
-        let current: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'instance'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let current = Self::meta_i64(&tx, "instance")?;
         if current != instance {
             return Err("store_replaced: the operation store identity changed".into());
         }
         if !Self::inbox_enabled_in(&tx)? {
             return Err("inbox_off: the inbox is off".into());
         }
-        let latest: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'store_seq'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let latest = Self::meta_i64(&tx, "store_seq")?;
         tx.execute(
             "UPDATE meta SET value = MAX(value, ?1) WHERE name = 'inbox_fence'",
             [through.min(latest)],
         )
         .map_err(sql)?;
-        let fence: i64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'inbox_fence'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let fence = Self::meta_i64(&tx, "inbox_fence")?;
         tx.commit().map_err(sql)?;
         Ok(fence)
     }
