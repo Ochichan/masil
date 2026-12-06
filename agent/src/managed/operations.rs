@@ -1390,13 +1390,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
         let version = Self::user_version(&conn)?;
         let minimum: Option<i64> = if version >= SCHEMA_VERSION {
-            conn.query_row(
-                "SELECT value FROM meta WHERE name = 'min_reader'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?
+            Self::min_reader_in(&conn)?
         } else {
             None
         };
@@ -1689,16 +1683,7 @@ impl Store {
 
     /// Refuses a store that a newer, incompatible masil-agent has upgraded.
     fn check_reader(&self) -> Result<(), String> {
-        let minimum: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'min_reader'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
-        reader_allowed(minimum)
+        Self::check_reader_in(&self.conn)
     }
 
     fn apply_features(&mut self) -> Result<(), String> {
@@ -1728,15 +1713,17 @@ impl Store {
     /// Run inside every write transaction, so a long-lived connection
     /// notices a newer binary raising min_reader before it writes again.
     fn check_reader_in(conn: &Connection) -> Result<(), String> {
-        let minimum: Option<i64> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'min_reader'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
-        reader_allowed(minimum)
+        reader_allowed(Self::min_reader_in(conn)?)
+    }
+
+    fn min_reader_in(conn: &Connection) -> Result<Option<i64>, String> {
+        conn.query_row(
+            "SELECT value FROM meta WHERE name = 'min_reader'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)
     }
 
     fn next_seq(tx: &Connection) -> Result<i64, String> {
@@ -6137,15 +6124,7 @@ impl Store {
         )?;
         let version = Self::user_version(&self.conn)?;
         let (minimum, features) = if version >= SCHEMA_VERSION {
-            let minimum: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT value FROM meta WHERE name = 'min_reader'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql)?;
+            let minimum = Self::min_reader_in(&self.conn)?;
             let features = query_vec(
                 &self.conn,
                 "SELECT name FROM schema_features ORDER BY name",
