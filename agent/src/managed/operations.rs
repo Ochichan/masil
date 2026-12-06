@@ -1200,6 +1200,17 @@ where
     query_all(conn, query, params, map)
 }
 
+/// Open `path` without following symlinks, waiting up to `busy` on locks.
+fn open_connection(path: &Path, mode: OpenFlags, busy: Duration) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sql)?;
+    conn.busy_timeout(busy).map_err(sql)?;
+    Ok(conn)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1253,14 +1264,11 @@ fn take_backup(store: &Path) -> Result<PathBuf, String> {
         .to_str()
         .ok_or("store backup path is not UTF-8")?
         .to_owned();
-    let reader = Connection::open_with_flags(
+    let reader = open_connection(
         store,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(sql)?;
-    reader.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+        Duration::from_secs(2),
+    )?;
     let copied = reader
         .execute("VACUUM INTO ?1", [&target])
         .map_err(sql)
@@ -1380,14 +1388,11 @@ impl Store {
         };
         super::store::validate_private_metadata(&metadata, "operation store")?;
         // Read-only: no migration, no journal-mode change, no instance.
-        let conn = Connection::open_with_flags(
+        let conn = open_connection(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(sql)?;
-        conn.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            Duration::from_secs(2),
+        )?;
         let version = Self::user_version(&conn)?;
         let minimum: Option<i64> = if version >= SCHEMA_VERSION {
             Self::min_reader_in(&conn)?
@@ -1445,14 +1450,11 @@ impl Store {
             return Ok(Vec::new());
         };
         super::store::validate_private_metadata(&metadata, "operation store")?;
-        let conn = Connection::open_with_flags(
+        let conn = open_connection(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(sql)?;
-        conn.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            Duration::from_secs(2),
+        )?;
         if Self::user_version(&conn)? < SCHEMA_VERSION {
             return Ok(Vec::new());
         }
@@ -1464,41 +1466,35 @@ impl Store {
             [],
             |row| row.get::<_, String>(0),
         )?;
-        if Self::inbox_enabled_in(&conn)? && !features.iter().any(|name| name == "inbox") {
-            features.push("inbox".into());
+        let mut add = |name: &str| {
+            if !features.iter().any(|have| have == name) {
+                features.push(name.into());
+            }
+        };
+        if Self::inbox_enabled_in(&conn)? {
+            add("inbox");
         }
-        if Self::notify_enabled_in(&conn)? && !features.iter().any(|name| name == "notify") {
-            features.push("notify".into());
+        if Self::notify_enabled_in(&conn)? {
+            add("notify");
         }
-        let schedules = Self::table_exists(&conn, "schedules")?;
-        if schedules
-            && conn
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM schedules WHERE enabled = 1)",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sql)?
-            && !features.iter().any(|name| name == "schedules")
+        if Self::table_exists(&conn, "schedules")?
+            && Self::exists_in(
+                &conn,
+                "SELECT EXISTS (SELECT 1 FROM schedules WHERE enabled = 1)",
+            )?
         {
-            features.push("schedules".into());
+            add("schedules");
         }
-        let extensions = Self::table_exists(&conn, "extensions")?;
-        if extensions
-            && conn
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM extensions WHERE enabled = 1 AND state != 'failed' AND state != 'stopped')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sql)?
-            && !features.iter().any(|name| name == "extensions")
+        if Self::table_exists(&conn, "extensions")?
+            && Self::exists_in(
+                &conn,
+                "SELECT EXISTS (SELECT 1 FROM extensions WHERE enabled = 1 AND state != 'failed' AND state != 'stopped')",
+            )?
         {
-            features.push("extensions".into());
+            add("extensions");
         }
         // A link counts while its endpoint is still configured and on.
-        let links = Self::table_exists(&conn, "remote_links")?;
-        if links {
+        if Self::table_exists(&conn, "remote_links")? {
             let wanted: Vec<(String, Option<String>)> = query_all(
                 &conn,
                 "SELECT endpoint, config_root FROM remote_links WHERE desired = 'connected'",
@@ -1509,23 +1505,15 @@ impl Store {
                 super::endpoints::load_in(root.as_deref().map(Path::new))
                     .is_ok_and(|all| all.iter().any(|e| e.id == *endpoint && e.enabled))
             });
-            if live && !features.iter().any(|name| name == "remote") {
-                features.push("remote".into());
+            if live {
+                add("remote");
             }
         }
         // An `--answers` run keeps its secret until the coordinator sees it end.
-        let secrets = Self::table_exists(&conn, "provider_secrets")?;
-        if secrets
-            && conn
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM provider_secrets)",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sql)?
-            && !features.iter().any(|name| name == "answers")
+        if Self::table_exists(&conn, "provider_secrets")?
+            && Self::exists_in(&conn, "SELECT EXISTS (SELECT 1 FROM provider_secrets)")?
         {
-            features.push("answers".into());
+            add("answers");
         }
         features.sort();
         Ok(features)
@@ -1534,13 +1522,7 @@ impl Store {
     /// Random identity of this database, recorded in the server so that a
     /// store deleted under a running server is noticed instead of recreated.
     pub fn instance(&self) -> Result<i64, String> {
-        self.conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'instance'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)
+        Self::meta_i64(&self.conn, "instance")
     }
 
     /// A store at `path`, for tests of code outside this module.
@@ -1576,14 +1558,11 @@ impl Store {
                 rusqlite::version()
             ));
         }
-        let conn = Connection::open_with_flags(
+        let conn = open_connection(
             path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(sql)?;
-        conn.busy_timeout(Duration::from_secs(2)).map_err(sql)?;
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+            Duration::from_secs(2),
+        )?;
         let mode: String = conn
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
             .map_err(sql)?;
@@ -3189,14 +3168,11 @@ impl Store {
 
     fn readonly_at(path: PathBuf, metadata: &fs::Metadata) -> Result<Option<Self>, String> {
         super::store::validate_private_metadata(metadata, "operation store")?;
-        let conn = Connection::open_with_flags(
+        let conn = open_connection(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(sql)?;
-        conn.busy_timeout(Duration::from_millis(200)).map_err(sql)?;
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            Duration::from_millis(200),
+        )?;
         if Self::user_version(&conn)? < SCHEMA_VERSION {
             return Ok(None);
         }
@@ -3851,6 +3827,10 @@ impl Store {
         .map_err(sql)
     }
 
+    fn exists_in(conn: &Connection, query: &str) -> Result<bool, String> {
+        conn.query_row(query, [], |row| row.get(0)).map_err(sql)
+    }
+
     fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -3861,12 +3841,10 @@ impl Store {
     }
 
     fn inbox_table_in(tx: &Connection) -> Result<bool, String> {
-        tx.query_row(
+        Self::exists_in(
+            tx,
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'inbox_events')",
-            [],
-            |row| row.get(0),
         )
-        .map_err(sql)
     }
 
     /// Settles an endpoint's open merged events (`remote_disconnected` and
@@ -4446,16 +4424,18 @@ impl Store {
         Self::inbox_enabled_in(&self.conn)
     }
 
-    fn inbox_enabled_in(conn: &Connection) -> Result<bool, String> {
+    fn meta_flag_in(conn: &Connection, name: &str) -> Result<bool, String> {
         Ok(conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'inbox_enabled'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
+            .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+                row.get::<_, i64>(0)
+            })
             .optional()
             .map_err(sql)?
             == Some(1))
+    }
+
+    fn inbox_enabled_in(conn: &Connection) -> Result<bool, String> {
+        Self::meta_flag_in(conn, "inbox_enabled")
     }
 
     /// Runs an inbox write inside a savepoint of an operation's
@@ -4517,15 +4497,7 @@ impl Store {
     // Notifications.
 
     fn notify_enabled_in(conn: &Connection) -> Result<bool, String> {
-        Ok(conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'notify_enabled'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(sql)?
-            == Some(1))
+        Self::meta_flag_in(conn, "notify_enabled")
     }
 
     pub fn notify_enabled(&self) -> Result<bool, String> {
