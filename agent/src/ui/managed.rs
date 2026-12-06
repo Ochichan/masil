@@ -1135,7 +1135,14 @@ impl Dialog {
         let queue = (self.queues()
             && cancel_width > 0
             && queue_width + 1 + cancel_width + 1 + submit_width <= inner.width)
-            .then(|| Rect::new(cancel.x.saturating_sub(queue_width + 1), button_y, queue_width, 1));
+            .then(|| {
+                Rect::new(
+                    cancel.x.saturating_sub(queue_width + 1),
+                    button_y,
+                    queue_width,
+                    1,
+                )
+            });
         let submit_style = if self.pressed == Some(DialogHit::Submit) {
             Style::default()
                 .bg(palette.warning)
@@ -4575,7 +4582,9 @@ fn queue_task(
         let done = match op {
             Some(op) => {
                 let kind = match &op {
-                    QueueOp::Add { .. } | QueueOp::AddFor { .. } | QueueOp::AddFrom { .. } => "added",
+                    QueueOp::Add { .. } | QueueOp::AddFor { .. } | QueueOp::AddFrom { .. } => {
+                        "added"
+                    }
                     QueueOp::Show { .. } => "show",
                     QueueOp::Edit { .. } => "saved",
                     QueueOp::Attach { .. } => "attached",
@@ -4982,7 +4991,10 @@ fn queue_dialog(
             ActionResult::Receipt(message(
                 language,
                 format!("Queued for {}; send it from the queue (e)", subject(&agent)),
-                format!("{} 대기열에 넣었습니다. 대기열(e)에서 보내세요", subject(&agent)),
+                format!(
+                    "{} 대기열에 넣었습니다. 대기열(e)에서 보내세요",
+                    subject(&agent)
+                ),
             ))
         });
         action_message(

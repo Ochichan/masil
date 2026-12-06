@@ -4,7 +4,9 @@
 //! unknown. See docs/design/state-and-recovery.md sections 4–5.
 
 use super::inbox::{AttentionPage, AttentionQuery, InboxItem, InboxTarget, WAITING};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -1677,6 +1679,19 @@ impl Store {
         apply_features(&mut self.conn, FEATURES, now_ms())
     }
 
+    fn begin_immediate(&mut self) -> Result<Transaction<'_>, String> {
+        self.conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)
+    }
+
+    /// An immediate transaction that first applies the min_reader check.
+    fn begin_write(&mut self) -> Result<Transaction<'_>, String> {
+        let tx = self.begin_immediate()?;
+        Self::check_reader_in(&tx)?;
+        Ok(tx)
+    }
+
     /// Run inside every write transaction, so a long-lived connection
     /// notices a newer binary raising min_reader before it writes again.
     fn check_reader_in(conn: &Connection) -> Result<(), String> {
@@ -1736,11 +1751,7 @@ impl Store {
         legacy: &[(String, RestoreTarget)],
         now: u64,
     ) -> Result<(i64, bool), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         tx.execute(
             "DELETE FROM restore_plans WHERE updated_ms < ?1
              AND (snapshot_sha256 NOT LIKE 'workspace:%' OR NOT EXISTS (
@@ -1829,11 +1840,7 @@ impl Store {
         self.conn
             .execute_batch("PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;")
             .map_err(sql)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         for (kind, target, seq) in targets {
             tx.execute(
                 "INSERT INTO workspace_closures VALUES (?1,?2,?3,?4,?5,'explicit_delete',?6)
@@ -1902,11 +1909,7 @@ impl Store {
         {
             return Err("invalid workspace binding identity".into());
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         for (slot, session, window, index, pane, link) in bindings {
             Self::workspace_object("session", session)?;
             Self::workspace_object("window", window)?;
@@ -2221,11 +2224,7 @@ impl Store {
         outcome: bool,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         type PlacementRow = (
             Option<String>,
             Option<String>,
@@ -2274,11 +2273,7 @@ impl Store {
         target: &RestoreTarget,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let previous: Option<Option<String>> = tx
             .query_row(
                 "SELECT boot FROM restore_targets WHERE plan_id=?1 AND target=?2",
@@ -2301,11 +2296,7 @@ impl Store {
         target: &RestoreTarget,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         Self::restore_set_in(&tx, plan, name, target, now)?;
         tx.commit().map_err(sql)
     }
@@ -2520,10 +2511,7 @@ impl Store {
         let Some(slot) = prompt_slot(record) else {
             return Ok(());
         };
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         if prompt_persists_slot(&record.state) {
             Self::set_prompt_sequence_in(&tx, run, slot)?;
         } else {
@@ -2556,10 +2544,7 @@ impl Store {
         let run = new.run.ok_or("invalid prompt operation run")?;
         self.enable_prompt_core_ledger()?;
         self.check_wal_pressure()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         let next = Self::prompt_next_in(&tx, run)?;
         let slot = requested_slot.unwrap_or(next);
         if slot == 0 || slot > next {
@@ -2616,10 +2601,7 @@ impl Store {
         queued: Option<&QueuedPrompt<'_>>,
     ) -> Result<Admission, String> {
         self.check_wal_pressure()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         let admission = Self::admit_in(&tx, new, intent, now, queued)?;
         tx.commit().map_err(sql)?;
         Ok(admission)
@@ -2784,10 +2766,7 @@ impl Store {
         evidence: Option<&Value>,
         now: u64,
     ) -> Result<Record, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         let current: Option<String> = tx
             .query_row(
                 "SELECT state FROM operations WHERE id = ?1 AND ticket = ?2",
@@ -2823,10 +2802,7 @@ impl Store {
         evidence: Option<&Value>,
         now: u64,
     ) -> Result<Record, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         let current: Option<String> = tx
             .query_row(
                 "SELECT state FROM operations WHERE id = ?1 AND ticket = ?2",
@@ -2858,10 +2834,7 @@ impl Store {
         if state == DISPATCHING || state == UNKNOWN {
             return Err("invalid operation transition".into());
         }
-        let mut tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let mut tx = self.begin_immediate()?;
         let seq = Self::next_seq(&tx)?;
         let changed = tx
             .execute(
@@ -2924,10 +2897,7 @@ impl Store {
         if state == DISPATCHING {
             return Err("invalid operation transition".into());
         }
-        let mut tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let mut tx = self.begin_immediate()?;
         let seq = Self::next_seq(&tx)?;
         let changed = tx
             .execute(
@@ -3158,10 +3128,7 @@ impl Store {
         boot: &str,
         now: u64,
     ) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         let candidates = {
             let mut statement = tx
                 .prepare(
@@ -3373,11 +3340,7 @@ impl Store {
         change: &ViewChange,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         match change {
             ViewChange::View(view) => tx.execute(
                 "INSERT INTO view_preferences (profile, view, ui, updated_ms) VALUES (?1, ?2, '{}', ?3)
@@ -3408,11 +3371,7 @@ impl Store {
     where
         F: FnOnce(&mut serde_json::Map<String, Value>) -> Result<(), String>,
     {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let stored: Option<String> = tx
             .query_row(
                 "SELECT ui FROM view_preferences WHERE profile = ?1",
@@ -3536,11 +3495,7 @@ impl Store {
         let encoded = serde_json::to_string(attachments).map_err(|error| error.to_string())?;
         let bytes = body.len() + encoded.len();
         let empty = is_empty(body, attachments);
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let saved = match base {
             None => {
                 let taken: Option<String> = tx
@@ -3634,11 +3589,7 @@ impl Store {
         profile: &str,
         base: super::composer_drafts::Base<'_>,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let stored = tx
             .query_row(
                 &format!(
@@ -3671,11 +3622,7 @@ impl Store {
         id: &str,
         unknown: Option<&str>,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         tx.execute(
             "UPDATE composer_drafts SET send_unknown = ?3 WHERE id = ?1 AND profile = ?2",
             params![id, profile, unknown],
@@ -3694,11 +3641,7 @@ impl Store {
         now: u64,
     ) -> Result<super::composer_drafts::Saved, String> {
         use super::composer_drafts::Saved;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let stored = Self::draft_at_in(&tx, profile, base)?.ok_or(DRAFT_GONE)?;
         if stored.owner.same_run(owner) {
             return Ok(Saved::Kept {
@@ -3864,11 +3807,7 @@ impl Store {
         limit: i64,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         if enabled {
             let on: i64 = tx
                 .query_row(
@@ -3976,11 +3915,7 @@ impl Store {
         config_root: Option<&str>,
         now: u64,
     ) -> Result<LinkRow, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let desired = if connected { "connected" } else { "stopped" };
         tx.execute(
             "INSERT INTO remote_links (endpoint, desired, revision, ssh_auth_sock, config_root, changed_ms)
@@ -4043,11 +3978,7 @@ impl Store {
         resolution: &str,
         now: u64,
     ) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let settled = Self::link_settle_in(&tx, endpoint, resolution, now)?;
         tx.commit().map_err(sql)?;
         Ok(settled)
@@ -4070,11 +4001,7 @@ impl Store {
         seed: bool,
         now: u64,
     ) -> Result<Option<usize>, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let link: Option<(String, i64, Option<i64>, Option<i64>)> = tx
             .query_row(
                 "SELECT desired, revision, instance, cursor FROM remote_links WHERE endpoint = ?1",
@@ -4192,11 +4119,7 @@ impl Store {
         open: &[i64],
         now: u64,
     ) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         if !Self::inbox_table_in(&tx)? {
             return Ok(0);
         }
@@ -4724,11 +4647,7 @@ impl Store {
     }
 
     pub fn set_inbox_enabled(&mut self, enabled: bool) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         // In the same transaction as `set_notify`'s check, so the two never
         // end up as notifications on with the inbox off.
         if !enabled && Self::notify_enabled_in(&tx)? {
@@ -4745,11 +4664,7 @@ impl Store {
     /// Idempotently registers a coordinator feature (e.g. `auto_turn_checkpoint`,
     /// `audit`, `collision`, `guard`). Returns true if the feature was newly added.
     pub fn enable_coordinator_feature(&mut self, name: &str, now: u64) -> Result<bool, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let changed = tx
             .execute(
                 "INSERT OR IGNORE INTO coordinator_features (name, enabled_ms) VALUES (?1, ?2)",
@@ -4762,11 +4677,7 @@ impl Store {
 
     /// Removes a coordinator feature registration. Returns true if it was present.
     pub fn disable_coordinator_feature(&mut self, name: &str) -> Result<bool, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let changed = tx
             .execute("DELETE FROM coordinator_features WHERE name = ?1", [name])
             .map_err(sql)?;
@@ -4797,11 +4708,7 @@ impl Store {
     /// on again keeps the cursor. Either way `env` replaces the environment
     /// the routes run in.
     pub fn set_notify(&mut self, enabled: bool, env: &[(String, String)]) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         if enabled && !Self::inbox_enabled_in(&tx)? {
             return Err("inbox_in_use: the inbox was switched off meanwhile; run `masil-agent agent notify enable` again".into());
         }
@@ -4905,11 +4812,7 @@ impl Store {
             observed: i64,
             closed: bool,
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         if !Self::notify_enabled_in(&tx)? {
             return Ok(false);
         }
@@ -5014,11 +4917,7 @@ impl Store {
 
     /// How sending went for claimed rows.
     pub fn notify_outcome(&mut self, rows: &[i64], outcome: &str) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         for row in rows {
             tx.execute(
                 "UPDATE notify_log SET outcome = ?2 WHERE id = ?1",
@@ -5086,11 +4985,7 @@ impl Store {
         action: &Value,
         now: u64,
     ) -> Result<ScheduleRow, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let count: i64 = tx
             .query_row("SELECT COUNT(*) FROM schedules", [], |row| row.get(0))
             .map_err(sql)?;
@@ -5123,11 +5018,7 @@ impl Store {
         enabled: bool,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         Self::schedule_named_in(&tx, name)?;
         tx.execute(
             "UPDATE schedules SET enabled = ?2, changed_ms = ?3 WHERE name = ?1",
@@ -5138,11 +5029,7 @@ impl Store {
     }
 
     pub fn schedule_remove(&mut self, name: &str) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let row = Self::schedule_named_in(&tx, name)?;
         tx.execute("DELETE FROM schedule_runs WHERE schedule_id = ?1", [row.id])
             .map_err(sql)?;
@@ -5190,11 +5077,7 @@ impl Store {
         run: Option<i64>,
         now: u64,
     ) -> Result<ScheduleClaim, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let current: Option<(String, bool, i64)> = tx
             .query_row(
                 "SELECT name, enabled, changed_ms FROM schedules WHERE id = ?1",
@@ -5290,11 +5173,7 @@ impl Store {
         result: &Value,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         tx.execute(
             "UPDATE schedule_runs SET state = ?3, ended_ms = ?4, result = ?5
              WHERE schedule_id = ?1 AND due_ms = ?2 AND state = 'running'",
@@ -5307,11 +5186,7 @@ impl Store {
     /// Runs a coordinator that ended left `running`: started before
     /// `before_ms`, their outcome is unknown. They are never run again.
     pub fn schedule_settle(&mut self, before_ms: u64, now: u64) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let settled = tx
             .execute(
                 "UPDATE schedule_runs SET state = 'unknown', ended_ms = ?2
@@ -5396,10 +5271,7 @@ impl Store {
     /// Records one attention event if the inbox is on; an existing event
     /// with the same source key is left as it is. Returns the new event ID.
     pub fn record_event(&mut self, event: &InboxEvent<'_>) -> Result<Option<i64>, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         let id = Self::inbox_insert_in(&tx, event)?;
         tx.commit().map_err(sql)?;
         Ok(id)
@@ -5615,11 +5487,7 @@ impl Store {
         resolution: &str,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         if !Self::inbox_enabled_in(&tx)? {
             return Ok(());
         }
@@ -5727,11 +5595,7 @@ impl Store {
         attachments: &Value,
         now: u64,
     ) -> Result<QueueItem, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         Self::queue_retention_in(&tx, now)?;
         let attachments = attachments.to_string();
         Self::queue_quota_in(&tx, run, 1, (body.len() + attachments.len()) as i64)?;
@@ -5765,11 +5629,7 @@ impl Store {
         drafts: &[String],
         now: u64,
     ) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         Self::queue_retention_in(&tx, now)?;
         let mut waiting: std::collections::HashSet<String> = {
             let mut statement = tx
@@ -5848,11 +5708,7 @@ impl Store {
         change: QueueChange,
         now: u64,
     ) -> Result<QueueItem, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         Self::queue_retention_in(&tx, now)?;
         let item = Self::queue_item_in(&tx, id, now)?
             .ok_or_else(|| format!("target_absent: queued prompt {id} does not exist"))?;
@@ -5924,11 +5780,7 @@ impl Store {
         live_runs: &HashSet<String>,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         Self::queue_retention_in(&tx, now)?;
         let item = Self::queue_item_in(&tx, id, now)?
             .ok_or_else(|| format!("target_absent: queued prompt {id} does not exist"))?;
@@ -5945,11 +5797,7 @@ impl Store {
     /// The reason the last send of an item did not go out; not a change of
     /// its content, so the revision stays.
     pub fn queue_note(&mut self, id: i64, note: &str, now: u64) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         tx.execute(
             "UPDATE prompt_queue SET note = ?2, updated_ms = ?3 WHERE id = ?1",
             params![id, note.chars().take(512).collect::<String>(), now as i64],
@@ -6011,11 +5859,7 @@ impl Store {
         evidence: &Value,
         now: u64,
     ) -> Result<bool, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let seq = Self::next_seq(&tx)?;
         let changed = tx
             .execute(
@@ -6056,11 +5900,7 @@ impl Store {
         evidence: &Value,
         now: u64,
     ) -> Result<bool, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let seq = Self::next_seq(&tx)?;
         let changed = tx
             .execute(
@@ -6094,11 +5934,7 @@ impl Store {
         resolution: &str,
         now: u64,
     ) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let open: Vec<(i64, Option<String>)> = {
             let mut statement = tx
                 .prepare(
@@ -6139,11 +5975,7 @@ impl Store {
         resolution: &str,
         now: u64,
     ) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let mut changed = 0;
         for kind in kinds {
             changed += tx
@@ -6166,11 +5998,7 @@ impl Store {
         secret: &str,
         now: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         tx.execute(
             "INSERT INTO provider_secrets VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (run) DO UPDATE SET provider = ?2, secret = ?3, created_ms = ?4",
@@ -6195,11 +6023,7 @@ impl Store {
     /// Forgets secrets of runs that are no longer live, after a grace for a
     /// run registering meanwhile, and every secret past the retention.
     pub fn prune_secrets(&mut self, live: &HashSet<String>, now: u64) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let rows = {
             let mut statement = tx
                 .prepare("SELECT run, created_ms FROM provider_secrets")
@@ -6246,11 +6070,7 @@ impl Store {
     /// Resolves the open events of a run that ended, observed before `before`;
     /// later events belong to a pane the caller had not seen yet.
     pub fn resolve_ended_run(&mut self, run: &str, before: u64, now: u64) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         if !Self::inbox_enabled_in(&tx)? {
             return Ok(0);
         }
@@ -6268,11 +6088,7 @@ impl Store {
 
     /// Marks events read by ID; unknown IDs are reported back.
     pub fn ack_events(&mut self, ids: &[i64], now: u64) -> Result<Vec<i64>, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let mut missing = Vec::new();
         for id in ids {
             let found: Option<i64> = tx
@@ -6300,11 +6116,7 @@ impl Store {
     /// target. This does not resolve or approve provider state.
     pub fn ack_inbox_target(&mut self, target: &InboxTarget, now: u64) -> Result<(), String> {
         target.validate()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         if !Self::inbox_table_in(&tx)? {
             return Err("store_replaced: the operation store is missing or replaced".into());
         }
@@ -6348,11 +6160,7 @@ impl Store {
     /// up to a sequence a client displayed, or recorded before the moment a
     /// command read the agent. Unknown outcomes are read one by one.
     pub fn ack_run(&mut self, run: &str, through: Through, now: u64) -> Result<usize, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let (seq, before) = match through {
             Through::Seq(seq) => (seq, i64::MAX),
             Through::Before(at) => (i64::MAX, at as i64),
@@ -6385,11 +6193,7 @@ impl Store {
     /// Marks everything up to `through` (default: now) read; events written
     /// later stay unread.
     pub fn read_all(&mut self, through: Option<i64>) -> Result<i64, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let latest: i64 = tx
             .query_row(
                 "SELECT value FROM meta WHERE name = 'store_seq'",
@@ -6422,11 +6226,7 @@ impl Store {
                 "invalid_argument: inbox fence must be nonnegative and instance positive".into(),
             );
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
-        Self::check_reader_in(&tx)?;
+        let tx = self.begin_write()?;
         let current: i64 = tx
             .query_row(
                 "SELECT value FROM meta WHERE name = 'instance'",
@@ -6606,10 +6406,7 @@ impl Store {
     // ── Phase 1A: turn_audits CRUD ───────────────────────────────────────────
 
     pub fn record_turn_audit(&mut self, record: &TurnAuditRecord) -> Result<i64, String> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql)?;
+        let tx = self.begin_immediate()?;
         let claim_val: Option<i64> = record.claim_verified.map(i64::from);
         tx.execute(
             "INSERT INTO turn_audits
