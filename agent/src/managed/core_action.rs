@@ -2799,13 +2799,7 @@ impl CoordinatorActions {
                 continue;
             }
             let evidence = json!({"path": "core_ledger", "reconciled": "boot_mismatch"});
-            let record = store.finish(
-                &ticket_for(&record),
-                UNKNOWN,
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?;
+            let record = reconcile_finish(&mut store, &record, UNKNOWN, &evidence)?;
             store.note_prompt_result(&record)?;
         }
         Ok(())
@@ -5331,20 +5325,9 @@ impl CoordinatorActions {
                         _ => None,
                     });
                 match settled {
-                    Some(state) => store.settle_unknown(
-                        &current,
-                        state,
-                        "core_ledger_reconcile",
-                        Some(&evidence),
-                        now_ms(),
-                    )?,
-                    None => store.note_unknown(
-                        &current,
-                        "core_ledger_result",
-                        "core_ledger_reconcile",
-                        Some(&evidence),
-                        now_ms(),
-                    )?,
+                    Some(state) => reconcile_settle(&mut store, current, state, &evidence)?,
+                    None => reconcile_note_result(&mut store, &current, &evidence)
+                        .unwrap_or(Ok(current))?,
                 }
             } else if !has_receipt && current.state == super::operations::DISPATCHING {
                 let state = prompt_core_state(&current, &entry.result).unwrap_or_else(|| {
@@ -5356,13 +5339,7 @@ impl CoordinatorActions {
                         _ => UNKNOWN,
                     }
                 });
-                store.finish(
-                    &ticket_for(&current),
-                    state,
-                    "core_ledger_reconcile",
-                    Some(&evidence),
-                    now_ms(),
-                )?
+                reconcile_finish(&mut store, &current, state, &evidence)?
             } else {
                 current
             };
@@ -5395,13 +5372,7 @@ impl CoordinatorActions {
                 continue;
             }
             let evidence = json!({"path": "core_ledger", "reconciled": "boot_mismatch"});
-            let current = store.finish(
-                &ticket_for(&current),
-                UNKNOWN,
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?;
+            let current = reconcile_finish(&mut store, &current, UNKNOWN, &evidence)?;
             store.note_prompt_result(&current)?;
         }
 
@@ -5448,25 +5419,7 @@ impl CoordinatorActions {
                         "path": "core_ledger",
                         "reconciled": "recorded_input_result",
                     });
-                    let current = if current.state == super::operations::DISPATCHING {
-                        store.finish(
-                            &ticket_for(&current),
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?
-                    } else if current.state == UNKNOWN {
-                        store.settle_unknown(
-                            &current,
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?
-                    } else {
-                        current
-                    };
+                    let current = reconcile_settle(&mut store, current, state, &evidence)?;
                     store.note_prompt_result(&current)?;
                     continue;
                 }
@@ -5489,13 +5442,7 @@ impl CoordinatorActions {
                             "path": "core_ledger",
                             "reconciled": reconciled,
                         });
-                        let current = store.finish(
-                            &ticket_for(&current),
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?;
+                        let current = reconcile_finish(&mut store, &current, state, &evidence)?;
                         store.note_prompt_result(&current)?;
                     }
                 }
@@ -5542,19 +5489,13 @@ impl CoordinatorActions {
             let evidence = unresolved
                 .unwrap_or_else(|| json!({"path": "core_ledger", "reconciled": "not_applied"}));
             if current.state == super::operations::DISPATCHING {
-                let current = store.finish(
-                    &ticket_for(&current),
-                    state,
-                    "core_ledger_reconcile",
-                    Some(&evidence),
-                    now_ms(),
-                )?;
+                let current = reconcile_finish(&mut store, &current, state, &evidence)?;
                 store.note_prompt_result(&current)?;
             } else if state != UNKNOWN {
                 let current = store.settle_unknown(
                     &current,
                     state,
-                    "core_ledger_reconcile",
+                    RECONCILE_SOURCE,
                     Some(&evidence),
                     now_ms(),
                 )?;
@@ -7195,6 +7136,67 @@ fn ticket_for(record: &Record) -> Ticket {
     }
 }
 
+const RECONCILE_SOURCE: &str = "core_ledger_reconcile";
+
+/// Finishes a dispatching record with reconcile evidence.
+fn reconcile_finish(
+    store: &mut Store,
+    record: &Record,
+    state: &str,
+    evidence: &Value,
+) -> Result<Record, String> {
+    store.finish(
+        &ticket_for(record),
+        state,
+        RECONCILE_SOURCE,
+        Some(evidence),
+        now_ms(),
+    )
+}
+
+/// Records a final `state` for a dispatching or unknown record by the call
+/// its current state allows. Any other state is returned unchanged.
+fn reconcile_settle(
+    store: &mut Store,
+    current: Record,
+    state: &str,
+    evidence: &Value,
+) -> Result<Record, String> {
+    match current.state.as_str() {
+        DISPATCHING => reconcile_finish(store, &current, state, evidence),
+        UNKNOWN => {
+            store.settle_unknown(&current, state, RECONCILE_SOURCE, Some(evidence), now_ms())
+        }
+        _ => Ok(current),
+    }
+}
+
+/// Appends a ledger answer to a dispatching or unknown record without
+/// deciding it. `None` means the record is in neither state.
+fn reconcile_note_result(
+    store: &mut Store,
+    current: &Record,
+    evidence: &Value,
+) -> Option<Result<Record, String>> {
+    match current.state.as_str() {
+        DISPATCHING => Some(store.note_dispatch(
+            &ticket_for(current),
+            "core_ledger_result",
+            RECONCILE_SOURCE,
+            Some(evidence),
+            now_ms(),
+        )),
+        UNKNOWN => Some(store.note_unknown(
+            current,
+            "core_ledger_result",
+            RECONCILE_SOURCE,
+            Some(evidence),
+            now_ms(),
+        )),
+        _ => None,
+    }
+}
+
 /// A retained entry is ours only when both its ticket and operation-key
 /// digest match. Tickets alone are boot-local and a stale SQLite intent must
 /// never retire another operation's ledger slot.
@@ -7344,23 +7346,7 @@ fn record_two_step_entry(
         return Ok(current);
     }
     let evidence = ledger_result_evidence(entry);
-    match current.state.as_str() {
-        DISPATCHING => store.note_dispatch(
-            &ticket_for(&current),
-            "core_ledger_result",
-            "core_ledger_reconcile",
-            Some(&evidence),
-            now_ms(),
-        ),
-        UNKNOWN => store.note_unknown(
-            &current,
-            "core_ledger_result",
-            "core_ledger_reconcile",
-            Some(&evidence),
-            now_ms(),
-        ),
-        _ => Ok(current),
-    }
+    reconcile_note_result(store, &current, &evidence).unwrap_or(Ok(current))
 }
 
 /// Settles a dispatching or unknown two-step record as `decide_two_step`
@@ -7368,29 +7354,13 @@ fn record_two_step_entry(
 /// receipt does not already carry the reason: reconcile runs on every
 /// connection.
 fn apply_two_step(store: &mut Store, record: &Record) -> Result<Record, String> {
-    let now = now_ms();
     let updated = match (decide_two_step(record), record.state.as_str()) {
-        (TwoStepDecision::Final(state), DISPATCHING) => store.finish(
-            &ticket_for(record),
-            state,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence("settled")),
-            now,
-        )?,
-        (TwoStepDecision::Final(state), UNKNOWN) => store.settle_unknown(
-            record,
-            state,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence("settled")),
-            now,
-        )?,
-        (TwoStepDecision::StayUnknown(reason), DISPATCHING) => store.finish(
-            &ticket_for(record),
-            UNKNOWN,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence(reason)),
-            now,
-        )?,
+        (TwoStepDecision::Final(state), DISPATCHING | UNKNOWN) => {
+            reconcile_settle(store, record.clone(), state, &two_step_evidence("settled"))?
+        }
+        (TwoStepDecision::StayUnknown(reason), DISPATCHING) => {
+            reconcile_finish(store, record, UNKNOWN, &two_step_evidence(reason))?
+        }
         (TwoStepDecision::StayUnknown(reason), UNKNOWN) => {
             let said = record
                 .receipts
@@ -7403,9 +7373,9 @@ fn apply_two_step(store: &mut Store, record: &Record) -> Result<Record, String> 
                 store.note_unknown(
                     record,
                     "core_ledger_result",
-                    "core_ledger_reconcile",
+                    RECONCILE_SOURCE,
                     Some(&two_step_evidence(reason)),
-                    now,
+                    now_ms(),
                 )?
             }
         }
@@ -7455,22 +7425,9 @@ async fn reconcile_two_step(
         {
             evidence["queued_bytes"] = json!(queued_bytes);
         }
-        current = match current.state.as_str() {
-            DISPATCHING => store.note_dispatch(
-                &ticket_for(&current),
-                "core_ledger_result",
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?,
-            UNKNOWN => store.note_unknown(
-                &current,
-                "core_ledger_result",
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?,
-            _ => return Ok(()),
+        current = match reconcile_note_result(store, &current, &evidence) {
+            Some(noted) => noted?,
+            None => return Ok(()),
         };
     }
     let current = store
@@ -7615,7 +7572,7 @@ fn record_orphan(store: &mut Store, boot: &str, entry: &LedgerEntry) -> Result<(
         store.finish(
             &ticket,
             UNKNOWN,
-            "core_ledger_reconcile",
+            RECONCILE_SOURCE,
             Some(&evidence),
             now_ms(),
         )?;
@@ -7626,6 +7583,13 @@ fn record_orphan(store: &mut Store, boot: &str, entry: &LedgerEntry) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_actions() -> CoordinatorActions {
+        CoordinatorActions::new(
+            PathBuf::from("/nonexistent/masil-test.sock"),
+            Arc::new(PaneActionLocks::default()),
+        )
+    }
 
     fn reply(result: &str) -> Value {
         json!({
@@ -8359,10 +8323,7 @@ mod tests {
 
     #[test]
     fn only_a_focus_consumes_the_fresh_baseline() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         actions.fresh_baseline.store(true, Ordering::SeqCst);
         let focus = ControlAction::parse(&focus_params()).unwrap();
         let other = ControlAction::Close {
@@ -8559,10 +8520,7 @@ mod tests {
         let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
             panic!("not a focus action");
         };
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (mut core, _frames, mut received) = wired_test_client();
         core.core_boot_id = "fedcba98-7654-4cba-8765-43210fedcba9".into();
         let ticket = core.next_ticket();
@@ -8587,10 +8545,7 @@ mod tests {
         let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
             panic!("not a focus action");
         };
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (mut core, _frames, received) = wired_test_client();
         core.core_boot_id = action.expected_core_boot_id.clone();
         let (seen, task) = scripted_core(received, |request| {
@@ -8792,10 +8747,7 @@ mod tests {
     #[tokio::test]
     async fn a_query_digest_is_one_request_that_never_waits_or_reconnects() {
         let digest = "cd".repeat(32);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // No connection, and an action holding it: no answer, nothing changed.
         assert_eq!(actions.query_digest("#{pane_id}", None).await, None);
         let held = actions.client.lock().await;
@@ -8851,10 +8803,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_query_digest_that_times_out_drops_the_connection() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         let started = std::time::Instant::now();
@@ -8902,10 +8851,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_dropped_in_the_gap_is_connected_again_once() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // A live connection is used as it is.
         let (client, _frames) = test_client();
         *actions.client.lock().await = Some(client);
@@ -8957,10 +8903,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_coordinator_digest_falls_back_when_busy_absent_or_stopping() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // No connection: nothing is connected for this call.
         assert_eq!(actions.format_digest("#{pane_id}", None).await, None);
         // An action holds the connection: no waiting.
@@ -8985,10 +8928,7 @@ mod tests {
     #[tokio::test]
     async fn a_connected_core_answers_the_digest_and_the_signature_skips_listing() {
         let digest = "ab".repeat(32);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, mut received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         let answer = digest.clone();
@@ -9450,10 +9390,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_serial_lock_is_refused_as_busy_and_nothing_is_sent() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, mut received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         // Another action, such as a slow launch, owns the lock.
@@ -9512,10 +9449,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lock_freed_within_the_wait_lets_the_action_go_on() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // Stopping gives the answer an action reaches only after it holds
         // `serial`, without a server to talk to.
         actions.stopping.store(true, Ordering::SeqCst);
@@ -9538,10 +9472,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wait_that_ends_while_stopping_answers_stopping() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         actions.stopping.store(true, Ordering::SeqCst);
         // `stop` holds the lock while it waits for the running action.
         let _held = actions.serial.lock().await;
@@ -10481,10 +10412,7 @@ mod tests {
         pasted_result(&mut store, &ticket);
         let (mut core, _frames, received) = wired_test_client();
         let (seen, task) = scripted_core_with(received, enter, retire_ok);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let outcome = actions
             .send_two_step_enter(
                 &mut core,
@@ -10659,10 +10587,7 @@ mod tests {
                 .unwrap();
             Ok(guarded_reply(&request["dispatch_ticket"], "not_applied"))
         });
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
@@ -10742,10 +10667,7 @@ mod tests {
         pasted_result(&mut store, &ticket);
         let (mut core, _frames, received) = wired_test_client();
         let (_seen, task) = scripted_core(received, enter);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
@@ -10961,10 +10883,7 @@ mod tests {
         let (seen, task) = scripted_core(received, |request| {
             Ok(guarded_reply(&request["dispatch_ticket"], "applied"))
         });
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
