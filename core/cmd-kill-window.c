@@ -30,6 +30,8 @@ static enum cmd_retval	cmd_kill_window_exec(struct cmd *, struct cmdq_item *);
 static enum cmd_retval	cmd_kill_window_all(struct cmdq_item *, const char *);
 static int		cmd_kill_window_filter(struct cmdq_item *,
 			    struct session *, struct winlink *, const char *);
+static void		cmd_unlink_window_record(struct session *,
+			    struct winlink *);
 
 const struct cmd_entry cmd_kill_window_entry = {
 	.name = "kill-window",
@@ -77,6 +79,7 @@ cmd_kill_window_exec(struct cmd *self, struct cmdq_item *item)
 			cmdq_error(item, "window only linked to one session");
 			return (CMD_RETURN_ERROR);
 		}
+		cmd_unlink_window_record(s, wl);
 		server_unlink_window(s, wl);
 		recalculate_sizes();
 		return (CMD_RETURN_NORMAL);
@@ -85,6 +88,7 @@ cmd_kill_window_exec(struct cmd *self, struct cmdq_item *item)
 	if (args_has(args, 'a'))
 		return (cmd_kill_window_all(item, filter));
 
+	masil_workspace_window_closed(wl->window);
 	server_kill_window(wl->window, 1);
 	return (CMD_RETURN_NORMAL);
 }
@@ -108,6 +112,7 @@ cmd_kill_window_all(struct cmdq_item *item, const char *filter)
 		RB_FOREACH(loop, winlinks, &s->windows) {
 			if (loop->window != wl->window &&
 			    cmd_kill_window_filter(item, s, loop, filter)) {
+				masil_workspace_window_closed(loop->window);
 				server_kill_window(loop->window, 0);
 				found++;
 				break;
@@ -127,11 +132,55 @@ cmd_kill_window_all(struct cmdq_item *item, const char *filter)
 				kill_current = 1;
 		}
 	}
-	if (kill_current && found > 1)
+	if (kill_current && found > 1) {
+		masil_workspace_window_closed(wl->window);
 		server_kill_window(wl->window, 0);
+	}
 
 	server_renumber_all();
 	return (CMD_RETURN_NORMAL);
+}
+
+static void
+cmd_unlink_window_record(struct session *s, struct winlink *wl)
+{
+	struct session_group	*sg;
+	struct session		*loop;
+	struct winlink		*group_wl, *window_wl;
+	struct window		*w = wl->window;
+	struct window_pane	*wp;
+	int			 destroyed = 1;
+
+	sg = session_group_contains(s);
+	if (sg == NULL) {
+		masil_workspace_link_closed(s->id, w->id, wl->idx);
+		TAILQ_FOREACH(wp, &w->panes, entry)
+			masil_workspace_link_pane_closed(wl, wp);
+	} else {
+		TAILQ_FOREACH(loop, &sg->sessions, gentry) {
+			group_wl = winlink_find_by_index(&loop->windows, wl->idx);
+			if (group_wl != NULL && group_wl->window == w) {
+				masil_workspace_link_closed(loop->id, w->id,
+				    group_wl->idx);
+				TAILQ_FOREACH(wp, &w->panes, entry) {
+					masil_workspace_link_pane_closed(group_wl,
+					    wp);
+				}
+			}
+		}
+	}
+
+	TAILQ_FOREACH(window_wl, &w->winlinks, wentry) {
+		if (window_wl->idx != wl->idx ||
+		    (sg == NULL && window_wl->session != s) ||
+		    (sg != NULL &&
+		    session_group_contains(window_wl->session) != sg)) {
+			destroyed = 0;
+			break;
+		}
+	}
+	if (destroyed)
+		masil_workspace_window_closed(w);
 }
 
 static int

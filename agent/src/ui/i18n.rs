@@ -78,6 +78,13 @@ pub(crate) enum Text {
     ReadScreen,
     CloseAgent,
     ContextMenu,
+    GroupMenu,
+    GroupAgents,
+    GroupStatus,
+    GroupPinned,
+    GroupCollapsed,
+    GroupOrphan,
+    GroupUnresolved,
     TerminalTooSmall,
     MinimumSize,
     CurrentSize,
@@ -88,6 +95,7 @@ pub(crate) enum Text {
     SharedSidebarShort,
     SearchHint,
     ListHint,
+    GroupListHint,
     InspectorHint,
     FilterHint,
     ActionHint,
@@ -95,6 +103,7 @@ pub(crate) enum Text {
     FilterHintShort,
     SearchHintShort,
     ListHintShort,
+    GroupListHintShort,
     InspectorHintShort,
     ActionHintShort,
     ClipboardHintShort,
@@ -204,6 +213,13 @@ pub(crate) fn tr(language: Language, key: Text) -> &'static str {
         (En, ReadScreen) => "Read screen",
         (En, CloseAgent) => "Close pane",
         (En, ContextMenu) => "Agent actions",
+        (En, GroupMenu) => "Group actions",
+        (En, GroupAgents) => "Matching agents",
+        (En, GroupStatus) => "Group status",
+        (En, GroupPinned) => "Pinned",
+        (En, GroupCollapsed) => "Collapsed",
+        (En, GroupOrphan) => "Removed",
+        (En, GroupUnresolved) => "Availability unresolved",
         (En, TerminalTooSmall) => "Terminal too small for the agent desk",
         (En, MinimumSize) => "Minimum: 28 x 9",
         (En, CurrentSize) => "Current:",
@@ -214,6 +230,9 @@ pub(crate) fn tr(language: Language, key: Text) -> &'static str {
         (En, SharedSidebarShort) => "Shared window layout",
         (En, SearchHint) => "Type to search; ←/→ and Ctrl-A/E/W/U edit; Esc returns to the list.",
         (En, ListHint) => "Arrows or j/k move; Enter opens details; Shift-F10 opens actions.",
+        (En, GroupListHint) => {
+            "Arrows or j/k move; Enter collapses or expands; Shift-F10 opens group actions."
+        }
         (En, InspectorHint) => "Scroll evidence; Tab moves to the action strip.",
         (En, FilterHint) => "Left/right chooses a view; Enter applies it.",
         (En, ActionHint) => "Left/right chooses an action; Enter runs it.",
@@ -221,6 +240,7 @@ pub(crate) fn tr(language: Language, key: Text) -> &'static str {
         (En, FilterHintShort) => "←/→ View  Enter Apply",
         (En, SearchHintShort) => "Ctrl-U Clear  Esc List",
         (En, ListHintShort) => "j/k Move  Enter Details  ? Help",
+        (En, GroupListHintShort) => "j/k Move  Enter Toggle  ? Help",
         (En, InspectorHintShort) => "Wheel Scroll  Tab Actions",
         (En, ActionHintShort) => "←/→ Action  Enter Run",
         (En, ClipboardHintShort) => "Copy ID uses the tmux buffer",
@@ -330,6 +350,13 @@ pub(crate) fn tr(language: Language, key: Text) -> &'static str {
         (Ko, ReadScreen) => "화면 읽기",
         (Ko, CloseAgent) => "pane 닫기",
         (Ko, ContextMenu) => "에이전트 작업",
+        (Ko, GroupMenu) => "그룹 작업",
+        (Ko, GroupAgents) => "일치하는 에이전트",
+        (Ko, GroupStatus) => "그룹 상태",
+        (Ko, GroupPinned) => "고정됨",
+        (Ko, GroupCollapsed) => "접힘",
+        (Ko, GroupOrphan) => "삭제됨",
+        (Ko, GroupUnresolved) => "상태 확인 중",
         (Ko, TerminalTooSmall) => "에이전트 데스크를 표시하기에 터미널이 작습니다",
         (Ko, MinimumSize) => "최소: 28 x 9",
         (Ko, CurrentSize) => "현재:",
@@ -340,6 +367,7 @@ pub(crate) fn tr(language: Language, key: Text) -> &'static str {
         (Ko, SharedSidebarShort) => "공유 window 레이아웃",
         (Ko, SearchHint) => "검색어 입력; ←/→·Ctrl-A/E/W/U 편집; Esc 목록으로 돌아가기.",
         (Ko, ListHint) => "방향키 또는 j/k 이동; Enter 상세; Shift-F10 작업 메뉴.",
+        (Ko, GroupListHint) => "방향키 또는 j/k 이동; Enter 접기/펼치기; Shift-F10 그룹 작업 메뉴.",
         (Ko, InspectorHint) => "근거 스크롤; Tab으로 작업 모음 이동.",
         (Ko, FilterHint) => "좌우로 보기를 고르고 Enter로 적용합니다.",
         (Ko, ActionHint) => "좌우로 작업을 고르고 Enter로 실행합니다.",
@@ -347,6 +375,7 @@ pub(crate) fn tr(language: Language, key: Text) -> &'static str {
         (Ko, FilterHintShort) => "←/→ 보기  Enter 적용",
         (Ko, SearchHintShort) => "Ctrl-U 지우기  Esc 목록",
         (Ko, ListHintShort) => "j/k 이동  Enter 상세  ? 도움말",
+        (Ko, GroupListHintShort) => "j/k 이동  Enter 접기/펼치기  ? 도움말",
         (Ko, InspectorHintShort) => "휠 스크롤  Tab 작업",
         (Ko, ActionHintShort) => "←/→ 작업  Enter 실행",
         (Ko, ClipboardHintShort) => "ID 복사는 tmux 버퍼 사용",
@@ -436,7 +465,30 @@ pub(crate) fn action_label(
         Action::Changes => return word(language, "Changes and checkpoints", "변경과 checkpoint"),
         Action::Dictate => return word(language, "Dictate into the queue", "대기열에 받아쓰기"),
         Action::Inbox => return word(language, "Inbox", "인박스"),
-        Action::NextUnseen => return word(language, "Next unseen event", "다음 안 읽은 사건"),
+        Action::NextUnseen => return word(language, "Next attention", "다음 주의 항목"),
+        Action::Attention => return word(language, "Needs attention", "주의 필요"),
+        Action::PreviousAttention => {
+            return word(language, "Previous attention", "이전 주의 항목");
+        }
+        Action::AttentionPagePrevious => {
+            return word(language, "Previous attention page", "이전 주의 페이지");
+        }
+        Action::AttentionPageNext => {
+            return word(language, "Next attention page", "다음 주의 페이지");
+        }
+        Action::CollapseGroup => return word(language, "Collapse group", "그룹 접기"),
+        Action::ExpandGroup => return word(language, "Expand group", "그룹 펼치기"),
+        Action::PinGroup => return word(language, "Pin group", "그룹 고정"),
+        Action::UnpinGroup => return word(language, "Unpin group", "그룹 고정 해제"),
+        Action::RenameGroup => return word(language, "Rename group", "그룹 이름 변경"),
+        Action::MoveGroupUp => return word(language, "Move pin up", "고정 순서 위로"),
+        Action::MoveGroupDown => return word(language, "Move pin down", "고정 순서 아래로"),
+        Action::ForgetGroup => return word(language, "Forget group", "그룹 정보 지우기"),
+        Action::DensityAuto => return word(language, "Density: Auto", "밀도: 자동"),
+        Action::DensityDense => return word(language, "Density: Dense", "밀도: 조밀하게"),
+        Action::DensityComfortable => {
+            return word(language, "Density: Comfortable", "밀도: 여유 있게");
+        }
     };
     tr(language, key)
 }
@@ -493,6 +545,36 @@ pub(crate) fn compact_action_label(
         (Language::Korean, Action::Inbox, _, _) => "인박스",
         (Language::English, Action::NextUnseen, _, _) => "Next",
         (Language::Korean, Action::NextUnseen, _, _) => "다음",
+        (Language::English, Action::Attention, _, _) => "Attention",
+        (Language::Korean, Action::Attention, _, _) => "주의 필요",
+        (Language::English, Action::PreviousAttention, _, _) => "Previous",
+        (Language::Korean, Action::PreviousAttention, _, _) => "이전",
+        (Language::English, Action::AttentionPagePrevious, _, _) => "Previous page",
+        (Language::Korean, Action::AttentionPagePrevious, _, _) => "이전 페이지",
+        (Language::English, Action::AttentionPageNext, _, _) => "Next page",
+        (Language::Korean, Action::AttentionPageNext, _, _) => "다음 페이지",
+        (Language::English, Action::CollapseGroup, _, _) => "Collapse",
+        (Language::Korean, Action::CollapseGroup, _, _) => "접기",
+        (Language::English, Action::ExpandGroup, _, _) => "Expand",
+        (Language::Korean, Action::ExpandGroup, _, _) => "펼치기",
+        (Language::English, Action::PinGroup, _, _) => "Pin",
+        (Language::Korean, Action::PinGroup, _, _) => "고정",
+        (Language::English, Action::UnpinGroup, _, _) => "Unpin",
+        (Language::Korean, Action::UnpinGroup, _, _) => "고정 해제",
+        (Language::English, Action::RenameGroup, _, _) => "Rename",
+        (Language::Korean, Action::RenameGroup, _, _) => "이름 변경",
+        (Language::English, Action::MoveGroupUp, _, _) => "Pin up",
+        (Language::Korean, Action::MoveGroupUp, _, _) => "위로",
+        (Language::English, Action::MoveGroupDown, _, _) => "Pin down",
+        (Language::Korean, Action::MoveGroupDown, _, _) => "아래로",
+        (Language::English, Action::ForgetGroup, _, _) => "Forget",
+        (Language::Korean, Action::ForgetGroup, _, _) => "지우기",
+        (Language::English, Action::DensityAuto, _, _) => "Auto density",
+        (Language::Korean, Action::DensityAuto, _, _) => "자동 밀도",
+        (Language::English, Action::DensityDense, _, _) => "Dense",
+        (Language::Korean, Action::DensityDense, _, _) => "조밀하게",
+        (Language::English, Action::DensityComfortable, _, _) => "Comfortable",
+        (Language::Korean, Action::DensityComfortable, _, _) => "여유 있게",
     }
 }
 

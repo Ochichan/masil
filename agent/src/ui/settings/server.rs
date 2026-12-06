@@ -1,6 +1,6 @@
 //! Talks to the running masil server and applies saved choices.
 
-use super::catalog::{SETTINGS, Scope, Setting, UI_KEY};
+use super::catalog::{Kind, SETTINGS, Scope, Setting, UI_KEY};
 use super::store::{self, LAYER};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -33,6 +33,8 @@ pub(crate) struct Server {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Outcome {
     Applied,
+    /// Saved for the next startup or restore retry; no running task changed.
+    SavedForNextStart,
     /// Applied, but a session or window value hides it here.
     Hidden(&'static str),
     /// Applied now; saving failed, so it lasts until the server stops.
@@ -349,6 +351,17 @@ fn save_choice(path: Option<&Path>, key: &str, value: &str) -> Result<(), String
     store::save(path, &saved)
 }
 
+fn save_setting(path: Option<&Path>, setting: &Setting, value: &str) -> Result<(), String> {
+    let path = path.ok_or("no configuration directory; changes apply to this session only")?;
+    let _lock = store::Lock::take(path)?;
+    let mut saved = store::load(path)?;
+    match setting.kind {
+        Kind::ExclusionList(_) => saved.set_quoted(setting.key, value),
+        Kind::Choices(_) | Kind::Number { .. } => saved.set(setting.key, value),
+    }
+    store::save(path, &saved)
+}
+
 impl Server {
     /// Whether an option still holds the value its layer line gives it, so
     /// nothing else (such as the user's tmux.conf) has set it.
@@ -539,12 +552,25 @@ pub(crate) fn apply(
     if let Err(error) = server.run(&["set-option", "-g", setting.key, value]) {
         return Outcome::Failed(error);
     }
-    let saved = save_choice(path, setting.key, value);
+    let saved = save_setting(path, setting, value);
+    if matches!(setting.kind, Kind::ExclusionList(_)) {
+        return finish(saved, Outcome::SavedForNextStart);
+    }
     if !layer_on {
         return match saved {
             Ok(()) => Outcome::SavedWhileOff,
             Err(error) => Outcome::Failed(format!("not saved: {error}")),
         };
+    }
+    if setting.key == "@masil-session-autosave" && value == "on" {
+        let socket = server.socket.to_string_lossy();
+        if !crate::session::autosave_running(&server.socket)
+            && let Err(error) = crate::session::start_autosave(&socket)
+        {
+            return Outcome::Failed(format!(
+                "saved, but could not start workspace autosave: {error}"
+            ));
+        }
     }
     for text in &sources {
         if let Err(error) = server.source(text) {
@@ -681,6 +707,32 @@ pub(crate) fn reset(server: &Server, path: Option<&Path>) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusion_settings_save_quoted_json_without_changing_other_lines() {
+        let directory = std::env::temp_dir().join(format!(
+            "masil-exclusion-setting-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        std::fs::write(&path, "# mine\nset -g @masil-internal-marker on\n").unwrap();
+        let setting =
+            crate::ui::settings::catalog::setting(crate::session::policy::EXCLUDE_PROJECTS_KEY)
+                .unwrap();
+        let value = r#"["/tmp/a b","/tmp/project's files"]"#;
+        save_setting(Some(&path), setting, value).unwrap();
+        let saved = store::load(&path).unwrap();
+        assert_eq!(saved.get_value(setting.key).as_deref(), Some(value));
+        assert!(saved.get(setting.key).unwrap().starts_with('\''));
+        assert_eq!(
+            saved.get_value("@masil-internal-marker").as_deref(),
+            Some("on")
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn a_chain_of_reads_divides_into_one_part_per_command() {

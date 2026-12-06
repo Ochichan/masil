@@ -47,7 +47,10 @@ pub(super) enum PluginViewOutcome {
     },
 }
 
+static NEXT_OVERLAY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) struct PluginViewOverlay {
+    pub request_id: u64,
     pub language: Language,
     pub plugin_id: String,
     pub panel_id: Option<String>,
@@ -79,6 +82,7 @@ impl PluginViewOverlay {
         agent: Option<Value>,
     ) -> Self {
         Self {
+            request_id: NEXT_OVERLAY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             language,
             plugin_id,
             panel_id,
@@ -128,6 +132,7 @@ impl PluginViewOverlay {
     }
 
     pub(super) fn mark_refresh_started(&mut self, now: Instant) {
+        self.request_id = NEXT_OVERLAY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.loading = true;
         self.last_refresh = now;
     }

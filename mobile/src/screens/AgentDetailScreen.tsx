@@ -9,7 +9,6 @@ import {
   ListOrdered,
   Menu,
   MessageSquare,
-  Play,
   QrCode,
   ShieldCheck,
   SlidersHorizontal,
@@ -36,21 +35,25 @@ import {
   type PromptRespondPayload,
 } from "../components/InteractivePromptCard";
 import { LiveTerminalTab } from "../components/LiveTerminalTab";
-import { MobileComposer } from "../components/MobileComposer";
+import { MobileComposer, type PluginResult } from "../components/MobileComposer";
 import { PluginUiRenderer } from "../components/PluginUiRenderer";
+import { QueueSheet } from "../components/QueueSheet";
 import { SegmentedTabs } from "../components/SegmentedTabs";
+import { deliverToDraft } from "../drafts/drafts";
+import { draftOwnerOf, NOT_SENT, ownerKey } from "../drafts/model";
 import {
   getHostClient,
   useHostRuntimeStore,
 } from "../hosts/HostRuntimeController";
 import { useMobilePanelsStore } from "../mobile-panels/store";
+import { addToQueue } from "../queue/api";
+import { useAgentQueue } from "../queue/useAgentQueue";
 import type {
   AgentRow,
   BindingConfidence,
   InteractivePrompt,
   PluginCommandDef,
   PluginCommandOutcome,
-  QueuedPromptItem,
   UiDocument,
 } from "../protocol/schemas";
 import { useMasilTheme } from "../theme/ThemeProvider";
@@ -103,6 +106,9 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
   const supportsTimelineStreaming = useHostRuntimeStore((s) =>
     hostId ? s.hosts[hostId]?.capabilities?.timeline_streaming === true : false
   );
+  const queueEditing = useHostRuntimeStore((s) =>
+    hostId ? s.hosts[hostId]?.capabilities?.queue_editing === true : false
+  );
   const pluginCommands = useHostRuntimeStore((s) =>
     hostId
       ? s.hosts[hostId]?.plugins?.commands ?? EMPTY_PLUGIN_COMMANDS
@@ -119,8 +125,7 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
     null
   );
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [queuedItems, setQueuedItems] = useState<QueuedPromptItem[]>([]);
-  const [queueExpanded, setQueueExpanded] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
   const [pluginResultUi, setPluginResultUi] = useState<{
     title: string;
     pluginId: string;
@@ -129,23 +134,6 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
     doc: UiDocument;
   } | null>(null);
   const [pluginResultBusy, setPluginResultBusy] = useState(false);
-  const [composerDraftOverride, setComposerDraftOverride] = useState<
-    string | null
-  >(null);
-  const storeDraftPrefill = useHostRuntimeStore((s) => s.composerDraftPrefill);
-  const setStoreDraftPrefill = useHostRuntimeStore(
-    (s) => s.setComposerDraftPrefill
-  );
-  useEffect(() => {
-    if (storeDraftPrefill) {
-      setComposerDraftOverride(storeDraftPrefill);
-      setStoreDraftPrefill(null);
-    }
-  }, [storeDraftPrefill, setStoreDraftPrefill]);
-  const clearComposerDraftOverride = useCallback(
-    () => setComposerDraftOverride(null),
-    []
-  );
 
   const showToast = useCallback((text: string, isError = false) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -162,39 +150,26 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
     };
   }, []);
 
+  // Set once `nudgeSync` exists below.
+  const nudgeSyncRef = useRef<() => void>(() => undefined);
+  const queue = useAgentQueue(hostId, agent, queueEditing, showToast, () =>
+    nudgeSyncRef.current()
+  );
+  // The list loads when the screen opens; a host that connects later, or an
+  // agent that restarts in place, needs it read again.
+  const loadQueue = queue.load;
+  useEffect(() => {
+    if (hostConnection === "connected") void loadQueue();
+  }, [hostConnection, agent?.run, loadQueue]);
+  useEffect(() => {
+    setQueueOpen(false);
+  }, [agent?.remote_id]);
+
   const page =
     hostId && agent ? timelines[`${hostId}::${agent.remote_id}`] ?? null : null;
   const activePrompts = page?.active_prompts ?? [];
   const hasActivePrompt = activePrompts.length > 0;
 
-  const loadQueue = useCallback(async () => {
-    if (!hostId || !agent) {
-      setQueuedItems([]);
-      return;
-    }
-    const client = getHostClient(hostId);
-    if (!client || client.connectionState !== "connected") return;
-    try {
-      const res = await client.request<{
-        items?: QueuedPromptItem[];
-        prompts?: QueuedPromptItem[];
-        queue?: QueuedPromptItem[];
-      }>("agent.queue.list.request", {
-        server_socket: agent.server_socket,
-        pane: agent.pane,
-        target: agent.pane || agent.name,
-      });
-      const list = res.items ?? res.prompts ?? res.queue ?? [];
-      setQueuedItems(Array.isArray(list) ? list : []);
-    } catch {
-      // Queue may be empty or unsupported for unmanaged pane.
-    }
-  }, [hostId, agent?.server_socket, agent?.pane, agent?.name]);
-
-  useEffect(() => {
-    setQueueExpanded(false);
-    void loadQueue();
-  }, [agent?.remote_id, loadQueue]);
 
   useEffect(() => {
     if (!hostId || !agent || mode !== "conversation") return;
@@ -344,24 +319,32 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
       if (latest) void refreshTimeline(hostId, latest);
     }, 850);
   };
+  nudgeSyncRef.current = nudgeSync;
+
+  /** A plugin's text goes to the run the command ran for, even if the user moved on. */
+  const fillDraft = (text: string) => {
+    void deliverToDraft(draftOwnerOf(hostId, agent), { text }).then((kept) => {
+      if (!kept) showToast(t("draftFillLost"), true);
+    });
+  };
 
   const sendPrompt = async (text: string) => {
     const client = getHostClient(hostId);
     if (!client) {
-      const err = new Error(t("disconnected"));
-      showToast(t("sendFailed", { error: err.message }), true);
-      throw err;
+      showToast(t("sendFailed", { error: t("disconnected") }), true);
+      // Never sent, so the draft is not marked unknown.
+      throw new Error(NOT_SENT);
     }
     try {
-      await client.request("agent.prompt.request", {
+      const receipt = await client.request("agent.prompt.request", {
         server_socket: agent.server_socket,
         pane: agent.pane,
         target: agent.pane || agent.name,
         run: agent.run,
         text,
-        force_keys: true,
       });
       nudgeSync();
+      return receipt;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       showToast(t("sendFailed", { error: msg }), true);
@@ -369,9 +352,16 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
     }
   };
 
-  const runPluginCommand = async (cmd: PluginCommandDef, args: string) => {
+  /** The composer fills in the returned draft after it settles the command text. */
+  const runPluginCommand = async (
+    cmd: PluginCommandDef,
+    args: string
+  ): Promise<PluginResult> => {
     const client = getHostClient(hostId);
-    if (!client) return;
+    if (!client) {
+      showToast(t("sendFailed", { error: t("disconnected") }), true);
+      return { ok: false };
+    }
     try {
       const outcome = await client.request<PluginCommandOutcome>(
         "plugin.command.run.request",
@@ -404,15 +394,14 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
           doc: outcome.ui,
         });
       }
-      if (outcome.draft) {
-        setComposerDraftOverride(outcome.draft);
-      }
       if (outcome.timeline_card_saved || outcome.refresh_agents) {
         nudgeSync();
       }
+      return { ok: true, draft: outcome.draft ?? null };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       showToast(`/${cmd.slash}: ${msg}`, true);
+      return { ok: false };
     }
   };
 
@@ -463,7 +452,7 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
         );
       }
       if (outcome.draft) {
-        setComposerDraftOverride(outcome.draft);
+        fillDraft(outcome.draft);
       }
       if (outcome.timeline_card_saved || outcome.refresh_agents) {
         nudgeSync();
@@ -479,58 +468,17 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
   const queuePrompt = async (text: string) => {
     const client = getHostClient(hostId);
     if (!client) {
-      const err = new Error(t("disconnected"));
-      showToast(t("sendFailed", { error: err.message }), true);
-      throw err;
+      showToast(t("sendFailed", { error: t("disconnected") }), true);
+      throw new Error(NOT_SENT);
     }
     try {
-      await client.request("agent.queue.add.request", {
-        server_socket: agent.server_socket,
-        pane: agent.pane,
-        target: agent.pane || agent.name,
-        text,
-      });
+      await addToQueue(client, agent, text);
       showToast(t("queueAdded"));
-      void loadQueue();
+      void queue.load();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       showToast(t("sendFailed", { error: msg }), true);
       throw e;
-    }
-  };
-
-  const sendQueuedItem = async (itemId: string | number) => {
-    const client = getHostClient(hostId);
-    if (!client) return;
-    try {
-      await client.request("agent.queue.send.request", {
-        server_socket: agent.server_socket,
-        pane: agent.pane,
-        target: agent.pane || agent.name,
-        item_id: itemId,
-      });
-      void loadQueue();
-      nudgeSync();
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      showToast(t("sendFailed", { error: msg }), true);
-    }
-  };
-
-  const removeQueuedItem = async (itemId: string | number) => {
-    const client = getHostClient(hostId);
-    if (!client) return;
-    try {
-      await client.request("agent.queue.remove.request", {
-        server_socket: agent.server_socket,
-        pane: agent.pane,
-        target: agent.pane || agent.name,
-        item_id: itemId,
-      });
-      void loadQueue();
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      showToast(t("responseFailed", { error: msg }), true);
     }
   };
 
@@ -856,7 +804,7 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
                 await Promise.all([
                   refreshHost(hostId, true),
                   refreshTimeline(hostId, agent),
-                  loadQueue(),
+                  queue.load(),
                 ]);
                 setRefreshing(false);
               }}
@@ -885,92 +833,45 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
                 onOpenTerminal={() => setMode("terminal")}
               />
             ) : null}
-            {queuedItems.length > 0 ? (
-              <View
+            {queue.view.items.length > 0 ||
+            queue.view.held.length > 0 ||
+            queue.loadError ? (
+              <Pressable
+                onPress={() => setQueueOpen(true)}
+                accessibilityRole="button"
                 style={[
                   styles.queueBar,
+                  styles.queueHeader,
                   {
                     backgroundColor: palette.panel,
                     borderTopColor: palette.hairline,
                   },
                 ]}
               >
-                <Pressable
-                  onPress={() => setQueueExpanded((v) => !v)}
-                  style={styles.queueHeader}
-                >
-                  <View style={styles.queueHeaderLeft}>
-                    <ListOrdered size={13} color={palette.accent} />
-                    <Text style={[styles.queueTitle, { color: palette.text }]}>
-                      {t("queueCount", { count: queuedItems.length })}
-                    </Text>
-                  </View>
-                  {queueExpanded ? (
-                    <ChevronDown size={14} color={palette.muted} />
-                  ) : (
-                    <ChevronUp size={14} color={palette.muted} />
-                  )}
-                </Pressable>
-                {queueExpanded ? (
-                  <ScrollView
-                    style={styles.queueList}
-                    contentContainerStyle={{ gap: 6, paddingBottom: 6 }}
-                  >
-                    {queuedItems.map((item) => {
-                      const label = item.body || item.text || "";
-                      return (
-                        <View
-                          key={String(item.id)}
-                          style={[
-                            styles.queueRow,
-                            {
-                              backgroundColor: palette.canvas,
-                              borderColor: palette.hairline,
-                            },
-                          ]}
-                        >
-                          <Text
-                            numberOfLines={2}
-                            style={[styles.queueItemText, { color: palette.text }]}
-                          >
-                            {label}
-                          </Text>
-                          <Pressable
-                            onPress={() => void sendQueuedItem(item.id)}
-                            hitSlop={6}
-                            style={[
-                              styles.queueActionBtn,
-                              { backgroundColor: palette.accentSoft },
-                            ]}
-                            accessibilityLabel={t("queueSendNow")}
-                          >
-                            <Play size={12} color={palette.accent} />
-                          </Pressable>
-                          <Pressable
-                            onPress={() => void removeQueuedItem(item.id)}
-                            hitSlop={6}
-                            style={[
-                              styles.queueActionBtn,
-                              { backgroundColor: palette.raised },
-                            ]}
-                            accessibilityLabel={t("queueRemove")}
-                          >
-                            <X size={13} color={palette.muted} />
-                          </Pressable>
-                        </View>
-                      );
-                    })}
-                  </ScrollView>
-                ) : null}
-              </View>
+                <View style={styles.queueHeaderLeft}>
+                  <ListOrdered
+                    size={13}
+                    color={queue.loadError ? palette.danger : palette.accent}
+                  />
+                  <Text style={[styles.queueTitle, { color: palette.text }]}>
+                    {t("queueCount", { count: queue.view.items.length })}
+                    {queue.view.held.length > 0
+                      ? ` · ${t("queueEarlierCount", {
+                          count: queue.view.held.length,
+                        })}`
+                      : ""}
+                  </Text>
+                </View>
+                <ChevronUp size={14} color={palette.muted} />
+              </Pressable>
             ) : null}
             <MobileComposer
+              key={ownerKey(draftOwnerOf(hostId, agent))}
               hostId={hostId}
-              agentName={agent.name || agent.pane}
+              agent={agent}
+              agents={hostAgents}
               isWorking={agent.state === "working" || agent.state === "retrying"}
               pluginCommands={pluginCommands}
-              draftOverride={composerDraftOverride}
-              onDraftOverrideConsumed={clearComposerDraftOverride}
               onSend={sendPrompt}
               onPluginCommand={runPluginCommand}
               onQueueAdd={queuePrompt}
@@ -985,6 +886,14 @@ export function AgentDetailScreen({ hostId, agent }: AgentDetailScreenProps) {
           />
         )}
       </KeyboardAvoidingView>
+
+      <QueueSheet
+        visible={queueOpen}
+        agentName={agent.name || agent.pane}
+        queue={queue}
+        editing={queueEditing}
+        onClose={() => setQueueOpen(false)}
+      />
 
       <AgentOptionsSheet
         visible={showOptionsSheet}
@@ -1256,31 +1165,6 @@ const styles = StyleSheet.create({
   queueTitle: {
     fontFamily: FONTS.semi,
     fontSize: 12,
-  },
-  queueList: {
-    maxHeight: 130,
-  },
-  queueRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-  },
-  queueItemText: {
-    flex: 1,
-    fontFamily: FONTS.regular,
-    fontSize: 12,
-    lineHeight: 17,
-  },
-  queueActionBtn: {
-    width: 26,
-    height: 26,
-    borderRadius: 7,
-    alignItems: "center",
-    justifyContent: "center",
   },
   toastBar: {
     position: "absolute",

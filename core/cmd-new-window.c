@@ -38,9 +38,9 @@ const struct cmd_entry cmd_new_window_entry = {
 	.name = "new-window",
 	.alias = "neww",
 
-	.args = { "abc:de:EF:kn:PSt:", 0, -1, NULL },
+	.args = { "abc:de:EF:kn:PSt:U:", 0, -1, NULL },
 	.usage = "[-abdEkPS] [-c start-directory] [-e environment] [-F format] "
-		 "[-n window-name] " CMD_TARGET_WINDOW_USAGE
+		 "[-n window-name] [-U restore-binding] " CMD_TARGET_WINDOW_USAGE
 		 " [shell-command [argument ...]]",
 
 	.target = { 't', CMD_FIND_WINDOW, CMD_FIND_WINDOW_INDEX },
@@ -84,6 +84,8 @@ cmd_new_window_exec(struct cmd *self, struct cmdq_item *item)
 		cmdq_error(item, "command cannot be given for empty pane");
 		return (CMD_RETURN_ERROR);
 	}
+	if (masil_restore_binding_check(item, args) != 0)
+		return (CMD_RETURN_ERROR);
 
 	/*
 	 * If -S is given, select an existing window instead of creating a
@@ -197,6 +199,7 @@ cmd_new_window_exec(struct cmd *self, struct cmdq_item *item)
 	if (masil_launch != NULL)
 		masil_launch_context_pane_created(masil_launch,
 		    new_wl->window->active);
+	masil_restore_binding_apply(args, new_wl->window->active);
 	if (!args_has(args, 'd') || new_wl == s->curw) {
 		cmd_find_from_winlink(current, new_wl, 0);
 		server_redraw_session_group(s);

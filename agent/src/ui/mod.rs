@@ -8,13 +8,16 @@ FORM: User-pinned persistent sidebar and full management view, seed e2f9e8dc.
 FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
 */
 mod answer;
+mod attention_navigation;
 mod changes;
 mod client_view;
+mod composer_draft;
 mod i18n;
 mod inbox;
 mod input;
 mod managed;
 pub(crate) mod model;
+mod navigation_history;
 mod network;
 mod palette;
 pub(crate) mod plugin_view;
@@ -24,6 +27,8 @@ pub(crate) mod remote_onboarding;
 pub(crate) mod settings;
 mod terminal;
 mod view;
+mod workspace_grouping;
+mod workspace_navigator;
 
 use futures_util::StreamExt;
 use model::{App, Effect, Language, Theme};

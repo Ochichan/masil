@@ -869,6 +869,7 @@ fn coordinator_error_text(code: &str, message: &str) -> String {
 /// coordinator. Once the full request was written, only a reply failure is
 /// uncertain: the coordinator might already have dispatched the core action.
 enum ActionRequestError {
+    Cancelled(String),
     NotSent(String),
     ReplyLost(String),
     Coordinator(String),
@@ -876,6 +877,7 @@ enum ActionRequestError {
 
 fn action_request_failure(error: ActionRequestError) -> String {
     match error {
+        ActionRequestError::Cancelled(error) => error,
         ActionRequestError::NotSent(error) => {
             format!("bridge_unavailable: coordinator action request was not sent: {error}")
         }
@@ -890,6 +892,7 @@ fn action_control_request(
     listen: &Path,
     params: Value,
     timeout: Duration,
+    before_write: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<Value, ActionRequestError> {
     let mut stream = StdUnixStream::connect(listen).map_err(|error| {
         ActionRequestError::NotSent(format!("coordinator_unavailable: {error}"))
@@ -903,6 +906,9 @@ fn action_control_request(
     let message = json!({"v": 1, "id": "cli", "method": "action", "params": params});
     let body = serde_json::to_vec(&message)
         .map_err(|error| ActionRequestError::NotSent(format!("invalid_action: {error}")))?;
+    if let Some(check) = before_write {
+        check().map_err(ActionRequestError::Cancelled)?;
+    }
     stream
         .write_all(&(body.len() as u32).to_be_bytes())
         .and_then(|()| stream.write_all(&body))
@@ -1136,6 +1142,26 @@ pub(crate) fn action_after_ensure(socket: &Path, params: Value) -> Result<Value,
     action_on_running_coordinator(socket, &server, params, busy_budget(), Duration::MAX)
 }
 
+/// As `action_after_ensure`, with a cancellation/identity check immediately
+/// before every actual request attempt. A busy refusal had no effect, so a
+/// retry checks again; once a request is sent, its receipt is still awaited.
+pub(crate) fn action_after_ensure_checked(
+    socket: &Path,
+    params: Value,
+    before_send: impl Fn() -> Result<(), String>,
+) -> Result<Value, String> {
+    check_action_frame(&params)?;
+    let server = check_state(socket)?;
+    action_on_running_coordinator_checked(
+        socket,
+        &server,
+        params,
+        busy_budget(),
+        Duration::MAX,
+        Some(&before_send),
+    )
+}
+
 /// A prompt the coordinator submits in two steps (paste, then Enter).
 fn two_step_prompt(params: &Value) -> bool {
     params["operation"] == "prompt" && params["submit"] == "two_step"
@@ -1183,6 +1209,18 @@ fn action_on_running_coordinator(
     send_action(&paths.listen, params, budget, cap)
 }
 
+fn action_on_running_coordinator_checked(
+    socket: &Path,
+    server: &ServerInfo,
+    params: Value,
+    budget: Duration,
+    cap: Duration,
+    before_send: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<Value, String> {
+    let paths = paths(socket, &server.state)?;
+    send_action_checked(&paths.listen, params, budget, cap, before_send)
+}
+
 /// Sends an action to the coordinator listening at `listen`, and sends it
 /// again while the coordinator answers busy and the room rule allows it.
 fn send_action(
@@ -1191,9 +1229,23 @@ fn send_action(
     budget: Duration,
     cap: Duration,
 ) -> Result<Value, String> {
+    send_action_checked(listen, params, budget, cap, None)
+}
+
+fn send_action_checked(
+    listen: &Path,
+    params: Value,
+    budget: Duration,
+    cap: Duration,
+    before_send: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<Value, String> {
     let timeout = action_read_limit(&params).min(cap);
     send_retrying_busy(budget, busy_room(&params, timeout), timeout, |limit| {
-        action_control_request(listen, params.clone(), limit).map_err(action_request_failure)
+        if let Some(check) = before_send {
+            check()?;
+        }
+        action_control_request(listen, params.clone(), limit, before_send)
+            .map_err(action_request_failure)
     })
 }
 
@@ -4090,6 +4142,95 @@ mod tests {
     /// The production send, with no cap on the read limit.
     fn send_to(path: &Path, budget: Duration, params: &Value) -> Result<Value, String> {
         send_action(path, params.clone(), budget, Duration::MAX)
+    }
+
+    #[test]
+    fn a_cancelled_checked_action_sends_no_first_request() {
+        let path =
+            std::env::temp_dir().join(format!("mb-{}-cancel-before-send.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let params = json!({"operation": "focus", "pane_id": "%3"});
+        let cancelled = || Err("navigation_cancelled".to_owned());
+        let error = send_action_checked(
+            &path,
+            params,
+            Entry::LocalCli.busy_budget(),
+            Duration::MAX,
+            Some(&cancelled),
+        )
+        .unwrap_err();
+        assert_eq!(error, "navigation_cancelled");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(listener);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn cancellation_after_connect_still_writes_no_request_bytes() {
+        let path = std::env::temp_dir().join(format!(
+            "mb-{}-cancel-before-write.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let params = json!({"operation": "focus", "pane_id": "%3"});
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err("navigation_cancelled".into())
+            }
+        };
+        let error = send_action_checked(
+            &path,
+            params,
+            Entry::LocalCli.busy_budget(),
+            Duration::MAX,
+            Some(&check),
+        )
+        .unwrap_err();
+        assert_eq!(error, "navigation_cancelled");
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert!(server.join().unwrap().is_empty());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn cancellation_after_busy_refusal_prevents_the_retry_request() {
+        let (path, server) = scripted_coordinator("cancel-busy-retry", vec![busy_reply()]);
+        let params = json!({"operation": "focus", "pane_id": "%3"});
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            if checks.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok(())
+            } else {
+                Err("navigation_cancelled".into())
+            }
+        };
+        let error = send_action_checked(
+            &path,
+            params,
+            Entry::LocalCli.busy_budget(),
+            Duration::MAX,
+            Some(&check),
+        )
+        .unwrap_err();
+        assert_eq!(error, "navigation_cancelled");
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert_eq!(server.join().unwrap().len(), 1);
+        let _ = fs::remove_file(path);
     }
 
     #[test]

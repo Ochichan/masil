@@ -423,8 +423,6 @@ interface RuntimeStore {
   activeAgentRemoteId: string | null;
   timelines: Record<string, TimelinePage>;
   voiceMode: VoiceSttMode;
-  composerAttachment: string | null;
-  composerDraftPrefill: string | null;
   notificationPrefs: NotificationPreferences;
   livePulsePrefs: LivePulsePreferences;
   bootstrap: () => Promise<void>;
@@ -441,8 +439,6 @@ interface RuntimeStore {
     prompts: InteractivePrompt[]
   ) => void;
   setVoiceMode: (mode: VoiceSttMode) => void;
-  setComposerAttachment: (path: string | null) => void;
-  setComposerDraftPrefill: (text: string | null) => void;
   setNotificationPrefs: (patch: Partial<NotificationPreferences>) => void;
   setLivePulsePrefs: (patch: Partial<LivePulsePreferences>) => Promise<void>;
   refreshFocusStatus: (hostId: string) => Promise<FocusShieldStatus | null>;
@@ -526,8 +522,6 @@ export const useHostRuntimeStore = create<RuntimeStore>((set, get) => ({
   activeAgentRemoteId: null,
   timelines: {},
   voiceMode: "os",
-  composerAttachment: null,
-  composerDraftPrefill: null,
   notificationPrefs: { ...DEFAULT_NOTIFICATION_PREFERENCES },
   livePulsePrefs: { ...DEFAULT_LIVE_PULSE_PREFERENCES },
 
@@ -896,8 +890,6 @@ export const useHostRuntimeStore = create<RuntimeStore>((set, get) => ({
   },
 
   setVoiceMode: (mode) => set({ voiceMode: mode }),
-  setComposerAttachment: (path) => set({ composerAttachment: path }),
-  setComposerDraftPrefill: (text) => set({ composerDraftPrefill: text }),
   setNotificationPrefs: (patch) => {
     const next: NotificationPreferences = {
       ...get().notificationPrefs,

@@ -1326,9 +1326,18 @@ pub(crate) async fn watch(
             let candidate = tokio::time::Instant::now() + interval;
             let deadline =
                 next_tick.map_or(candidate, |at: tokio::time::Instant| at.min(candidate));
+            let deadline = manager
+                .locations
+                .cache
+                .next_deadline()
+                .map(tokio::time::Instant::from_std)
+                .map_or(deadline, |location| {
+                    deadline.min(location.max(tokio::time::Instant::now() + Duration::from_secs(1)))
+                });
             next_tick = Some(deadline);
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {}
+                _ = manager.locations.wake.notified() => {}
                 _ = control.wake.notified() => {
                     // Several pokes in a burst make one pass. A healthy bridge
                     // already coalesces screen changes in the core and event
@@ -1395,6 +1404,11 @@ pub(crate) async fn watch(
         let answers_only = control.answers_only.load(Ordering::SeqCst);
         if let Some(resident) = &manager.resident {
             resident.set_answers_only(answers_only);
+        }
+        if manager.locations.cache.take_dirty() || manager.locations.cache.refresh_due() {
+            // Display metadata gets its own identity-only pass. It must not
+            // manufacture screen observations merely because Git completed.
+            let _ = manager.refresh_location_titles().await;
         }
         if answers_only != last_answers_only {
             // The set of panes to watch changed: look at all of them again.
@@ -1481,7 +1495,7 @@ pub(crate) async fn watch(
             if bridge_healthy && started.saturating_sub(last_list) >= timing.list_every {
                 match healthy_signature(
                     control.actions.as_deref(),
-                    manager.command(&["list-panes", "-a", "-F", SIGNATURE]),
+                    manager.listing(&["list-panes", "-a", "-F", SIGNATURE]),
                 )
                 .await
                 {
@@ -1544,7 +1558,7 @@ pub(crate) async fn watch(
                 continue;
             }
             let signature = match manager
-                .command(&["list-panes", "-a", "-F", SIGNATURE])
+                .listing(&["list-panes", "-a", "-F", SIGNATURE])
                 .await
             {
                 Ok(signature) => signature,
@@ -1589,7 +1603,8 @@ pub(crate) async fn watch(
                 ttys = listed;
             }
             // Over the limit `collect` refuses; looking again every tick
-            // would only start processes.
+            // would only start processes. `collect` also refuses more agent
+            // panes than it manages, which a signature cannot tell apart.
             // A linked or grouped window lists its panes once per session, so
             // count distinct pane ids (the first field), as the CLI does.
             let manageable = signature
@@ -1597,10 +1612,10 @@ pub(crate) async fn watch(
                 .filter_map(|line| line.split(' ').next())
                 .collect::<HashSet<_>>()
                 .len()
-                <= super::MAX_PANES;
+                <= super::MAX_INVENTORY_PANES;
             if !manageable {
                 errors.note(
-                    "too_many_panes: agent management supports at most 64 panes per server",
+                    "too_many_panes: masil reads at most 4096 panes per server",
                     &log,
                     &control,
                 );

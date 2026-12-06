@@ -16,6 +16,15 @@ const SEARCH_BYTE_LIMIT: usize = 1_024;
 
 impl App {
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Effect> {
+        let intentional_input = match &event {
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            Event::Paste(_) => true,
+            Event::Mouse(mouse) => mouse.kind != MouseEventKind::Moved || self.drag.is_some(),
+            _ => false,
+        };
+        if intentional_input {
+            self.cancel_scroll_restore();
+        }
         let effects = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse, now),
@@ -109,6 +118,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('u') if self.managed => self.next_unseen(),
+            KeyCode::Char('U') if self.managed => self.previous_attention(),
             KeyCode::Esc => {
                 if self.details_open {
                     self.details_open = false;
@@ -140,7 +150,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::End if self.focus == Focus::List => {
-                self.select_position(self.filtered_count().saturating_sub(1));
+                self.select_position(self.visual_rows().len().saturating_sub(1));
                 Vec::new()
             }
             KeyCode::PageUp if self.focus == Focus::List => {
@@ -195,6 +205,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Enter => match self.focus {
+                Focus::List if self.selected_group().is_some() => self.toggle_selected_group(),
                 Focus::List | Focus::Inspector => self.one_effect(Action::Details),
                 Focus::Filters => {
                     self.apply_filter(Filter::ALL[self.filter_focus.min(Filter::ALL.len() - 1)]);
@@ -512,7 +523,7 @@ impl App {
         let related_double = matches!(&hit.target, HitTarget::Row { id, .. }
             if self.last_click.as_ref().is_some_and(|click| click.id == *id))
             || matches!(&hit.target, HitTarget::InboxRow(event)
-                if self.last_click.as_ref().is_some_and(|click| click.id == format!("inbox:{event}")));
+                if self.last_click.as_ref().is_some_and(|click| click.id == event.click_key()));
         self.pressed = None;
         self.drag = None;
         if !related_double {
@@ -520,7 +531,7 @@ impl App {
         }
         match &hit.target {
             HitTarget::InboxRow(event) => {
-                let key = format!("inbox:{event}");
+                let key = event.click_key();
                 let double = self.last_click.as_ref().is_some_and(|click| {
                     click.id == key
                         && now.saturating_duration_since(click.at) <= DOUBLE_CLICK
@@ -533,10 +544,10 @@ impl App {
                     row,
                     at: now,
                 });
-                return self.click_inbox_row(*event, double);
+                return self.click_inbox_row(event.clone(), double);
             }
             HitTarget::Row { id, .. } => {
-                self.selected_id = Some(id.clone());
+                self.focus_agent(id);
                 self.focus = Focus::List;
                 self.dirty = true;
                 let double = self.last_click.as_ref().is_some_and(|click| {
@@ -562,6 +573,19 @@ impl App {
                     target: hit.target,
                     at: now,
                     identity: self.selected_identity_revision(),
+                });
+            }
+            HitTarget::Group { key, revision } => {
+                self.focus_group(key);
+                self.focus = Focus::List;
+                self.dirty = true;
+                self.pressed = Some(Pressed {
+                    target: HitTarget::Group {
+                        key: key.clone(),
+                        revision: *revision,
+                    },
+                    at: now,
+                    identity: Some((key.clone(), revision.to_string())),
                 });
             }
             HitTarget::Search => {
@@ -656,7 +680,14 @@ impl App {
             return;
         }
         if let Some(HitTarget::Row { id, .. }) = target {
-            self.selected_id = Some(id);
+            self.focus_agent(&id);
+            self.context_anchor = (column, row);
+            self.context_selection = 0;
+            self.overlay = Some(Overlay::Context);
+            self.focus = Focus::List;
+            self.dirty = true;
+        } else if let Some(HitTarget::Group { key, .. }) = target {
+            self.focus_group(&key);
             self.context_anchor = (column, row);
             self.context_selection = 0;
             self.overlay = Some(Overlay::Context);
@@ -692,6 +723,16 @@ impl App {
                 self.overlay = None;
                 self.one_effect(action)
             }
+            HitTarget::Group { key, revision } => {
+                if self
+                    .selected_group()
+                    .is_some_and(|group| group.key == key && group.revision == revision)
+                {
+                    self.toggle_selected_group()
+                } else {
+                    Vec::new()
+                }
+            }
             HitTarget::DismissOverlay => {
                 self.overlay = None;
                 self.dirty = true;
@@ -725,9 +766,12 @@ impl App {
             return;
         }
         match target {
-            Some(HitTarget::Row { .. } | HitTarget::ListTrack | HitTarget::ListThumb) => {
-                self.scroll_list(amount)
-            }
+            Some(
+                HitTarget::Row { .. }
+                | HitTarget::Group { .. }
+                | HitTarget::ListTrack
+                | HitTarget::ListThumb,
+            ) => self.scroll_list(amount),
             Some(
                 HitTarget::InspectorBody | HitTarget::InspectorTrack | HitTarget::InspectorThumb,
             ) => self.scroll_inspector(amount),
@@ -786,7 +830,7 @@ impl App {
             return;
         };
         let (total, page) = match track_target {
-            HitTarget::ListTrack => (self.filtered_count(), self.list_page),
+            HitTarget::ListTrack => (self.visual_rows().len(), self.list_page),
             HitTarget::InspectorTrack => (self.inspector_lines, self.inspector_page),
             HitTarget::InboxTrack => (self.inbox.view.events.len(), self.inbox.page),
             _ => (self.help_lines, self.help_page),
@@ -812,18 +856,12 @@ impl App {
                 let max = total.saturating_sub(page);
                 let next_scroll = position.saturating_mul(max) / track_span;
                 self.inbox.scroll = next_scroll;
-                let selected = self
-                    .inbox
-                    .selected
-                    .and_then(|id| self.inbox.view.events.iter().position(|e| e.id == id))
-                    .unwrap_or(0);
+                let selected = self.inbox.selected_index().unwrap_or(0);
                 let clamped = selected.clamp(
                     next_scroll,
                     (next_scroll + page - 1).min(total.saturating_sub(1)),
                 );
-                if let Some(event) = self.inbox.view.events.get(clamped) {
-                    self.inbox.selected = Some(event.id);
-                }
+                self.inbox.select_position(clamped);
             }
             _ => {
                 let max = self.help_lines.saturating_sub(self.help_page.max(1));
@@ -886,34 +924,47 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let indices = self.filtered_indices();
-        if indices.is_empty() {
+        let rows = self.visual_rows();
+        if rows.is_empty() {
             return;
         }
-        let current = self
-            .selected_id
-            .as_ref()
-            .and_then(|id| indices.iter().position(|&index| self.rows[index].id == *id))
+        let current = rows
+            .iter()
+            .position(|row| match row {
+                super::model::ListRow::Group(index) => self
+                    .selected_group
+                    .as_ref()
+                    .is_some_and(|key| self.groups.as_ref().unwrap()[*index].key == *key),
+                super::model::ListRow::Agent(index) => self
+                    .selected_id
+                    .as_ref()
+                    .is_some_and(|id| self.rows[*index].id == *id),
+            })
             .unwrap_or(0);
         let next = current
             .saturating_add_signed(delta)
-            .min(indices.len().saturating_sub(1));
-        self.selected_id = indices.get(next).map(|&index| self.rows[index].id.clone());
+            .min(rows.len().saturating_sub(1));
+        if let Some(row) = rows.get(next) {
+            self.select_list_row(row);
+        }
         self.reveal_selection();
         self.dirty = true;
     }
 
     fn select_position(&mut self, position: usize) {
-        let indices = self.filtered_indices();
-        self.selected_id = indices
-            .get(position)
-            .map(|&index| self.rows[index].id.clone());
+        let rows = self.visual_rows();
+        if let Some(row) = rows.get(position) {
+            self.select_list_row(row);
+        }
         self.reveal_selection();
         self.dirty = true;
     }
 
     fn scroll_list(&mut self, amount: isize) {
-        let max = self.filtered_count().saturating_sub(self.list_page.max(1));
+        let max = self
+            .visual_rows()
+            .len()
+            .saturating_sub(self.list_page.max(1));
         self.list_scroll = self.list_scroll.saturating_add_signed(amount).min(max);
         self.dirty = true;
     }
@@ -1056,9 +1107,32 @@ impl App {
     fn selected_identity_revision(&self) -> Option<(String, String)> {
         self.selected()
             .map(|row| (row.id.clone(), row.attention_revision.clone()))
+            .or_else(|| {
+                self.selected_group()
+                    .map(|group| (group.key.clone(), group.revision.to_string()))
+            })
     }
 
     pub(crate) fn visible_actions(&self) -> Vec<Action> {
+        if let Some(group) = self.selected_group() {
+            return vec![
+                Action::NewAgent,
+                if self.group_is_collapsed(group) {
+                    Action::ExpandGroup
+                } else {
+                    Action::CollapseGroup
+                },
+                if group.pinned {
+                    Action::UnpinGroup
+                } else {
+                    Action::PinGroup
+                },
+                Action::RenameGroup,
+                Action::MoveGroupUp,
+                Action::MoveGroupDown,
+                Action::ForgetGroup,
+            ];
+        }
         let mut actions = if self.managed {
             vec![Action::NewAgent, Action::GoToPane, Action::Details]
         } else {
@@ -1075,6 +1149,24 @@ impl App {
     }
 
     pub(crate) fn context_actions(&self) -> Vec<Action> {
+        if let Some(group) = self.selected_group() {
+            return vec![
+                if self.group_is_collapsed(group) {
+                    Action::ExpandGroup
+                } else {
+                    Action::CollapseGroup
+                },
+                if group.pinned {
+                    Action::UnpinGroup
+                } else {
+                    Action::PinGroup
+                },
+                Action::RenameGroup,
+                Action::MoveGroupUp,
+                Action::MoveGroupDown,
+                Action::ForgetGroup,
+            ];
+        }
         if self.managed {
             return vec![
                 Action::NewAgent,
@@ -1103,7 +1195,7 @@ impl App {
     }
 
     fn open_context_for_selection(&mut self) {
-        if self.selected_id.is_none() {
+        if self.active_agent_id().is_none() && self.selected_group().is_none() {
             return;
         }
         let anchor = self
@@ -1112,6 +1204,8 @@ impl App {
             .find(|hit| {
                 matches!(&hit.target, HitTarget::Row { id, .. }
                     if self.selected_id.as_ref() == Some(id))
+                    || matches!(&hit.target, HitTarget::Group { key, .. }
+                        if self.selected_group.as_ref() == Some(key))
             })
             .map(|hit| (hit.rect.x + hit.rect.width / 2, hit.rect.y + 1))
             .unwrap_or((self.last_area.width / 2, self.last_area.height / 2));
@@ -1120,6 +1214,18 @@ impl App {
         self.overlay = Some(Overlay::Context);
         self.last_click = None;
         self.dirty = true;
+    }
+
+    fn toggle_selected_group(&mut self) -> Vec<Effect> {
+        let action = if self
+            .selected_group()
+            .is_some_and(|group| self.group_is_collapsed(group))
+        {
+            Action::ExpandGroup
+        } else {
+            Action::CollapseGroup
+        };
+        self.one_effect(action)
     }
 }
 
@@ -1164,6 +1270,7 @@ fn remove_grapheme(text: &mut String, index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::model::{Group, GroupAction};
     use crate::ui::{Language, Theme};
 
     #[test]
@@ -1714,5 +1821,262 @@ mod tests {
             now,
         );
         assert_eq!(app.focus, Focus::Inspector);
+    }
+
+    fn test_group(revision: u64) -> Group {
+        test_group_state(revision, false)
+    }
+
+    fn test_group_state(revision: u64, collapsed: bool) -> Group {
+        Group {
+            key: "project/a".into(),
+            label: "Project A".into(),
+            detail: "/work/a".into(),
+            agent_ids: vec!["alpha".into()],
+            collapsed,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision,
+        }
+    }
+
+    #[test]
+    fn group_header_keyboard_and_mouse_emit_the_same_revision_bound_action() {
+        let mut keyboard = App::new(false, Language::English, Theme::Dark);
+        keyboard.apply_snapshot(snapshot(&["alpha"]));
+        keyboard.set_groups(Some(vec![test_group(7)]));
+        keyboard.selected_id = None;
+        keyboard.selected_group = Some("project/a".into());
+        let by_key = keyboard.handle(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Instant::now(),
+        );
+
+        let mut mouse = App::new(false, Language::English, Theme::Dark);
+        mouse.apply_snapshot(snapshot(&["alpha"]));
+        mouse.set_groups(Some(vec![test_group(7)]));
+        mouse.hits.push(HitRegion {
+            rect: Rect::new(2, 2, 20, 1),
+            target: HitTarget::Group {
+                key: "project/a".into(),
+                revision: 7,
+            },
+            z: 1,
+        });
+        let now = Instant::now();
+        mouse.left_press(3, 2, now);
+        let by_mouse = mouse.left_release(3, 2, now);
+        assert_eq!(by_key, by_mouse);
+        assert_eq!(
+            by_mouse,
+            vec![Effect::Group {
+                key: "project/a".into(),
+                revision: 7,
+                action: GroupAction::SetCollapsed(true),
+            }]
+        );
+    }
+
+    #[test]
+    fn transiently_revealed_group_collapses_with_keyboard_or_mouse() {
+        for mouse in [false, true] {
+            let mut app = App::new(false, Language::English, Theme::Dark);
+            app.apply_snapshot(snapshot(&["alpha"]));
+            app.set_groups(Some(vec![test_group_state(7, true)]));
+            assert!(app.select_id("alpha"));
+            let now = Instant::now();
+            let effects = if mouse {
+                app.hits.push(HitRegion {
+                    rect: Rect::new(2, 2, 20, 1),
+                    target: HitTarget::Group {
+                        key: "project/a".into(),
+                        revision: 7,
+                    },
+                    z: 1,
+                });
+                app.left_press(3, 2, now);
+                app.left_release(3, 2, now)
+            } else {
+                app.move_selection(-1);
+                assert!(app.context_actions().contains(&Action::CollapseGroup));
+                app.handle(
+                    Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                    now,
+                )
+            };
+            assert_eq!(
+                effects,
+                vec![Effect::Group {
+                    key: "project/a".into(),
+                    revision: 7,
+                    action: GroupAction::SetCollapsed(true)
+                }]
+            );
+            app.clear_group_reveal("project/a");
+            app.set_groups(Some(vec![test_group_state(8, true)]));
+            assert!(app.active_agent_id().is_none());
+            assert!(app.group_is_collapsed(app.selected_group().unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_vanished_header_closes_its_menu_before_selecting_a_replacement() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(snapshot(&["alpha", "beta"]));
+        let mut b = test_group(7);
+        b.key = "project/b".into();
+        b.agent_ids = vec!["beta".into()];
+        app.set_groups(Some(vec![test_group(7), b]));
+        app.focus_group("project/b");
+        app.overlay = Some(Overlay::Context);
+        app.context_selection = 1;
+        app.apply_snapshot(snapshot(&["alpha"]));
+        assert_eq!(app.overlay, None);
+        assert_ne!(app.selected_group.as_deref(), Some("project/b"));
+    }
+
+    #[test]
+    fn regrouping_cancels_a_stale_header_press() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(snapshot(&["alpha"]));
+        app.set_groups(Some(vec![test_group(7)]));
+        app.hits.push(HitRegion {
+            rect: Rect::new(2, 2, 20, 1),
+            target: HitTarget::Group {
+                key: "project/a".into(),
+                revision: 7,
+            },
+            z: 1,
+        });
+        let now = Instant::now();
+        app.left_press(3, 2, now);
+        assert!(app.pressed.is_some());
+        app.set_groups(Some(vec![test_group(8)]));
+        assert!(app.left_release(3, 2, now).is_empty());
+    }
+
+    #[test]
+    fn keyboard_header_collapse_then_expand_restores_its_agent() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(snapshot(&["alpha"]));
+        app.set_groups(Some(vec![test_group_state(7, false)]));
+
+        app.move_selection(-1);
+        assert_eq!(app.selected_group.as_deref(), Some("project/a"));
+        assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
+        let collapse = app.handle(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Instant::now(),
+        );
+        assert_eq!(
+            collapse,
+            vec![Effect::Group {
+                key: "project/a".into(),
+                revision: 7,
+                action: GroupAction::SetCollapsed(true),
+            }]
+        );
+        app.set_groups(Some(vec![test_group_state(8, true)]));
+        assert_eq!(app.active_agent_id(), None);
+
+        let expand = app.handle(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Instant::now(),
+        );
+        assert_eq!(
+            expand,
+            vec![Effect::Group {
+                key: "project/a".into(),
+                revision: 8,
+                action: GroupAction::SetCollapsed(false),
+            }]
+        );
+        app.set_groups(Some(vec![test_group_state(9, false)]));
+        assert_eq!(app.active_agent_id(), Some("alpha"));
+        assert!(app.selected_group().is_none());
+    }
+
+    #[test]
+    fn mouse_header_collapse_then_expand_restores_its_agent() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(snapshot(&["alpha"]));
+        app.set_groups(Some(vec![test_group_state(7, false)]));
+        let click = |revision| HitRegion {
+            rect: Rect::new(2, 2, 20, 1),
+            target: HitTarget::Group {
+                key: "project/a".into(),
+                revision,
+            },
+            z: 1,
+        };
+        let now = Instant::now();
+        app.hits = vec![click(7)];
+        app.left_press(3, 2, now);
+        assert_eq!(
+            app.left_release(3, 2, now),
+            vec![Effect::Group {
+                key: "project/a".into(),
+                revision: 7,
+                action: GroupAction::SetCollapsed(true),
+            }]
+        );
+        app.set_groups(Some(vec![test_group_state(8, true)]));
+        app.hits = vec![click(8)];
+        app.left_press(3, 2, now);
+        assert_eq!(
+            app.left_release(3, 2, now),
+            vec![Effect::Group {
+                key: "project/a".into(),
+                revision: 8,
+                action: GroupAction::SetCollapsed(false),
+            }]
+        );
+        app.set_groups(Some(vec![test_group_state(9, false)]));
+        assert_eq!(app.active_agent_id(), Some("alpha"));
+    }
+
+    #[test]
+    fn manual_expanded_header_focus_survives_unchanged_polls() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(snapshot(&["alpha"]));
+        let groups = vec![test_group_state(7, false)];
+        app.set_groups(Some(groups.clone()));
+        app.move_selection(-1);
+        assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
+
+        app.set_groups(Some(groups));
+        app.apply_snapshot(snapshot(&["alpha"]));
+        assert_eq!(app.selected_group.as_deref(), Some("project/a"));
+        assert_eq!(app.active_agent_id(), None);
+        assert_eq!(app.latent_selected_id.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn passive_scroll_survives_hover_but_not_an_intentional_mouse_press() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.restore_scroll(7);
+        let now = Instant::now();
+        app.handle(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            now,
+        );
+        assert_eq!(app.pending_scroll_restore, Some(7));
+
+        app.handle(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            now,
+        );
+        assert_eq!(app.pending_scroll_restore, None);
     }
 }

@@ -73,10 +73,12 @@ cmd_kill_session_exec(struct cmd *self, struct cmdq_item *item)
 	else if (args_has(args, 'g') &&
 	    (sg = session_group_contains(s)) != NULL) {
 		TAILQ_FOREACH_SAFE(sloop, &sg->sessions, gentry, stmp) {
+			masil_workspace_session_closed(sloop);
 			server_destroy_session(sloop);
 			session_destroy(sloop, 1, __func__);
 		}
 	} else {
+		masil_workspace_session_closed(s);
 		server_destroy_session(s);
 		session_destroy(s, 1, __func__);
 	}
@@ -94,6 +96,7 @@ cmd_kill_session_all(struct cmdq_item *item, const char *filter)
 			continue;
 		if (!cmd_kill_session_filter(item, sloop, filter))
 			continue;
+		masil_workspace_session_closed(sloop);
 		server_destroy_session(sloop);
 		session_destroy(sloop, 1, __func__);
 	}

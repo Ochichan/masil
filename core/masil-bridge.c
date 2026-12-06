@@ -1790,18 +1790,20 @@ masil_bridge_client_attached(struct client *c)
 
 static u_char
 masil_bridge_client_view_tuple(struct client *c, u_int *session_id,
-    u_int *window_id, u_int *pane_id)
+    u_int *window_id, uint64_t *window_link_id, u_int *pane_id)
 {
 	struct session	*s = c->session;
 	struct window	*w;
 
 	*session_id = *window_id = *pane_id = 0;
+	*window_link_id = 0;
 	if (s == NULL)
 		return (0);
 	*session_id = s->id;
 	if (s->curw == NULL || (w = s->curw->window) == NULL)
 		return (MASIL_BRIDGE_VIEW_SESSION);
 	*window_id = w->id;
+	*window_link_id = s->curw->masil_workspace_id;
 	if (w->active == NULL)
 		return (MASIL_BRIDGE_VIEW_SESSION|MASIL_BRIDGE_VIEW_WINDOW);
 	*pane_id = w->active->id;
@@ -1812,6 +1814,7 @@ masil_bridge_client_view_tuple(struct client *c, u_int *session_id,
 static void
 masil_bridge_client_recompute(struct client *c, int publish_unknown)
 {
+	uint64_t window_link_id;
 	u_int	 session_id, window_id, pane_id;
 	u_char	 valid;
 
@@ -1819,10 +1822,11 @@ masil_bridge_client_recompute(struct client *c, int publish_unknown)
 	if (!masil_bridge_client_attached(c))
 		return;
 	valid = masil_bridge_client_view_tuple(c, &session_id, &window_id,
-	    &pane_id);
+	    &window_link_id, &pane_id);
 	if (!c->masil_view_known) {
 		c->masil_view_session_id = session_id;
 		c->masil_view_window_id = window_id;
+		c->masil_view_window_link_id = window_link_id;
 		c->masil_view_pane_id = pane_id;
 		c->masil_view_valid = valid;
 		c->masil_view_known = 1;
@@ -1832,11 +1836,13 @@ masil_bridge_client_recompute(struct client *c, int publish_unknown)
 	} else if (c->masil_view_valid == valid &&
 	    c->masil_view_session_id == session_id &&
 	    c->masil_view_window_id == window_id &&
+	    c->masil_view_window_link_id == window_link_id &&
 	    c->masil_view_pane_id == pane_id)
 		return;
 	else {
 		c->masil_view_session_id = session_id;
 		c->masil_view_window_id = window_id;
+		c->masil_view_window_link_id = window_link_id;
 		c->masil_view_pane_id = pane_id;
 		c->masil_view_valid = valid;
 	}

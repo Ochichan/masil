@@ -918,7 +918,7 @@ async fn read_only_agents(manager: &Manager) -> Result<(Vec<ExistingAgent>, usiz
     ]
     .join(&SEP.to_string());
     let output = manager
-        .command(&["list-panes", "-a", "-F", &format])
+        .listing(&["list-panes", "-a", "-F", &format])
         .await?;
     let mut agents = Vec::new();
     let mut panes = HashSet::new();
@@ -1019,6 +1019,7 @@ async fn prepare_plan(
         .flat_map(|window| &window.panes)
         .any(|pane| pane.command.is_some());
     let mut starts_agents = false;
+    let mut started_agents = 0;
     let mut errors = Vec::new();
     if !server_reachable {
         errors.push("native server is not reachable".into());
@@ -1067,7 +1068,9 @@ async fn prepare_plan(
             let (kind, argv, planned_agent, action) = if let Some(agent) = &pane.agent {
                 let action =
                     duplicate_action(agent, &mut used_agent_names, &mut used_agent_sessions);
-                starts_agents |= matches!(action, AgentAction::Start | AgentAction::Resume);
+                let starts = matches!(action, AgentAction::Start | AgentAction::Resume);
+                starts_agents |= starts;
+                started_agents += usize::from(starts);
                 (
                     "agent",
                     None,
@@ -1103,10 +1106,26 @@ async fn prepare_plan(
         });
         actions.push(window_actions);
     }
-    if starts_agents && existing_panes + template_panes > 64 {
+    if existing_panes + template_panes > crate::managed::MAX_INVENTORY_PANES {
         errors.push(format!(
-            "agents are managed on at most 64 panes per server; this server has {existing_panes} and the layout adds {template_panes}"
+            "masil reads at most {} panes per server; this server has {existing_panes} and the layout adds {template_panes}",
+            crate::managed::MAX_INVENTORY_PANES
         ));
+    }
+    if starts_agents && let Some(manager) = &manager {
+        // Count agents as agent management does, including ones a runtime
+        // wrapper such as node hides from the pane command.
+        match manager.native_identities().await {
+            Ok(existing) if existing.len() + started_agents > crate::managed::MAX_AGENT_PANES => {
+                errors.push(format!(
+                    "agents are managed on at most {} agent panes per server; this server has {} and the layout starts {started_agents}",
+                    crate::managed::MAX_AGENT_PANES,
+                    existing.len()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => errors.push(error),
+        }
     }
     Ok(PreparedPlan {
         template,

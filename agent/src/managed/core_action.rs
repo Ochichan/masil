@@ -154,15 +154,45 @@ pub(crate) struct Preconditions {
     pub(crate) expected_output_generation: Option<u64>,
     pub(crate) expected_title: Option<String>,
     pub(crate) expected_progress: Option<String>,
+    pub(crate) focus_membership: Option<FocusMembership>,
 }
 
 impl Preconditions {
-    fn target(&self) -> Value {
-        json!({
+    /// Preconditions that name only the pane identity; every native-state
+    /// guard is left open.
+    fn pane_only(
+        core_boot_id: String,
+        pane_id: String,
+        pty_generation: String,
+        focus_membership: Option<FocusMembership>,
+    ) -> Self {
+        Self {
+            core_boot_id,
+            pane_id,
+            pty_generation,
+            foreground_pgid: String::new(),
+            current_command: String::new(),
+            meta_digest: String::new(),
+            tracked_digest: None,
+            expected_output_generation: None,
+            expected_title: None,
+            expected_progress: None,
+            focus_membership,
+        }
+    }
+
+    fn target(&self, include_focus_membership: bool) -> Value {
+        let mut target = json!({
             "core_boot_id": self.core_boot_id,
             "pane_id": self.pane_id,
             "pty_generation": self.pty_generation,
-        })
+        });
+        if include_focus_membership && let Some(membership) = &self.focus_membership {
+            target["session_id"] = json!(&membership.session_id);
+            target["window_id"] = json!(&membership.window_id);
+            target["window_link_id"] = json!(&membership.window_link_id);
+        }
+        target
     }
 
     fn value(&self) -> Value {
@@ -189,6 +219,13 @@ impl Preconditions {
         }
         value
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FocusMembership {
+    pub(crate) session_id: String,
+    pub(crate) window_id: String,
+    pub(crate) window_link_id: String,
 }
 
 /// One guarded effect sent through the coordinator connection.
@@ -219,6 +256,11 @@ pub(crate) enum LaunchTarget {
         pane_id: String,
         pty_generation: String,
     },
+    Pane {
+        core_boot_id: String,
+        pane_id: String,
+        pty_generation: String,
+    },
 }
 
 impl LaunchTarget {
@@ -226,6 +268,11 @@ impl LaunchTarget {
         match self {
             Self::Window { core_boot_id } => json!({"core_boot_id": core_boot_id}),
             Self::Split {
+                core_boot_id,
+                pane_id,
+                pty_generation,
+            }
+            | Self::Pane {
                 core_boot_id,
                 pane_id,
                 pty_generation,
@@ -406,9 +453,12 @@ const MAX_REQUEST_ID: &str = "core-action-18446744073709551615";
 fn guarded_action_fields(request: &GuardedAction) -> Value {
     let (target, preconditions) = match &request.launch_target {
         Some(target) => (target.target(), json!({})),
-        None if request.focus => (request.preconditions.target(), json!({"pane_dead": false})),
+        None if request.focus => (
+            request.preconditions.target(true),
+            json!({"pane_dead": false}),
+        ),
         None => (
-            request.preconditions.target(),
+            request.preconditions.target(false),
             request.preconditions.value(),
         ),
     };
@@ -709,6 +759,24 @@ impl Client {
             return Ok(());
         }
         Err(Error::Protocol("invalid retire response".into()))
+    }
+
+    /// Retires a receipt after its outcome is durable. A failure only marks
+    /// the connection broken so the next coordinator reconciles; it returns
+    /// whether the core retired the receipt.
+    async fn retire_or_break(
+        &mut self,
+        operation_key: &OperationKey,
+        ticket: DispatchTicket,
+        result_digest: &str,
+        store_revision: u64,
+    ) -> bool {
+        let retired = self
+            .retire_receipt(operation_key, ticket, result_digest, store_revision)
+            .await
+            .is_ok();
+        self.broken |= !retired;
+        retired
     }
 
     /// Publishes one status summary value, or clears the key when `value` is
@@ -2772,13 +2840,7 @@ impl CoordinatorActions {
                 continue;
             }
             let evidence = json!({"path": "core_ledger", "reconciled": "boot_mismatch"});
-            let record = store.finish(
-                &ticket_for(&record),
-                UNKNOWN,
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?;
+            let record = reconcile_finish(&mut store, &record, UNKNOWN, &evidence)?;
             store.note_prompt_result(&record)?;
         }
         Ok(())
@@ -2836,13 +2898,16 @@ impl CoordinatorActions {
         core: &mut Client,
         action: &FocusAction,
     ) -> Result<(Value, FocusWaiter), String> {
+        if action.expected_core_boot_id != core.core_boot_id() {
+            return Err(focus_rejection("core_boot_changed", &[]));
+        }
         if !core.supports_focus() {
             return Err("bridge_unavailable: the core does not support focus actions".into());
         }
         let nonce = nonce().map_err(|error| format!("bridge_unavailable: {error}"))?;
         let operation_key = durable_key_for_boot(
             &self.socket,
-            core.core_boot_id(),
+            &action.expected_core_boot_id,
             &nonce,
             &digest(&format!("focus:{}:{}", action.client_id, action.pane)),
         );
@@ -2853,18 +2918,12 @@ impl CoordinatorActions {
             ticket,
             payload_digest: digest(&wire.to_string()),
             retain: false,
-            preconditions: Preconditions {
-                core_boot_id: core.core_boot_id().to_owned(),
-                pane_id: action.pane.clone(),
-                pty_generation: action.generation.clone(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-            },
+            preconditions: Preconditions::pane_only(
+                action.expected_core_boot_id.clone(),
+                action.pane.clone(),
+                action.generation.clone(),
+                action.membership.clone(),
+            ),
             launch_target: None,
             focus: true,
             action: wire,
@@ -3195,13 +3254,11 @@ impl CoordinatorActions {
                         ));
                     }
                 };
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
+                if !core
+                    .retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
                     .await
-                    .is_err()
                 {
                     // Do not send the Enter on a connection that failed.
-                    core.broken = true;
                     return Err(Self::finish_paste_only(
                         &mut store,
                         core,
@@ -3244,13 +3301,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the prompt input_commit applied, but its durable receipt could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 if super::observe::observable(&current) {
                     crate::coordinator::poke(&self.socket);
                 }
@@ -3835,17 +3887,12 @@ impl CoordinatorActions {
                 );
             }
         };
-        let mut expected_digest = super::durable::launch_digest(
-            &request.name,
+        let expected_digest = launch_admission_digest_for_intent(
+            &request,
             provider.id,
-            &request.cwd,
-            &request.args,
-            request.session.as_deref(),
-            (request.mode == LaunchMode::Split).then_some(request.target.as_str()),
-        );
-        if request.answers {
-            expected_digest = super::prompt::sha256(&format!("{expected_digest}\nanswers"));
-        }
+            record.intent(),
+            &self.socket,
+        )?;
         if record.digest != expected_digest {
             return Err("invalid_action: launch content does not match its admission".into());
         }
@@ -3916,12 +3963,18 @@ impl CoordinatorActions {
                     pty_generation: fields[2].to_owned(),
                 }
             }
+            LaunchMode::Pane => LaunchTarget::Pane {
+                core_boot_id: core.core_boot_id().to_owned(),
+                pane_id: request.target.clone(),
+                pty_generation: request.expected_pty_generation.clone().unwrap_or_default(),
+            },
         };
         let mut action = json!({
             "kind": "launch",
             "mode": match request.mode {
                 LaunchMode::Window => "window",
                 LaunchMode::Split => "split",
+                LaunchMode::Pane => "pane",
             },
             "target": request.target,
             "cwd": request.cwd,
@@ -3933,19 +3986,16 @@ impl CoordinatorActions {
         if request.mode == LaunchMode::Window {
             action["name"] = json!(&request.name);
         }
+        if request.mode == LaunchMode::Pane {
+            action["restore_slot"] = json!(request.restore_slot.as_deref().unwrap_or_default());
+        }
         let payload_digest = digest(&action.to_string());
-        let unused_preconditions = Preconditions {
-            core_boot_id: core.core_boot_id().to_owned(),
-            pane_id: String::new(),
-            pty_generation: String::new(),
-            foreground_pgid: String::new(),
-            current_command: String::new(),
-            meta_digest: String::new(),
-            tracked_digest: None,
-            expected_output_generation: None,
-            expected_title: None,
-            expected_progress: None,
-        };
+        let unused_preconditions = Preconditions::pane_only(
+            core.core_boot_id().to_owned(),
+            String::new(),
+            String::new(),
+            None,
+        );
         let mut guarded = GuardedAction {
             operation_key: key.clone(),
             ticket: core_ticket,
@@ -4145,13 +4195,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the launch result could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 Ok(outcome)
             }
             Err(LaunchFinish::CwdRejected { reason, stage }) => {
@@ -4167,13 +4212,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the cwd rejection could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 match removal {
                     Ok(()) => Err(format!("cwd_rejected: the agent was not started: {reason}")),
                     Err(error) => Err(format!(
@@ -4215,6 +4255,7 @@ impl CoordinatorActions {
             let mut outcome = json!({
                 "stage": "process_started",
                 "pane_id": launch.pane_id,
+                "generation": launch.pty_generation,
                 "run": request.run,
                 "name": request.name,
                 "provider": provider.id,
@@ -4383,43 +4424,9 @@ impl CoordinatorActions {
                 Some(ticket),
                 Some(result_digest),
             ),
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before launch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::IdempotencyConflict => (
-                UNKNOWN,
-                "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                None,
-                None,
-            ),
-            LedgerResult::ReceiptNotRetained => (
-                UNKNOWN,
-                "outcome_unknown: receipt_not_retained: the core ledger cannot prove this launch result".into(),
-                None,
-                None,
-            ),
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid launch ledger result".into()),
+            other => ledger_without_receipt(&other, "launch", "launch")
+                .map(|(state, message)| (state, message, None, None))
+                .ok_or("invalid launch ledger result")?,
         };
         let evidence = json!({"path": "core_ledger", "result": message});
         let record = Self::finish_admitted(
@@ -4430,13 +4437,9 @@ impl CoordinatorActions {
             &evidence,
             "the core returned a launch result, but its receipt could not be committed",
         )?;
-        if let (Some(core_ticket), Some(digest)) = (core_ticket, digest)
-            && core
-                .retire_receipt(key, core_ticket, &digest, record.updated_ms)
-                .await
-                .is_err()
-        {
-            core.broken = true;
+        if let (Some(core_ticket), Some(digest)) = (core_ticket, digest) {
+            core.retire_or_break(key, core_ticket, &digest, record.updated_ms)
+                .await;
         }
         Err(message)
     }
@@ -4574,49 +4577,13 @@ impl CoordinatorActions {
                     evidence,
                 )
             }
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before prompt input_commit".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "ledger_full"}),
-            ),
-            LedgerResult::IdempotencyConflict => (
-                UNKNOWN,
-                "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "idempotency_conflict"}),
-            ),
-            LedgerResult::ReceiptNotRetained => (
-                UNKNOWN,
-                "outcome_unknown: receipt_not_retained: the core ledger cannot prove this prompt result".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "receipt_not_retained"}),
-            ),
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "ticket_gap"}),
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "epoch_closed"}),
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "epoch_unknown"}),
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid prompt ledger result".into()),
+            other => {
+                let (state, message) =
+                    ledger_without_receipt(&other, "prompt input_commit", "prompt")
+                        .ok_or("invalid prompt ledger result")?;
+                let evidence = json!({"path": "core_ledger", "result": other.result_text()});
+                (state, message, None, None, evidence)
+            }
         };
         let record = Self::finish_prompt_admitted(
             store,
@@ -4795,13 +4762,8 @@ impl CoordinatorActions {
                         &evidence,
                         "an interrupt key applied, but its durable receipt could not be committed",
                     )?;
-                    if core
-                        .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                        .await
-                        .is_err()
-                    {
-                        core.broken = true;
-                    }
+                    core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                        .await;
                     return Ok(receipt(&record));
                 }
                 Ok(LedgerResult::Applied {
@@ -4836,13 +4798,8 @@ impl CoordinatorActions {
                             );
                         }
                     };
-                    if core
-                        .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                        .await
-                        .is_err()
-                    {
-                        core.broken = true;
-                    }
+                    core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                        .await;
                 }
                 Ok(result) => {
                     return self
@@ -4992,13 +4949,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the pane closed, but its durable receipt could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 Ok(receipt(&record))
             }
             Ok(result) => {
@@ -5141,47 +5093,9 @@ impl CoordinatorActions {
                 Some(ticket),
                 Some(result_digest),
             ),
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before the action".into(),
-                None,
-                None,
-            ),
-            LedgerResult::IdempotencyConflict => {
-                (
-                    UNKNOWN,
-                    "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                    None,
-                    None,
-                )
-            }
-            LedgerResult::ReceiptNotRetained => {
-                (
-                    UNKNOWN,
-                    "outcome_unknown: receipt_not_retained: the core ledger cannot prove this action result".into(),
-                    None,
-                    None,
-                )
-            }
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid durable result".into()),
+            other => ledger_without_receipt(&other, "the action", "action")
+                .map(|(state, message)| (state, message, None, None))
+                .ok_or("invalid durable result")?,
         };
         let state = if partial {
             "interrupt_partial"
@@ -5294,20 +5208,9 @@ impl CoordinatorActions {
                         _ => None,
                     });
                 match settled {
-                    Some(state) => store.settle_unknown(
-                        &current,
-                        state,
-                        "core_ledger_reconcile",
-                        Some(&evidence),
-                        now_ms(),
-                    )?,
-                    None => store.note_unknown(
-                        &current,
-                        "core_ledger_result",
-                        "core_ledger_reconcile",
-                        Some(&evidence),
-                        now_ms(),
-                    )?,
+                    Some(state) => reconcile_settle(&mut store, current, state, &evidence)?,
+                    None => reconcile_note_result(&mut store, &current, &evidence)
+                        .unwrap_or(Ok(current))?,
                 }
             } else if !has_receipt && current.state == super::operations::DISPATCHING {
                 let state = prompt_core_state(&current, &entry.result).unwrap_or_else(|| {
@@ -5319,13 +5222,7 @@ impl CoordinatorActions {
                         _ => UNKNOWN,
                     }
                 });
-                store.finish(
-                    &ticket_for(&current),
-                    state,
-                    "core_ledger_reconcile",
-                    Some(&evidence),
-                    now_ms(),
-                )?
+                reconcile_finish(&mut store, &current, state, &evidence)?
             } else {
                 current
             };
@@ -5358,13 +5255,7 @@ impl CoordinatorActions {
                 continue;
             }
             let evidence = json!({"path": "core_ledger", "reconciled": "boot_mismatch"});
-            let current = store.finish(
-                &ticket_for(&current),
-                UNKNOWN,
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?;
+            let current = reconcile_finish(&mut store, &current, UNKNOWN, &evidence)?;
             store.note_prompt_result(&current)?;
         }
 
@@ -5411,25 +5302,7 @@ impl CoordinatorActions {
                         "path": "core_ledger",
                         "reconciled": "recorded_input_result",
                     });
-                    let current = if current.state == super::operations::DISPATCHING {
-                        store.finish(
-                            &ticket_for(&current),
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?
-                    } else if current.state == UNKNOWN {
-                        store.settle_unknown(
-                            &current,
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?
-                    } else {
-                        current
-                    };
+                    let current = reconcile_settle(&mut store, current, state, &evidence)?;
                     store.note_prompt_result(&current)?;
                     continue;
                 }
@@ -5452,13 +5325,7 @@ impl CoordinatorActions {
                             "path": "core_ledger",
                             "reconciled": reconciled,
                         });
-                        let current = store.finish(
-                            &ticket_for(&current),
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?;
+                        let current = reconcile_finish(&mut store, &current, state, &evidence)?;
                         store.note_prompt_result(&current)?;
                     }
                 }
@@ -5505,19 +5372,13 @@ impl CoordinatorActions {
             let evidence = unresolved
                 .unwrap_or_else(|| json!({"path": "core_ledger", "reconciled": "not_applied"}));
             if current.state == super::operations::DISPATCHING {
-                let current = store.finish(
-                    &ticket_for(&current),
-                    state,
-                    "core_ledger_reconcile",
-                    Some(&evidence),
-                    now_ms(),
-                )?;
+                let current = reconcile_finish(&mut store, &current, state, &evidence)?;
                 store.note_prompt_result(&current)?;
             } else if state != UNKNOWN {
                 let current = store.settle_unknown(
                     &current,
                     state,
-                    "core_ledger_reconcile",
+                    RECONCILE_SOURCE,
                     Some(&evidence),
                     now_ms(),
                 )?;
@@ -5902,11 +5763,13 @@ enum ControlAction {
 /// window state it can see; the core decides the shared-client question.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FocusAction {
+    expected_core_boot_id: String,
     client_id: String,
     view_revision: String,
     shared: bool,
     pane: String,
     generation: String,
+    membership: Option<FocusMembership>,
     /// The window, the pane that owns its zoom, and that pane's PTY
     /// generation, restored in the same core turn as the selection.
     restore_zoom: Option<(String, String, String)>,
@@ -5935,6 +5798,7 @@ impl FocusAction {
 enum LaunchMode {
     Window,
     Split,
+    Pane,
 }
 
 #[derive(Clone, Debug)]
@@ -5960,6 +5824,8 @@ struct LaunchAction {
     token: Option<String>,
     mode: LaunchMode,
     target: String,
+    expected_pty_generation: Option<String>,
+    restore_slot: Option<String>,
     /// A launch lease is owned outside the coordinator, but its public
     /// receipt must retain the same worktree identity for keyed replay.
     worktree: Option<(i64, String)>,
@@ -6024,15 +5890,21 @@ impl ControlAction {
                 "token",
                 "mode",
                 "target",
+                "expected_pty_generation",
+                "restore_slot",
                 "worktree",
             ],
             "focus" => &[
                 "operation",
+                "expected_core_boot_id",
                 "client_id",
                 "expected_view_revision",
                 "scope",
                 "pane_id",
                 "pty_generation",
+                "session_id",
+                "window_id",
+                "window_link_id",
                 "restore_zoom",
             ],
             _ => return Err("invalid_action: unknown core action".into()),
@@ -6199,7 +6071,9 @@ impl ControlAction {
             | Self::Close { pane, .. }
             | Self::Prompt { pane, .. } => pane,
             Self::Focus(action) => &action.pane,
-            Self::Launch(action) if action.mode == LaunchMode::Split => &action.target,
+            Self::Launch(action) if matches!(action.mode, LaunchMode::Split | LaunchMode::Pane) => {
+                &action.target
+            }
             Self::Launch(_) => "",
         }
     }
@@ -6230,6 +6104,17 @@ fn launch_decimal(object: &serde_json::Map<String, Value>, field: &str) -> Resul
 }
 
 fn parse_focus_action(object: &serde_json::Map<String, Value>) -> Result<FocusAction, String> {
+    let expected_core_boot_id = launch_text(object, "expected_core_boot_id", 36, 36)?;
+    if !expected_core_boot_id
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+    {
+        return Err("invalid_action: expected_core_boot_id is invalid".into());
+    }
     let client_id = launch_text(object, "client_id", 1, 64)?;
     if client_id.chars().any(char::is_whitespace) {
         return Err("invalid_action: client_id is invalid".into());
@@ -6243,6 +6128,30 @@ fn parse_focus_action(object: &serde_json::Map<String, Value>) -> Result<FocusAc
     if !launch_id(&pane, '%') {
         return Err("invalid_action: pane_id is invalid".into());
     }
+    let membership = match (
+        object.get("session_id"),
+        object.get("window_id"),
+        object.get("window_link_id"),
+    ) {
+        (None, None, None) => None,
+        (Some(_), Some(_), Some(_)) => {
+            let session_id = launch_text(object, "session_id", 2, 11)?;
+            let window_id = launch_text(object, "window_id", 2, 11)?;
+            let window_link_id = launch_text(object, "window_link_id", 2, 21)?;
+            if !launch_id(&session_id, '$')
+                || !launch_id(&window_id, '@')
+                || !valid_window_link_id(&window_link_id)
+            {
+                return Err("invalid_action: focus membership is invalid".into());
+            }
+            Some(FocusMembership {
+                session_id,
+                window_id,
+                window_link_id,
+            })
+        }
+        _ => return Err("invalid_action: focus membership must include all three IDs".into()),
+    };
     let restore_zoom = match object.get("restore_zoom") {
         None | Some(Value::Null) => None,
         Some(Value::Object(zoom))
@@ -6262,13 +6171,27 @@ fn parse_focus_action(object: &serde_json::Map<String, Value>) -> Result<FocusAc
         _ => return Err("invalid_action: restore_zoom is invalid".into()),
     };
     Ok(FocusAction {
+        expected_core_boot_id,
         client_id,
         view_revision: launch_decimal(object, "expected_view_revision")?,
         shared,
         pane,
         generation: launch_decimal(object, "pty_generation")?,
+        membership,
         restore_zoom,
     })
+}
+
+fn valid_window_link_id(value: &str) -> bool {
+    value
+        .strip_prefix('l')
+        .filter(|number| {
+            !number.is_empty()
+                && number.len() <= 20
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .and_then(|number| number.parse::<u64>().ok())
+        .is_some_and(|number| number != 0)
 }
 
 fn launch_id(value: &str, sigil: char) -> bool {
@@ -6383,15 +6306,40 @@ fn parse_launch_action(object: &serde_json::Map<String, Value>) -> Result<Launch
     let mode = match object.get("mode").and_then(Value::as_str) {
         Some("window") => LaunchMode::Window,
         Some("split") => LaunchMode::Split,
+        Some("pane") => LaunchMode::Pane,
         _ => return Err("invalid_action: launch mode is invalid".into()),
     };
     let target = launch_text(object, "target", 2, 32)?;
     if !match mode {
         LaunchMode::Window => launch_id(&target, '$'),
-        LaunchMode::Split => launch_id(&target, '%'),
+        LaunchMode::Split | LaunchMode::Pane => launch_id(&target, '%'),
     } {
         return Err("invalid_action: launch target is invalid".into());
     }
+    let (expected_pty_generation, restore_slot) = match mode {
+        LaunchMode::Pane => {
+            if session.is_none() {
+                return Err("invalid_action: pane launch session is invalid".into());
+            }
+            let generation = launch_decimal(object, "expected_pty_generation")?;
+            let slot = launch_text(object, "restore_slot", 1, 128)?;
+            if !slot.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+            }) {
+                return Err("invalid_action: restore_slot is invalid".into());
+            }
+            (Some(generation), Some(slot))
+        }
+        LaunchMode::Window | LaunchMode::Split => {
+            if object.contains_key("expected_pty_generation") || object.contains_key("restore_slot")
+            {
+                return Err(
+                    "invalid_action: restore placement is only valid for pane launch".into(),
+                );
+            }
+            (None, None)
+        }
+    };
     let worktree = match object.get("worktree") {
         None | Some(Value::Null) => None,
         Some(Value::Object(worktree))
@@ -6433,8 +6381,165 @@ fn parse_launch_action(object: &serde_json::Map<String, Value>) -> Result<Launch
         token,
         mode,
         target,
+        expected_pty_generation,
+        restore_slot,
         worktree,
     })
+}
+
+fn launch_admission_digest(request: &LaunchAction, provider: &str) -> String {
+    let mut digest = match request.mode {
+        LaunchMode::Pane => super::durable::restored_launch_digest(
+            &request.name,
+            provider,
+            &request.cwd,
+            &request.args,
+            request.session.as_deref().unwrap_or_default(),
+            &super::RestorePlacement {
+                pane_id: request.target.clone(),
+                pty_generation: request.expected_pty_generation.clone().unwrap_or_default(),
+                restore_slot: request.restore_slot.clone().unwrap_or_default(),
+            },
+        ),
+        LaunchMode::Window | LaunchMode::Split => super::durable::launch_digest(
+            &request.name,
+            provider,
+            &request.cwd,
+            &request.args,
+            request.session.as_deref(),
+            (request.mode == LaunchMode::Split).then_some(request.target.as_str()),
+        ),
+    };
+    if request.answers {
+        digest = super::prompt::sha256(&format!("{digest}\nanswers"));
+    }
+    digest
+}
+
+fn launch_admission_digest_for_intent(
+    request: &LaunchAction,
+    provider: &str,
+    intent: Option<&Value>,
+    socket: &Path,
+) -> Result<String, String> {
+    let Some(intent) = intent.filter(|intent| intent["launch_policy"] == "saved_conversation")
+    else {
+        return Ok(launch_admission_digest(request, provider));
+    };
+    let saved_cwd_sha256 = intent
+        .get("saved_cwd_sha256")
+        .and_then(Value::as_str)
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("invalid_action: saved conversation cwd digest is missing from its admission")?;
+    let launch_cwd_sha256 = intent
+        .get("launch_cwd_sha256")
+        .and_then(Value::as_str)
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("invalid_action: launch cwd digest is missing from its admission")?;
+    let admitted_provider = intent.get("provider").and_then(Value::as_str);
+    let admitted_session = intent
+        .get("native_session_requested")
+        .and_then(Value::as_str);
+    let expected_provider_argv = admitted_session
+        .and_then(|session| super::providers::resume(provider, session).ok())
+        .ok_or("invalid_action: saved conversation resume argv is invalid")?;
+    let actual_command = request
+        .provider_argv
+        .first()
+        .and_then(|command| Path::new(command).file_name())
+        .and_then(|command| command.to_str());
+    let expected_command = expected_provider_argv.first().map(String::as_str);
+    let provider_tail_matches = request.provider_argv.get(1..).is_some_and(|tail| {
+        tail.iter().eq(expected_provider_argv.iter().skip(1))
+            || (provider == "codex"
+                && tail.first().is_some_and(|word| word == "--no-daemon")
+                && tail
+                    .get(1..)
+                    .is_some_and(|tail| tail.iter().eq(expected_provider_argv.iter().skip(1))))
+    });
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("invalid_action: launch executable is unavailable: {error}"))?;
+    let admitted_cwd_env = intent
+        .get("launch_cwd_env")
+        .and_then(Value::as_str)
+        .ok_or("invalid_action: saved conversation directory environment is not admitted")?;
+    let admitted_sandbox = intent
+        .get("launch_sandbox")
+        .and_then(Value::as_str)
+        .ok_or("invalid_action: saved conversation sandbox is not admitted")?;
+    let expected_cwd_env = format!(
+        "{}:{}:{}",
+        request.cwd_dev,
+        request.cwd_ino,
+        request.cwd.to_string_lossy()
+    );
+    let mut expected_env = std::collections::BTreeMap::from([
+        ("MASIL_AGENT_RUN".to_owned(), request.run.clone()),
+        (
+            "MASIL_AGENT_SOCKET".to_owned(),
+            socket.to_string_lossy().into_owned(),
+        ),
+        (
+            "MASIL_AGENT_BIN".to_owned(),
+            executable.to_string_lossy().into_owned(),
+        ),
+        (super::LAUNCH_CWD.to_owned(), admitted_cwd_env.to_owned()),
+        (
+            super::LAUNCH_SANDBOX.to_owned(),
+            admitted_sandbox.to_owned(),
+        ),
+    ]);
+    if request.token.is_some() {
+        expected_env.insert(
+            super::tokens::VARIABLE.to_owned(),
+            super::tokens::expected_path(socket, &request.run)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let actual_env = request
+        .env
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let wrapper = [
+        executable.to_string_lossy().into_owned(),
+        "agent".into(),
+        "--socket".into(),
+        socket.to_string_lossy().into_owned(),
+        "exec-managed".into(),
+    ];
+    let wrapper_matches = request.argv.len() == wrapper.len() + request.provider_argv.len()
+        && request.argv[..wrapper.len()] == wrapper
+        && request.argv[wrapper.len()..] == request.provider_argv;
+    if request.mode != LaunchMode::Window
+        || !request.args.is_empty()
+        || request.answers
+        || admitted_provider != Some(provider)
+        || request.session.as_deref() != admitted_session
+        || admitted_session.is_none()
+        || super::durable::launch_path_hash(&request.cwd) != launch_cwd_sha256
+        || actual_command != expected_command
+        || !provider_tail_matches
+        || !wrapper_matches
+        || intent["provider_argv_sha256"]
+            != super::prompt::sha256(&json!(request.provider_argv).to_string())
+        || admitted_cwd_env != expected_cwd_env
+        || actual_env.len() != request.env.len()
+        || actual_env != expected_env
+    {
+        return Err(
+            "invalid_action: saved conversation launch content does not match its admission".into(),
+        );
+    }
+    Ok(
+        super::durable::saved_conversation_launch_digest_from_cwd_hash(
+            &request.name,
+            provider,
+            saved_cwd_sha256,
+            admitted_session.unwrap_or_default(),
+        ),
+    )
 }
 
 fn parse_keys(value: Option<&Value>) -> Result<Vec<String>, String> {
@@ -6520,6 +6625,7 @@ fn preconditions(agent: &Agent, tracked_digest: Option<String>) -> Preconditions
         expected_output_generation: None,
         expected_title: None,
         expected_progress: None,
+        focus_membership: None,
     }
 }
 
@@ -6784,6 +6890,45 @@ fn prompt_core_state(record: &Record, result: &LedgerResult) -> Option<&'static 
     }
 }
 
+/// State and message for a ledger answer that names no ticket result.
+/// `before` completes "the core ledger is full before ..."; `proves` names
+/// the result the core cannot prove. `None` for the answers that carry one.
+fn ledger_without_receipt(
+    result: &LedgerResult,
+    before: &str,
+    proves: &str,
+) -> Option<(&'static str, String)> {
+    Some(match result {
+        LedgerResult::LedgerFull => (
+            "not_applied",
+            format!("ledger_full: the core ledger is full before {before}"),
+        ),
+        LedgerResult::IdempotencyConflict => (
+            UNKNOWN,
+            "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
+        ),
+        LedgerResult::ReceiptNotRetained => (
+            UNKNOWN,
+            format!("outcome_unknown: receipt_not_retained: the core ledger cannot prove this {proves} result"),
+        ),
+        LedgerResult::TicketGap => (
+            UNKNOWN,
+            "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
+        ),
+        LedgerResult::EpochClosed => (
+            UNKNOWN,
+            "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
+        ),
+        LedgerResult::EpochUnknown => (
+            UNKNOWN,
+            "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
+        ),
+        LedgerResult::Applied { .. }
+        | LedgerResult::RejectedBeforeEffect { .. }
+        | LedgerResult::NotApplied { .. } => return None,
+    })
+}
+
 fn ledger_result_evidence(entry: &LedgerEntry) -> Value {
     let mut evidence = json!({
         "path": "core_ledger",
@@ -6910,6 +7055,67 @@ fn ticket_for(record: &Record) -> Ticket {
         op: record.op,
         key: record.operation_key.clone(),
         ticket: record.ticket.clone(),
+    }
+}
+
+const RECONCILE_SOURCE: &str = "core_ledger_reconcile";
+
+/// Finishes a dispatching record with reconcile evidence.
+fn reconcile_finish(
+    store: &mut Store,
+    record: &Record,
+    state: &str,
+    evidence: &Value,
+) -> Result<Record, String> {
+    store.finish(
+        &ticket_for(record),
+        state,
+        RECONCILE_SOURCE,
+        Some(evidence),
+        now_ms(),
+    )
+}
+
+/// Records a final `state` for a dispatching or unknown record by the call
+/// its current state allows. Any other state is returned unchanged.
+fn reconcile_settle(
+    store: &mut Store,
+    current: Record,
+    state: &str,
+    evidence: &Value,
+) -> Result<Record, String> {
+    match current.state.as_str() {
+        DISPATCHING => reconcile_finish(store, &current, state, evidence),
+        UNKNOWN => {
+            store.settle_unknown(&current, state, RECONCILE_SOURCE, Some(evidence), now_ms())
+        }
+        _ => Ok(current),
+    }
+}
+
+/// Appends a ledger answer to a dispatching or unknown record without
+/// deciding it. `None` means the record is in neither state.
+fn reconcile_note_result(
+    store: &mut Store,
+    current: &Record,
+    evidence: &Value,
+) -> Option<Result<Record, String>> {
+    match current.state.as_str() {
+        DISPATCHING => Some(store.note_dispatch(
+            &ticket_for(current),
+            "core_ledger_result",
+            RECONCILE_SOURCE,
+            Some(evidence),
+            now_ms(),
+        )),
+        UNKNOWN => Some(store.note_unknown(
+            current,
+            "core_ledger_result",
+            RECONCILE_SOURCE,
+            Some(evidence),
+            now_ms(),
+        )),
+        _ => None,
     }
 }
 
@@ -7062,23 +7268,7 @@ fn record_two_step_entry(
         return Ok(current);
     }
     let evidence = ledger_result_evidence(entry);
-    match current.state.as_str() {
-        DISPATCHING => store.note_dispatch(
-            &ticket_for(&current),
-            "core_ledger_result",
-            "core_ledger_reconcile",
-            Some(&evidence),
-            now_ms(),
-        ),
-        UNKNOWN => store.note_unknown(
-            &current,
-            "core_ledger_result",
-            "core_ledger_reconcile",
-            Some(&evidence),
-            now_ms(),
-        ),
-        _ => Ok(current),
-    }
+    reconcile_note_result(store, &current, &evidence).unwrap_or(Ok(current))
 }
 
 /// Settles a dispatching or unknown two-step record as `decide_two_step`
@@ -7086,29 +7276,13 @@ fn record_two_step_entry(
 /// receipt does not already carry the reason: reconcile runs on every
 /// connection.
 fn apply_two_step(store: &mut Store, record: &Record) -> Result<Record, String> {
-    let now = now_ms();
     let updated = match (decide_two_step(record), record.state.as_str()) {
-        (TwoStepDecision::Final(state), DISPATCHING) => store.finish(
-            &ticket_for(record),
-            state,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence("settled")),
-            now,
-        )?,
-        (TwoStepDecision::Final(state), UNKNOWN) => store.settle_unknown(
-            record,
-            state,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence("settled")),
-            now,
-        )?,
-        (TwoStepDecision::StayUnknown(reason), DISPATCHING) => store.finish(
-            &ticket_for(record),
-            UNKNOWN,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence(reason)),
-            now,
-        )?,
+        (TwoStepDecision::Final(state), DISPATCHING | UNKNOWN) => {
+            reconcile_settle(store, record.clone(), state, &two_step_evidence("settled"))?
+        }
+        (TwoStepDecision::StayUnknown(reason), DISPATCHING) => {
+            reconcile_finish(store, record, UNKNOWN, &two_step_evidence(reason))?
+        }
         (TwoStepDecision::StayUnknown(reason), UNKNOWN) => {
             let said = record
                 .receipts
@@ -7121,9 +7295,9 @@ fn apply_two_step(store: &mut Store, record: &Record) -> Result<Record, String> 
                 store.note_unknown(
                     record,
                     "core_ledger_result",
-                    "core_ledger_reconcile",
+                    RECONCILE_SOURCE,
                     Some(&two_step_evidence(reason)),
-                    now,
+                    now_ms(),
                 )?
             }
         }
@@ -7173,22 +7347,9 @@ async fn reconcile_two_step(
         {
             evidence["queued_bytes"] = json!(queued_bytes);
         }
-        current = match current.state.as_str() {
-            DISPATCHING => store.note_dispatch(
-                &ticket_for(&current),
-                "core_ledger_result",
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?,
-            UNKNOWN => store.note_unknown(
-                &current,
-                "core_ledger_result",
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?,
-            _ => return Ok(()),
+        current = match reconcile_note_result(store, &current, &evidence) {
+            Some(noted) => noted?,
+            None => return Ok(()),
         };
     }
     let current = store
@@ -7333,7 +7494,7 @@ fn record_orphan(store: &mut Store, boot: &str, entry: &LedgerEntry) -> Result<(
         store.finish(
             &ticket,
             UNKNOWN,
-            "core_ledger_reconcile",
+            RECONCILE_SOURCE,
             Some(&evidence),
             now_ms(),
         )?;
@@ -7345,6 +7506,36 @@ fn record_orphan(store: &mut Store, boot: &str, entry: &LedgerEntry) -> Result<(
 mod tests {
     use super::*;
 
+    /// A parseable `expected` object. `tracked` adds the tracked digest and
+    /// `output` adds the output generation, title and progress.
+    fn expected_json(tracked: bool, output: bool) -> Value {
+        let mut expected = json!({
+            "pane_id": "%3",
+            "boot": "boot",
+            "generation": "1",
+            "run": "run",
+            "meta_digest": "a".repeat(64),
+            "foreground_pgid": "42",
+            "process_epoch": "42:1",
+        });
+        if tracked {
+            expected["tracked_digest"] = json!("b".repeat(64));
+        }
+        if output {
+            expected["expected_output_generation"] = json!("9");
+            expected["expected_title"] = json!("title");
+            expected["expected_progress"] = json!("progress");
+        }
+        expected
+    }
+
+    fn test_actions() -> CoordinatorActions {
+        CoordinatorActions::new(
+            PathBuf::from("/nonexistent/masil-test.sock"),
+            Arc::new(PaneActionLocks::default()),
+        )
+    }
+
     fn reply(result: &str) -> Value {
         json!({
             "v": 1,
@@ -7353,6 +7544,32 @@ mod tests {
             "dispatch_ticket": {"epoch": "7", "seq": "2"},
             "result": result,
             "result_digest": "a".repeat(64),
+        })
+    }
+
+    fn pane_launch_params() -> Value {
+        json!({
+            "operation": "launch",
+            "operation_key": "boot:boot/start/restore",
+            "operation_ticket": "run",
+            "name": "agent",
+            "provider": "codex",
+            "run": "run",
+            "cwd": "/tmp",
+            "cwd_dev": "1",
+            "cwd_ino": "2",
+            "argv": ["/bin/masil-agent", "agent", "exec-managed", "/bin/codex"],
+            "provider_argv": ["/bin/codex"],
+            "env": [],
+            "session": "resume-id",
+            "args": [],
+            "answers": false,
+            "token": null,
+            "mode": "pane",
+            "target": "%7",
+            "expected_pty_generation": "11",
+            "restore_slot": "workspace:03.agent-1",
+            "worktree": null,
         })
     }
 
@@ -7423,6 +7640,240 @@ mod tests {
     }
 
     #[test]
+    fn pane_launch_parses_and_serializes_the_restore_guard() {
+        let ControlAction::Launch(action) = ControlAction::parse(&pane_launch_params()).unwrap()
+        else {
+            panic!("expected launch action");
+        };
+        assert_eq!(action.mode, LaunchMode::Pane);
+        assert_eq!(action.target, "%7");
+        assert_eq!(action.expected_pty_generation.as_deref(), Some("11"));
+        assert_eq!(action.restore_slot.as_deref(), Some("workspace:03.agent-1"));
+        assert_eq!(
+            launch_admission_digest(&action, "codex"),
+            super::super::durable::restored_launch_digest(
+                "agent",
+                "codex",
+                Path::new("/tmp"),
+                &[],
+                "resume-id",
+                &super::super::RestorePlacement {
+                    pane_id: "%7".into(),
+                    pty_generation: "11".into(),
+                    restore_slot: "workspace:03.agent-1".into(),
+                },
+            )
+        );
+
+        let request = GuardedAction {
+            operation_key: durable_key_for_boot(Path::new("/tmp/s"), "boot", "nonce", "op"),
+            ticket: DispatchTicket { epoch: 1, seq: 0 },
+            payload_digest: digest("x"),
+            retain: true,
+            preconditions: Preconditions::pane_only(
+                "boot".into(),
+                String::new(),
+                String::new(),
+                None,
+            ),
+            launch_target: Some(LaunchTarget::Pane {
+                core_boot_id: "boot".into(),
+                pane_id: action.target,
+                pty_generation: action.expected_pty_generation.unwrap(),
+            }),
+            focus: false,
+            action: json!({
+                "kind": "launch",
+                "mode": "pane",
+                "target": "%7",
+                "restore_slot": action.restore_slot.unwrap(),
+            }),
+        };
+        let fields = guarded_action_fields(&request);
+        assert_eq!(
+            fields["target"],
+            json!({"core_boot_id": "boot", "pane_id": "%7", "pty_generation": "11"})
+        );
+        assert_eq!(fields["preconditions"], json!({}));
+        assert_eq!(fields["action"]["restore_slot"], "workspace:03.agent-1");
+        assert!(fields["action"].get("expected_pty_generation").is_none());
+        validate_guarded_action(&request).unwrap();
+    }
+
+    #[test]
+    fn saved_conversation_launch_verifies_both_saved_and_canonical_cwd() {
+        let mut params = pane_launch_params();
+        params["mode"] = json!("window");
+        params["target"] = json!("$1");
+        params["token"] = Value::Null;
+        params["env"] = json!([
+            ["MASIL_AGENT_RUN", "run"],
+            ["MASIL_AGENT_SOCKET", "/tmp/s"],
+            [
+                "MASIL_AGENT_BIN",
+                std::env::current_exe().unwrap().to_str().unwrap()
+            ],
+            ["MASIL_AGENT_CWD", "1:2:/tmp"],
+            ["MASIL_AGENT_SANDBOX", "worktree"],
+        ]);
+        params["provider_argv"] = json!(["/bin/codex", "resume", "resume-id"]);
+        params["argv"] = json!([
+            std::env::current_exe().unwrap().to_string_lossy(),
+            "agent",
+            "--socket",
+            "/tmp/s",
+            "exec-managed",
+            "/bin/codex",
+            "resume",
+            "resume-id",
+        ]);
+        params
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_pty_generation");
+        params.as_object_mut().unwrap().remove("restore_slot");
+        let ControlAction::Launch(mut action) = ControlAction::parse(&params).unwrap() else {
+            panic!("expected launch action");
+        };
+        let saved_cwd = Path::new("/saved/../project");
+        let intent = json!({
+            "launch_policy": "saved_conversation",
+            "provider": "codex",
+            "native_session_requested": "resume-id",
+            "saved_cwd_sha256": super::super::durable::launch_path_hash(saved_cwd),
+            "launch_cwd_sha256": super::super::durable::launch_path_hash(Path::new("/tmp")),
+            "provider_argv_sha256": super::super::prompt::sha256(&json!(action.provider_argv).to_string()),
+            "launch_cwd_env": "1:2:/tmp",
+            "launch_sandbox": "worktree",
+        });
+        assert_eq!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .unwrap(),
+            super::super::durable::saved_conversation_launch_digest(
+                "agent",
+                "codex",
+                saved_cwd,
+                "resume-id",
+            )
+        );
+
+        let original = action.clone();
+        action.args.push("--model".into());
+        assert!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .is_err()
+        );
+        action.args.clear();
+        action.cwd = PathBuf::from("/different");
+        assert!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .is_err()
+        );
+        action.cwd = PathBuf::from("/tmp");
+        action.provider_argv.push("--extra".into());
+        action.argv.push("--extra".into());
+        assert!(
+            launch_admission_digest_for_intent(
+                &action,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s"),
+            )
+            .is_err()
+        );
+        for (key, value) in [
+            ("MASIL_AGENT_CWD", "3:4:/different"),
+            ("MASIL_AGENT_SANDBOX", "off"),
+            ("MASIL_AGENT_BIN", "/tmp/other/masil-agent"),
+        ] {
+            let mut changed = original.clone();
+            changed
+                .env
+                .iter_mut()
+                .find(|(name, _)| name == key)
+                .unwrap()
+                .1 = value.into();
+            assert!(
+                launch_admission_digest_for_intent(
+                    &changed,
+                    "codex",
+                    Some(&intent),
+                    Path::new("/tmp/s")
+                )
+                .is_err()
+            );
+        }
+        let mut changed = original.clone();
+        changed
+            .env
+            .push(("LD_PRELOAD".into(), "/tmp/other.so".into()));
+        assert!(
+            launch_admission_digest_for_intent(
+                &changed,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s")
+            )
+            .is_err()
+        );
+        let mut changed = original.clone();
+        changed.provider_argv[0] = "/tmp/other/codex".into();
+        changed.argv[5] = "/tmp/other/codex".into();
+        assert!(
+            launch_admission_digest_for_intent(
+                &changed,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s")
+            )
+            .is_err()
+        );
+        let mut reordered = original;
+        reordered.env.reverse();
+        assert!(
+            launch_admission_digest_for_intent(
+                &reordered,
+                "codex",
+                Some(&intent),
+                Path::new("/tmp/s")
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn pane_launch_rejects_wrong_slot_and_expected_generation() {
+        let mut request = pane_launch_params();
+        request["restore_slot"] = json!("wrong/slot");
+        assert_eq!(
+            ControlAction::parse(&request).err().unwrap(),
+            "invalid_action: restore_slot is invalid"
+        );
+
+        request = pane_launch_params();
+        request["expected_pty_generation"] = json!("changed");
+        assert_eq!(
+            ControlAction::parse(&request).err().unwrap(),
+            "invalid_action: expected_pty_generation is invalid"
+        );
+    }
+
+    #[test]
     fn launch_argv_accepts_the_protocol_limit_not_the_user_arg_limit() {
         let maximum = Value::Array((0..256).map(|_| Value::String("word".into())).collect());
         assert_eq!(
@@ -7465,19 +7916,7 @@ mod tests {
         let prompt = json!({
             "operation": "prompt",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "tracked_digest": "b".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-                "expected_output_generation": "9",
-                "expected_title": "title",
-                "expected_progress": "progress"
-            },
+            "expected": expected_json(true, true),
             "text": "line one\nline two",
             "operation_id": 4,
             "queued": null,
@@ -7522,15 +7961,7 @@ mod tests {
 
     #[test]
     fn tracked_digest_is_optional_only_for_same_run_actions() {
-        let expected = json!({
-            "pane_id": "%3",
-            "boot": "boot",
-            "generation": "1",
-            "run": "run",
-            "meta_digest": "a".repeat(64),
-            "foreground_pgid": "42",
-            "process_epoch": "42:1",
-        });
+        let expected = expected_json(false, false);
         assert!(Expected::parse(&expected, false).is_ok());
         assert!(Expected::parse(&expected, true).is_err());
     }
@@ -7718,16 +8149,7 @@ mod tests {
 
     #[test]
     fn coordinator_interrupt_accepts_only_a_caller_resolved_plan() {
-        let expected = json!({
-            "pane_id": "%3",
-            "boot": "boot",
-            "generation": "1",
-            "run": "run",
-            "meta_digest": "a".repeat(64),
-            "tracked_digest": "b".repeat(64),
-            "foreground_pgid": "42",
-            "process_epoch": "42:1",
-        });
+        let expected = expected_json(true, false);
         let plan = json!({
             "operation": "interrupt",
             "pane_id": "%3",
@@ -7783,6 +8205,7 @@ mod tests {
     fn focus_params() -> Value {
         json!({
             "operation": "focus",
+            "expected_core_boot_id": "01234567-89ab-4def-8123-456789abcdef",
             "client_id": "boot:3",
             "expected_view_revision": "12",
             "scope": "client",
@@ -7790,6 +8213,14 @@ mod tests {
             "pty_generation": "2",
             "restore_zoom": {"window_id": "@4", "pane_id": "%1", "pty_generation": "3"},
         })
+    }
+
+    fn exact_focus_params() -> Value {
+        let mut params = focus_params();
+        params["session_id"] = json!("$3");
+        params["window_id"] = json!("@9");
+        params["window_link_id"] = json!("l18446744073709551615");
+        params
     }
 
     #[test]
@@ -7801,10 +8232,7 @@ mod tests {
 
     #[test]
     fn only_a_focus_consumes_the_fresh_baseline() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         actions.fresh_baseline.store(true, Ordering::SeqCst);
         let focus = ControlAction::parse(&focus_params()).unwrap();
         let other = ControlAction::Close {
@@ -7835,6 +8263,10 @@ mod tests {
         let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
             panic!("not a focus action");
         };
+        assert_eq!(
+            action.expected_core_boot_id,
+            "01234567-89ab-4def-8123-456789abcdef"
+        );
         assert_eq!(action.pane, "%7");
         assert_eq!(
             action.restore_zoom,
@@ -7846,6 +8278,7 @@ mod tests {
         assert_eq!(wire["expected_view_revision"], "12");
         assert_eq!(wire["restore_zoom"]["window_id"], "@4");
         assert_eq!(wire["restore_zoom"]["pty_generation"], "3");
+        assert!(wire.get("session_id").is_none());
         let mut shared = focus_params();
         shared["scope"] = json!("shared");
         shared.as_object_mut().unwrap().remove("restore_zoom");
@@ -7855,6 +8288,11 @@ mod tests {
         assert!(action.shared && action.wire().get("restore_zoom").is_none());
 
         for (field, value) in [
+            ("expected_core_boot_id", json!("boot")),
+            (
+                "expected_core_boot_id",
+                json!("01234567-89ab-4def-8123-456789abcdeg"),
+            ),
             ("client_id", json!("")),
             ("client_id", json!("two words")),
             ("expected_view_revision", json!("-1")),
@@ -7891,6 +8329,7 @@ mod tests {
             assert!(ControlAction::parse(&params).is_err(), "{field}");
         }
         for field in [
+            "expected_core_boot_id",
             "client_id",
             "expected_view_revision",
             "scope",
@@ -7901,30 +8340,62 @@ mod tests {
             params.as_object_mut().unwrap().remove(field);
             assert!(ControlAction::parse(&params).is_err(), "{field}");
         }
+
+        let ControlAction::Focus(exact) = ControlAction::parse(&exact_focus_params()).unwrap()
+        else {
+            panic!("not an exact focus action");
+        };
+        assert_eq!(
+            exact.membership,
+            Some(FocusMembership {
+                session_id: "$3".into(),
+                window_id: "@9".into(),
+                window_link_id: "l18446744073709551615".into(),
+            })
+        );
+        assert!(exact.wire().get("session_id").is_none());
+        for field in ["session_id", "window_id", "window_link_id"] {
+            let mut incomplete = exact_focus_params();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(ControlAction::parse(&incomplete).is_err(), "{field}");
+        }
+        for (field, value) in [
+            ("session_id", json!("@3")),
+            ("session_id", json!("$4294967296")),
+            ("window_id", json!("$9")),
+            ("window_id", json!("@4294967296")),
+            ("window_link_id", json!("@1")),
+            ("window_link_id", json!("l0")),
+            ("window_link_id", json!("l18446744073709551616")),
+        ] {
+            let mut invalid = exact_focus_params();
+            invalid[field] = value;
+            assert!(ControlAction::parse(&invalid).is_err(), "{field}");
+        }
     }
 
     #[test]
     fn focus_request_takes_only_the_target_and_dead_pane_preconditions() {
-        let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
+        let ControlAction::Focus(action) = ControlAction::parse(&exact_focus_params()).unwrap()
+        else {
             panic!("not a focus action");
         };
         let request = GuardedAction {
-            operation_key: durable_key_for_boot(Path::new("/tmp/s"), "boot", "nonce", "op"),
+            operation_key: durable_key_for_boot(
+                Path::new("/tmp/s"),
+                &action.expected_core_boot_id,
+                "nonce",
+                "op",
+            ),
             ticket: DispatchTicket { epoch: 1, seq: 0 },
             payload_digest: digest("x"),
             retain: false,
-            preconditions: Preconditions {
-                core_boot_id: "boot".into(),
-                pane_id: action.pane.clone(),
-                pty_generation: action.generation.clone(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-            },
+            preconditions: Preconditions::pane_only(
+                action.expected_core_boot_id.clone(),
+                action.pane.clone(),
+                action.generation.clone(),
+                action.membership.clone(),
+            ),
             launch_target: None,
             focus: true,
             action: action.wire(),
@@ -7933,10 +8404,76 @@ mod tests {
         assert_eq!(fields["retain"], false);
         assert_eq!(
             fields["target"],
-            json!({"core_boot_id": "boot", "pane_id": "%7", "pty_generation": "2"})
+            json!({"core_boot_id": "01234567-89ab-4def-8123-456789abcdef",
+                "pane_id": "%7", "pty_generation": "2", "session_id": "$3",
+                "window_id": "@9", "window_link_id": "l18446744073709551615"})
         );
         assert_eq!(fields["preconditions"], json!({"pane_dead": false}));
         validate_guarded_action(&request).unwrap();
+
+        let mut nonfocus = request;
+        nonfocus.focus = false;
+        let fields = guarded_action_fields(&nonfocus);
+        assert!(fields["target"].get("session_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn focus_rejects_a_restarted_core_before_dispatch() {
+        let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
+            panic!("not a focus action");
+        };
+        let actions = test_actions();
+        let (mut core, _frames, mut received) = wired_test_client();
+        core.core_boot_id = "fedcba98-7654-4cba-8765-43210fedcba9".into();
+        let ticket = core.next_ticket();
+
+        let error = actions
+            .focus(&mut core, &action)
+            .await
+            .err()
+            .expect("a stale boot is rejected");
+
+        assert_eq!(
+            error,
+            "identity_mismatch: focus target changed before delivery (core_boot_changed)"
+        );
+        assert_eq!(core.next_ticket(), ticket);
+        assert_eq!(core.request_number, 0);
+        assert!(received.try_recv().is_err(), "no guarded action dispatched");
+    }
+
+    #[tokio::test]
+    async fn focus_dispatches_when_the_reconnected_core_keeps_the_same_boot() {
+        let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
+            panic!("not a focus action");
+        };
+        let actions = test_actions();
+        let (mut core, _frames, received) = wired_test_client();
+        core.core_boot_id = action.expected_core_boot_id.clone();
+        let (seen, task) = scripted_core(received, |request| {
+            let mut reply = guarded_reply(&request["dispatch_ticket"], "applied");
+            reply["phase"] = json!("logical_selection_applied");
+            reply["view_revision"] = json!("13");
+            reply["affected"] = json!([]);
+            Ok(reply)
+        });
+
+        let (answer, waiter) = actions.focus(&mut core, &action).await.unwrap();
+        drop(waiter);
+        task.abort();
+
+        assert_eq!(answer["result"], "applied");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["kind"], "guarded_action");
+        assert_eq!(
+            seen[0]["operation_key"]["namespace_epoch"],
+            action.expected_core_boot_id
+        );
+        assert_eq!(
+            seen[0]["target"]["core_boot_id"],
+            action.expected_core_boot_id
+        );
     }
 
     #[test]
@@ -8112,10 +8649,7 @@ mod tests {
     #[tokio::test]
     async fn a_query_digest_is_one_request_that_never_waits_or_reconnects() {
         let digest = "cd".repeat(32);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // No connection, and an action holding it: no answer, nothing changed.
         assert_eq!(actions.query_digest("#{pane_id}", None).await, None);
         let held = actions.client.lock().await;
@@ -8171,10 +8705,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_query_digest_that_times_out_drops_the_connection() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         let started = std::time::Instant::now();
@@ -8222,10 +8753,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_dropped_in_the_gap_is_connected_again_once() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // A live connection is used as it is.
         let (client, _frames) = test_client();
         *actions.client.lock().await = Some(client);
@@ -8277,10 +8805,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_coordinator_digest_falls_back_when_busy_absent_or_stopping() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // No connection: nothing is connected for this call.
         assert_eq!(actions.format_digest("#{pane_id}", None).await, None);
         // An action holds the connection: no waiting.
@@ -8305,10 +8830,7 @@ mod tests {
     #[tokio::test]
     async fn a_connected_core_answers_the_digest_and_the_signature_skips_listing() {
         let digest = "ab".repeat(32);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, mut received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         let answer = digest.clone();
@@ -8747,15 +9269,7 @@ mod tests {
         json!({
             "operation": "keys",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-            },
+            "expected": expected_json(false, false),
             "keys": ["Enter"],
             "retry": "same_run",
         })
@@ -8770,10 +9284,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_serial_lock_is_refused_as_busy_and_nothing_is_sent() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, mut received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         // Another action, such as a slow launch, owns the lock.
@@ -8832,10 +9343,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lock_freed_within_the_wait_lets_the_action_go_on() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // Stopping gives the answer an action reaches only after it holds
         // `serial`, without a server to talk to.
         actions.stopping.store(true, Ordering::SeqCst);
@@ -8858,10 +9366,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wait_that_ends_while_stopping_answers_stopping() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         actions.stopping.store(true, Ordering::SeqCst);
         // `stop` holds the lock while it waits for the running action.
         let _held = actions.serial.lock().await;
@@ -8877,19 +9382,7 @@ mod tests {
         let mut params = json!({
             "operation": "prompt",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "tracked_digest": "b".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-                "expected_output_generation": "9",
-                "expected_title": "title",
-                "expected_progress": "progress"
-            },
+            "expected": expected_json(true, true),
             "text": "word",
             "operation_id": null,
             "queued": null,
@@ -9382,6 +9875,20 @@ mod tests {
         note(store, ticket, "core_action_result", evidence);
     }
 
+    fn enter_intent_noted(store: &mut Store, ticket: &Ticket) {
+        note(
+            store,
+            ticket,
+            "core_dispatch_ticket",
+            enter_intent_evidence(),
+        );
+    }
+
+    fn pasted_then_enter_intent(store: &mut Store, ticket: &Ticket) {
+        pasted_result(store, ticket);
+        enter_intent_noted(store, ticket);
+    }
+
     #[tokio::test]
     async fn w1_a_retained_paste_with_no_recorded_result_stays_unknown() {
         for unknown in [false, true] {
@@ -9411,15 +9918,7 @@ mod tests {
         for unknown in [false, true] {
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![],
                 vec![(ENTER, "not_applied")],
             )
@@ -9441,15 +9940,7 @@ mod tests {
     async fn w3_an_enter_the_core_cannot_vouch_for_is_unknown_not_paste_only() {
         let record = reconcile_case(
             true,
-            |store, ticket| {
-                pasted_result(store, ticket);
-                note(
-                    store,
-                    ticket,
-                    "core_dispatch_ticket",
-                    enter_intent_evidence(),
-                );
-            },
+            pasted_then_enter_intent,
             vec![],
             vec![(ENTER, "receipt_not_retained")],
         )
@@ -9473,20 +9964,7 @@ mod tests {
                 if !paste_first {
                     retained.reverse();
                 }
-                let record = reconcile_case(
-                    unknown,
-                    |store, ticket| {
-                        note(
-                            store,
-                            ticket,
-                            "core_dispatch_ticket",
-                            enter_intent_evidence(),
-                        );
-                    },
-                    retained,
-                    vec![],
-                )
-                .await;
+                let record = reconcile_case(unknown, enter_intent_noted, retained, vec![]).await;
                 assert_eq!(
                     record.state, "delivered",
                     "unknown={unknown} first={paste_first}"
@@ -9495,15 +9973,7 @@ mod tests {
             // The paste's result is in SQLite and only the Enter is retained.
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![entry(ENTER, applied(ENTER, None))],
                 vec![],
             )
@@ -9518,13 +9988,7 @@ mod tests {
             let record = reconcile_case(
                 unknown,
                 |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
+                    pasted_then_enter_intent(store, ticket);
                     note(
                         store,
                         ticket,
@@ -9550,15 +10014,7 @@ mod tests {
             };
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![entry(ENTER, rejected)],
                 vec![],
             )
@@ -9595,13 +10051,7 @@ mod tests {
     async fn w9_a_rejection_the_coordinator_recorded_is_not_recorded_again() {
         let (mut store, directory) = temp_store();
         let ticket = admit_two_step(&mut store);
-        pasted_result(&mut store, &ticket);
-        note(
-            &mut store,
-            &ticket,
-            "core_dispatch_ticket",
-            enter_intent_evidence(),
-        );
+        pasted_then_enter_intent(&mut store, &ticket);
         // What `two_step_enter` writes for a rejected Enter.
         let (mut core, _frames) = test_client();
         let mut extra = core_result_evidence(
@@ -9801,10 +10251,7 @@ mod tests {
         pasted_result(&mut store, &ticket);
         let (mut core, _frames, received) = wired_test_client();
         let (seen, task) = scripted_core_with(received, enter, retire_ok);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let outcome = actions
             .send_two_step_enter(
                 &mut core,
@@ -9979,10 +10426,7 @@ mod tests {
                 .unwrap();
             Ok(guarded_reply(&request["dispatch_ticket"], "not_applied"))
         });
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
@@ -10062,10 +10506,7 @@ mod tests {
         pasted_result(&mut store, &ticket);
         let (mut core, _frames, received) = wired_test_client();
         let (_seen, task) = scripted_core(received, enter);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
@@ -10281,10 +10722,7 @@ mod tests {
         let (seen, task) = scripted_core(received, |request| {
             Ok(guarded_reply(&request["dispatch_ticket"], "applied"))
         });
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,

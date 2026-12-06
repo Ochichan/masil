@@ -8,7 +8,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -19,6 +22,9 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(3);
 /// the panes: up to 64 managed panes, each with its metadata, tracked state
 /// and run evidence (hex-encoded JSON, about 2-4 KiB a pane).
 const MAX_OUTPUT: usize = 256 * 1024;
+/// Output a pane listing may print: 4096 panes of a full inventory row, with
+/// room for the agents' registrations.
+pub(crate) const MAX_LISTING_OUTPUT: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_SCRIPT: usize = 64 * 1024;
 const MAX_COPY: usize = 64 * 1024;
 const SIDEBAR_WIDTH: &str = "34";
@@ -36,8 +42,37 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) type GuardedGroup = (String, String, Vec<Vec<String>>, String);
 
+/// Cancellation generation captured by one guarded focus operation.
+#[derive(Clone, Debug)]
+pub(crate) struct FocusGuard {
+    shared: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl FocusGuard {
+    pub(crate) fn new(shared: Arc<AtomicU64>, expected: u64) -> Self {
+        Self { shared, expected }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.shared.load(Ordering::SeqCst) == self.expected {
+            Ok(())
+        } else {
+            Err("navigation_cancelled".into())
+        }
+    }
+}
+
+fn check_focus_guard(guard: Option<&FocusGuard>) -> Result<(), String> {
+    guard.map_or(Ok(()), FocusGuard::check)
+}
+
 const CLIENT_FORMAT: &str = "#{client_name}\t#{client_readonly}\t#{client_control_mode}\t#{pane_id}\t#{window_id}\t#{masil_client_id}\t#{masil_client_view_revision}";
 const TARGET_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_width}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}";
+const EXACT_TARGET_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_width}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}\t#{session_id}\t#{masil_workspace_link_id}";
+const CURRENT_NAVIGATION_FORMAT: &str = "#{client_name}\t#{client_readonly}\t#{client_control_mode}\t#{masil_client_id}\t#{masil_client_view_revision}\t#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{session_id}\t#{window_id}\t#{masil_workspace_link_id}\t#{pane_dead}";
+const WINDOW_MEMBERSHIP_FORMAT: &str =
+    "#{session_id}\t#{window_id}\t#{masil_workspace_link_id}\t#{window_index}";
 const OWNED_FORMAT: &str = "#{masil_core_boot_id}\t#{masil_pty_generation}\t#{pane_id}\t#{window_id}\t#{window_zoomed_flag}\t#{pane_zoomed_flag}\t#{window_modal_pane}\t#{window_active_clients}\t#{pane_dead}\t#{@masil-sidebar-owned}\t#{@masil-sidebar-core-boot}\t#{@masil-sidebar-manager}\t#{@masil-sidebar-pty-generation}";
 
 #[derive(Clone, Debug)]
@@ -79,6 +114,19 @@ pub struct Navigation {
     pub output: Option<String>,
 }
 
+/// Exact pane membership captured by a caller from one native inventory.
+/// The window link survives renames and reindexing, unlike a display name or
+/// window index; all six fields are revalidated before focus.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExactNavigationTarget {
+    pub(crate) core_boot_id: String,
+    pub(crate) pane_id: String,
+    pub(crate) pty_generation: String,
+    pub(crate) session_id: String,
+    pub(crate) window_id: String,
+    pub(crate) window_link_id: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct ProcessOutput {
     pub(crate) stdout: Vec<u8>,
@@ -89,6 +137,7 @@ pub(crate) struct ProcessOutput {
 struct ClientInfo {
     name: String,
     pane_id: String,
+    window_id: String,
     /// The bridge client id and view revision; empty without a core bridge.
     id: String,
     view_revision: String,
@@ -105,6 +154,13 @@ struct TargetInfo {
     modal: bool,
     active_clients: u32,
     dead: bool,
+}
+
+#[derive(Debug)]
+struct ExactTargetInfo {
+    target: TargetInfo,
+    session_id: String,
+    window_link_id: String,
 }
 
 #[derive(Debug)]
@@ -132,7 +188,53 @@ impl Drop for TempFile {
     }
 }
 
+impl ExactNavigationTarget {
+    fn validate(&self) -> Result<(), String> {
+        require_boot(&self.core_boot_id)?;
+        require_pane(&self.pane_id)?;
+        require_generation(&self.pty_generation)?;
+        if !valid_session_id(&self.session_id)
+            || !valid_window_id(&self.window_id)
+            || !valid_window_link_id(&self.window_link_id)
+        {
+            return Err("invalid exact native navigation membership".into());
+        }
+        Ok(())
+    }
+}
+
 impl Context {
+    /// Capture the requesting client's current pane in its exact linked-window
+    /// membership. This is read-only and is suitable for a later guarded Back
+    /// navigation; it never guesses a session from a pane id.
+    pub(crate) async fn current_navigation_target(&self) -> Result<ExactNavigationTarget, String> {
+        let client = self.resolve_client().await?;
+        // list-clients binds each format to that client's current winlink.
+        // display-message -c only selects a display client and may instead
+        // use the helper's default session for pane/window formats.
+        let output = self
+            .tmux(
+                [
+                    OsString::from("list-clients"),
+                    OsString::from("-F"),
+                    OsString::from(CURRENT_NAVIGATION_FORMAT),
+                ],
+                None,
+            )
+            .await?;
+        let text = utf8_stdout(&output)?;
+        let mut rows = text
+            .lines()
+            .filter(|line| line.split('\t').next() == Some(client.name.as_str()));
+        let row = rows
+            .next()
+            .ok_or("native client detached before navigation capture")?;
+        if rows.next().is_some() {
+            return Err("native client identity is ambiguous".into());
+        }
+        current_navigation_from_line(row, &client)
+    }
+
     pub async fn sidebar(
         &self,
         manager_socket: &Path,
@@ -367,25 +469,110 @@ impl Context {
         originating_owned_ui_pane: Option<&str>,
         manager_socket: &Path,
     ) -> Result<Navigation, String> {
+        self.navigate_inner(
+            expected_core_boot_id,
+            pane_id,
+            expected_pty_generation,
+            None,
+            originating_owned_ui_pane,
+            manager_socket,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn navigate_guarded(
+        &self,
+        expected_core_boot_id: &str,
+        pane_id: &str,
+        expected_pty_generation: &str,
+        originating_owned_ui_pane: Option<&str>,
+        manager_socket: &Path,
+        guard: &FocusGuard,
+    ) -> Result<Navigation, String> {
+        self.navigate_inner(
+            expected_core_boot_id,
+            pane_id,
+            expected_pty_generation,
+            None,
+            originating_owned_ui_pane,
+            manager_socket,
+            Some(guard),
+        )
+        .await
+    }
+
+    pub(crate) async fn navigate_exact(
+        &self,
+        target: &ExactNavigationTarget,
+        originating_owned_ui_pane: Option<&str>,
+        manager_socket: &Path,
+    ) -> Result<Navigation, String> {
+        target.validate()?;
+        self.navigate_inner(
+            &target.core_boot_id,
+            &target.pane_id,
+            &target.pty_generation,
+            Some(target),
+            originating_owned_ui_pane,
+            manager_socket,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn navigate_inner(
+        &self,
+        expected_core_boot_id: &str,
+        pane_id: &str,
+        expected_pty_generation: &str,
+        exact: Option<&ExactNavigationTarget>,
+        originating_owned_ui_pane: Option<&str>,
+        manager_socket: &Path,
+        guard: Option<&FocusGuard>,
+    ) -> Result<Navigation, String> {
+        check_focus_guard(guard)?;
         require_boot(expected_core_boot_id)?;
         require_pane(pane_id)?;
         require_generation(expected_pty_generation)?;
         // On a core-path server the core judges other clients' views.
         let core =
             crate::managed::action_path_of(self).await? == crate::managed::ActionPath::CoreLedger;
+        check_focus_guard(guard)?;
         if core {
             // View tracking only runs while a coordinator is connected, so the
             // coordinator must be up before the view revision is read. A
             // revision read before it starts could not detect a change made
             // during the start.
             let socket = self.socket.clone();
+            check_focus_guard(guard)?;
             tokio::task::spawn_blocking(move || crate::coordinator::ensure(&socket))
                 .await
                 .map_err(|error| format!("coordinator_unavailable: {error}"))?
                 .map_err(focus_error)?;
+            check_focus_guard(guard)?;
         }
         let client = self.resolve_client().await?;
-        let target = self.target_info(pane_id).await?;
+        check_focus_guard(guard)?;
+        let (target_selector, target) = if let Some(exact) = exact {
+            let selector = self.exact_selector(exact).await?;
+            check_focus_guard(guard)?;
+            let observed = self.exact_target_info(&selector).await?;
+            check_focus_guard(guard)?;
+            if observed.session_id != exact.session_id
+                || observed.target.window_id != exact.window_id
+                || observed.window_link_id != exact.window_link_id
+                || observed.target.pane_id != exact.pane_id
+            {
+                return Err("native pane membership is stale".into());
+            }
+            (selector, observed.target)
+        } else {
+            let target = self.target_info(pane_id).await?;
+            check_focus_guard(guard)?;
+            (pane_id.to_owned(), target)
+        };
         if target.boot != expected_core_boot_id || target.generation != expected_pty_generation {
             return Err("native pane identity is stale".into());
         }
@@ -399,11 +586,17 @@ impl Context {
                     (pane_id, expected_pty_generation),
                     originating_owned_ui_pane,
                     (expected_core_boot_id, manager_socket),
+                    exact,
+                    guard,
                 )
                 .await;
         }
+        let identity_guard = exact.map_or_else(
+            || core_guard(expected_core_boot_id, expected_pty_generation),
+            exact_membership_guard,
+        );
         let target_guard = and(
-            core_guard(expected_core_boot_id, expected_pty_generation),
+            identity_guard,
             and(
                 client_scope_guard(&client.name),
                 "#{==:0,#{pane_dead}}".into(),
@@ -415,7 +608,7 @@ impl Context {
             "-c".into(),
             client.name.clone(),
             "-t".into(),
-            pane_id.into(),
+            target_selector.clone(),
         ];
 
         let (commands, expected) = if let Some(origin) = originating_owned_ui_pane {
@@ -426,8 +619,14 @@ impl Context {
             let owned = self
                 .owned_info(expected_core_boot_id, manager_socket, origin)
                 .await?;
+            check_focus_guard(guard)?;
             if owned.window_zoomed && !owned.pane_zoomed {
                 return Err("refusing to restore a zoom owned by another pane".into());
+            }
+            if owned.pane_zoomed && exact.is_some() {
+                // Unzoom runs after-resize-pane hooks before the queued focus.
+                // Only the core action can guard membership across that effect.
+                return Err("exact navigation from a zoomed sidebar requires core focus".into());
             }
             if owned.pane_zoomed {
                 let origin_guard = and(
@@ -498,15 +697,17 @@ impl Context {
             write!(
                 script,
                 "if-shell -F -t {} {} {{\n{}\n}} {{ display-message -p {}; }}\n",
-                tmux_quote(pane_id),
+                tmux_quote(&target_selector),
                 tmux_quote(&target_guard),
                 branch,
                 tmux_quote(REJECTED)
             )
             .unwrap();
+            check_focus_guard(guard)?;
             self.source_script(script).await?
         } else {
-            self.guarded_script(pane_id, &target_guard, &commands, REJECTED)
+            check_focus_guard(guard)?;
+            self.guarded_script(&target_selector, &target_guard, &commands, REJECTED)
                 .await?
         };
         match output_line(&output)? {
@@ -531,15 +732,24 @@ impl Context {
         (pane_id, generation): (&str, &str),
         origin: Option<&str>,
         (expected_boot, manager_socket): (&str, &Path),
+        exact: Option<&ExactNavigationTarget>,
+        guard: Option<&FocusGuard>,
     ) -> Result<Navigation, String> {
+        check_focus_guard(guard)?;
         let mut params = json!({
             "operation": "focus",
+            "expected_core_boot_id": expected_boot,
             "client_id": client.id,
             "expected_view_revision": client.view_revision,
             "scope": "client",
             "pane_id": pane_id,
             "pty_generation": generation,
         });
+        if let Some(exact) = exact {
+            params["session_id"] = json!(&exact.session_id);
+            params["window_id"] = json!(&exact.window_id);
+            params["window_link_id"] = json!(&exact.window_link_id);
+        }
         if client.id.is_empty() || client.view_revision.is_empty() {
             return Err("native client is detached, read-only, or ineligible".into());
         }
@@ -552,6 +762,7 @@ impl Context {
             let owned = self
                 .owned_info(expected_boot, manager_socket, origin)
                 .await?;
+            check_focus_guard(guard)?;
             if owned.window_zoomed && !owned.pane_zoomed {
                 return Err("refusing to restore a zoom owned by another pane".into());
             }
@@ -564,15 +775,16 @@ impl Context {
                 restored = true;
             }
         }
-        let mut answer = self.core_focus_action(params.clone()).await;
+        let mut answer = self.core_focus_action(params.clone(), guard).await;
         if matches!(&answer, Err(error) if error.starts_with(RECONNECT_VIEW_CHANGED)) {
+            check_focus_guard(guard)?;
             let fresh = self.resolve_client().await?;
+            check_focus_guard(guard)?;
             if fresh.id.is_empty() || fresh.view_revision.is_empty() {
                 return Err("native client is detached, read-only, or ineligible".into());
             }
-            params["client_id"] = json!(fresh.id);
-            params["expected_view_revision"] = json!(fresh.view_revision);
-            answer = self.core_focus_action(params).await;
+            refresh_focus_client(&mut params, &fresh);
+            answer = self.core_focus_action(params, guard).await;
         }
         let answer = answer.map_err(focus_error)?;
         Ok(Navigation {
@@ -585,10 +797,18 @@ impl Context {
         })
     }
 
-    async fn core_focus_action(&self, params: Value) -> Result<Value, String> {
+    async fn core_focus_action(
+        &self,
+        params: Value,
+        guard: Option<&FocusGuard>,
+    ) -> Result<Value, String> {
+        check_focus_guard(guard)?;
         let socket = self.socket.clone();
+        let guard = guard.cloned();
         tokio::task::spawn_blocking(move || {
-            crate::coordinator::action_after_ensure(&socket, params)
+            crate::coordinator::action_after_ensure_checked(&socket, params, || {
+                check_focus_guard(guard.as_ref())
+            })
         })
         .await
         .map_err(|error| format!("coordinator_unavailable: {error}"))?
@@ -737,67 +957,20 @@ impl Context {
     }
 
     async fn resolve_client(&self) -> Result<ClientInfo, String> {
-        let name = if let Some(name) = self.client.as_deref() {
-            require_client_name(name)?;
-            name.to_owned()
-        } else {
-            let output = self
-                .tmux(
-                    [
-                        OsString::from("list-clients"),
-                        OsString::from("-F"),
-                        OsString::from(CLIENT_FORMAT),
-                    ],
-                    None,
-                )
-                .await?;
-            let text = utf8_stdout(&output)?;
-            let mut eligible = Vec::new();
-            for line in text.lines() {
-                let fields: Vec<_> = line.split('\t').collect();
-                if fields.len() != 7 {
-                    return Err("native client list contains an unsafe client name".into());
-                }
-                if fields[1] == "0" && fields[2] == "0" {
-                    require_client_name(fields[0])?;
-                    eligible.push(fields[0].to_owned());
-                }
-            }
-            if eligible.len() != 1 {
-                return Err("native action needs one explicit eligible client".into());
-            }
-            eligible.pop().unwrap()
-        };
+        // display-message -c selects the destination for a message, not the
+        // format context when -p is used. list-clients evaluates each row in
+        // that client's own context, including its view revision.
         let output = self
             .tmux(
                 [
-                    OsString::from("display-message"),
-                    OsString::from("-p"),
-                    OsString::from("-c"),
-                    OsString::from(&name),
+                    OsString::from("list-clients"),
                     OsString::from("-F"),
                     OsString::from(CLIENT_FORMAT),
                 ],
                 None,
             )
             .await?;
-        let line = output_line(&output)?;
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 7
-            || fields[0] != name
-            || fields[1] != "0"
-            || fields[2] != "0"
-            || !valid_pane_id(fields[3])
-            || !valid_window_id(fields[4])
-        {
-            return Err("native client is detached, read-only, or ineligible".into());
-        }
-        Ok(ClientInfo {
-            name,
-            pane_id: fields[3].to_owned(),
-            id: fields[5].to_owned(),
-            view_revision: fields[6].to_owned(),
-        })
+        client_from_listing(utf8_stdout(&output)?, self.client.as_deref())
     }
 
     /// The terminal profile (`masil_client_profile`) of the client a
@@ -883,6 +1056,39 @@ impl Context {
             )
             .await?;
         parse_target(output_line(&output)?)
+    }
+
+    async fn exact_selector(&self, target: &ExactNavigationTarget) -> Result<String, String> {
+        let output = self
+            .tmux(
+                [
+                    OsString::from("list-windows"),
+                    OsString::from("-t"),
+                    OsString::from(&target.session_id),
+                    OsString::from("-F"),
+                    OsString::from(WINDOW_MEMBERSHIP_FORMAT),
+                ],
+                None,
+            )
+            .await?;
+        exact_selector_from_listing(target, utf8_stdout(&output)?)
+    }
+
+    async fn exact_target_info(&self, selector: &str) -> Result<ExactTargetInfo, String> {
+        let output = self
+            .tmux(
+                [
+                    OsString::from("display-message"),
+                    OsString::from("-p"),
+                    OsString::from("-t"),
+                    OsString::from(selector),
+                    OsString::from("-F"),
+                    OsString::from(EXACT_TARGET_FORMAT),
+                ],
+                None,
+            )
+            .await?;
+        parse_exact_target(output_line(&output)?)
     }
 
     async fn owned_info(
@@ -1039,6 +1245,19 @@ impl Context {
     where
         I: IntoIterator<Item = OsString>,
     {
+        self.tmux_limited(args, input, MAX_OUTPUT).await
+    }
+
+    /// `tmux` reading at most `limit` bytes of standard output.
+    pub(crate) async fn tmux_limited<I>(
+        &self,
+        args: I,
+        input: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<ProcessOutput, String>
+    where
+        I: IntoIterator<Item = OsString>,
+    {
         let executable = native_executable()?;
         // -u: without a UTF-8 locale the client would print tabs and other
         // control characters as '_', breaking tab-separated formats, and
@@ -1049,7 +1268,7 @@ impl Context {
             self.socket.as_os_str().to_owned(),
         ];
         all.extend(args);
-        run_process(executable.as_os_str(), all, input).await
+        run_process_limited(executable.as_os_str(), all, input, limit).await
     }
 
     /// Runs a native command like `tmux` does, and when it fails also returns
@@ -1086,7 +1305,11 @@ impl Context {
             .take()
             .ok_or_else(|| ("native command has no stderr".to_owned(), Vec::new()))?;
         let joined = timeout(COMMAND_DEADLINE, async move {
-            tokio::join!(read_limited(stdout), read_limited(stderr), child.wait())
+            tokio::join!(
+                read_limited(stdout, MAX_OUTPUT),
+                read_limited(stderr, MAX_OUTPUT),
+                child.wait()
+            )
         })
         .await
         .map_err(|_| ("native command timed out".to_owned(), Vec::new()))?;
@@ -1204,6 +1427,19 @@ pub(crate) async fn run_process<I>(
 where
     I: IntoIterator<Item = OsString>,
 {
+    run_process_limited(program, args, input, MAX_OUTPUT).await
+}
+
+/// `run_process` reading at most `limit` bytes of standard output.
+async fn run_process_limited<I>(
+    program: &OsStr,
+    args: I,
+    input: Option<Vec<u8>>,
+    limit: usize,
+) -> Result<ProcessOutput, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
     let mut child = Command::new(program)
         .args(args)
         .stdin(if input.is_some() {
@@ -1221,8 +1457,8 @@ where
     let mut stdin = child.stdin.take();
     let joined = timeout(COMMAND_DEADLINE, async move {
         tokio::join!(
-            read_limited(stdout),
-            read_limited(stderr),
+            read_limited(stdout, limit),
+            read_limited(stderr, MAX_OUTPUT),
             async move {
                 if let Some(bytes) = input {
                     let pipe = stdin.as_mut().ok_or("native command has no stdin")?;
@@ -1257,17 +1493,17 @@ where
     Ok(ProcessOutput { stdout, stderr })
 }
 
-async fn read_limited<R>(reader: R) -> Result<Vec<u8>, String>
+async fn read_limited<R>(reader: R, limit: usize) -> Result<Vec<u8>, String>
 where
     R: AsyncRead + Unpin,
 {
     let mut bytes = Vec::new();
     reader
-        .take((MAX_OUTPUT + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| format!("reading native command: {error}"))?;
-    if bytes.len() > MAX_OUTPUT {
+    if bytes.len() > limit {
         return Err("native command output exceeds limit".into());
     }
     Ok(bytes)
@@ -1366,6 +1602,14 @@ fn write_command(script: &mut String, command: &[String]) {
     script.push('\n');
 }
 
+/// A reconnect invalidates only the core's client-view baseline. The pane's
+/// boot identity remains the caller's original navigation target and is
+/// deliberately left unchanged for the coordinator to recheck.
+fn refresh_focus_client(params: &mut Value, client: &ClientInfo) {
+    params["client_id"] = json!(client.id);
+    params["expected_view_revision"] = json!(client.view_revision);
+}
+
 /// The native wording for a core focus rejection, so callers read the same
 /// text on either path. Errors that are not core rejections pass through.
 fn focus_error(error: String) -> String {
@@ -1402,6 +1646,25 @@ pub(crate) fn tmux_quote(value: &str) -> String {
 
 fn and(left: String, right: String) -> String {
     format!("#{{&&:{left},{right}}}")
+}
+
+fn exact_membership_guard(target: &ExactNavigationTarget) -> String {
+    and(
+        core_guard(&target.core_boot_id, &target.pty_generation),
+        and(
+            format!("#{{==:{},#{{pane_id}}}}", target.pane_id),
+            and(
+                format!("#{{==:{},#{{session_id}}}}", target.session_id),
+                and(
+                    format!("#{{==:{},#{{window_id}}}}", target.window_id),
+                    format!(
+                        "#{{==:{},#{{masil_workspace_link_id}}}}",
+                        target.window_link_id
+                    ),
+                ),
+            ),
+        ),
+    )
 }
 
 fn core_guard(boot: &str, generation: &str) -> String {
@@ -1508,6 +1771,46 @@ fn parse_target(line: &str) -> Result<TargetInfo, String> {
     })
 }
 
+fn parse_exact_target(line: &str) -> Result<ExactTargetInfo, String> {
+    let fields: Vec<_> = line.split('\t').collect();
+    if fields.len() != 12 || !valid_session_id(fields[10]) || !valid_window_link_id(fields[11]) {
+        return Err("native exact target identity is invalid".into());
+    }
+    let target = parse_target(&fields[..10].join("\t"))?;
+    Ok(ExactTargetInfo {
+        target,
+        session_id: fields[10].into(),
+        window_link_id: fields[11].into(),
+    })
+}
+
+fn exact_selector_from_listing(
+    target: &ExactNavigationTarget,
+    listing: &str,
+) -> Result<String, String> {
+    let mut matched = None;
+    for line in listing.lines().filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 4
+            || !valid_session_id(fields[0])
+            || !valid_window_id(fields[1])
+            || !valid_window_link_id(fields[2])
+            || !valid_window_index(fields[3])
+        {
+            return Err("native window membership listing is invalid".into());
+        }
+        if fields[0] == target.session_id
+            && fields[1] == target.window_id
+            && fields[2] == target.window_link_id
+            && matched.replace(fields[3]).is_some()
+        {
+            return Err("native window membership is ambiguous".into());
+        }
+    }
+    let index = matched.ok_or("native window membership is stale")?;
+    Ok(format!("{}:{index}.{}", target.session_id, target.pane_id))
+}
+
 fn parse_owned(line: &str, boot: &str, manager_marker: &str) -> Result<OwnedInfo, String> {
     let fields: Vec<_> = line.split('\t').collect();
     if fields.len() != 13
@@ -1538,6 +1841,73 @@ fn parse_owned(line: &str, boot: &str, manager_marker: &str) -> Result<OwnedInfo
         active_clients,
         dead: fields[8] == "1",
     })
+}
+
+fn client_from_listing(text: &str, requested: Option<&str>) -> Result<ClientInfo, String> {
+    if let Some(name) = requested {
+        require_client_name(name)?;
+    }
+    let mut eligible = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 7 {
+            return Err("native client list contains an unsafe client name".into());
+        }
+        if requested.is_some_and(|name| fields[0] != name) {
+            continue;
+        }
+        if fields[1] == "0" && fields[2] == "0" {
+            require_client_name(fields[0])?;
+            eligible.push(fields);
+        }
+    }
+    if eligible.len() != 1 {
+        return Err(if requested.is_some() {
+            "native client is detached, read-only, or ineligible"
+        } else {
+            "native action needs one explicit eligible client"
+        }
+        .into());
+    }
+    let fields = eligible.pop().unwrap();
+    if !valid_pane_id(fields[3]) || !valid_window_id(fields[4]) {
+        return Err("native client is detached, read-only, or ineligible".into());
+    }
+    Ok(ClientInfo {
+        name: fields[0].to_owned(),
+        pane_id: fields[3].to_owned(),
+        window_id: fields[4].to_owned(),
+        id: fields[5].to_owned(),
+        view_revision: fields[6].to_owned(),
+    })
+}
+
+fn current_navigation_from_line(
+    line: &str,
+    client: &ClientInfo,
+) -> Result<ExactNavigationTarget, String> {
+    let fields: Vec<_> = line.split('\t').collect();
+    if fields.len() != 12 || fields[1] != "0" || fields[2] != "0" || fields[11] != "0" {
+        return Err("native client current navigation identity is invalid".into());
+    }
+    if fields[0] != client.name
+        || fields[3] != client.id
+        || fields[4] != client.view_revision
+        || fields[7] != client.pane_id
+        || fields[9] != client.window_id
+    {
+        return Err("native client view changed before navigation capture".into());
+    }
+    let target = ExactNavigationTarget {
+        core_boot_id: fields[5].into(),
+        pty_generation: fields[6].into(),
+        pane_id: fields[7].into(),
+        session_id: fields[8].into(),
+        window_id: fields[9].into(),
+        window_link_id: fields[10].into(),
+    };
+    target.validate()?;
+    Ok(target)
 }
 
 fn output_line(output: &ProcessOutput) -> Result<&str, String> {
@@ -1634,6 +2004,29 @@ fn valid_window_id(value: &str) -> bool {
     valid_prefixed_decimal(value, '@')
 }
 
+fn valid_session_id(value: &str) -> bool {
+    valid_prefixed_decimal(value, '$')
+}
+
+fn valid_window_link_id(value: &str) -> bool {
+    value
+        .strip_prefix('l')
+        .filter(|number| {
+            !number.is_empty()
+                && number.len() <= 20
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .and_then(|number| number.parse::<u64>().ok())
+        .is_some_and(|number| number != 0)
+}
+
+fn valid_window_index(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 10
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u32>().is_ok()
+}
+
 fn valid_prefixed_decimal(value: &str, prefix: char) -> bool {
     let Some(number) = value.strip_prefix(prefix) else {
         return false;
@@ -1677,7 +2070,125 @@ fn path_text<'a>(path: &'a Path, field: &str) -> Result<&'a str, String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_listing_reads_past_the_command_output_limit() {
+        let output = vec![b'x'; MAX_OUTPUT + 1];
+        let error = read_limited(&output[..], MAX_OUTPUT).await.unwrap_err();
+        assert!(error.contains("exceeds limit"), "{error}");
+        assert_eq!(
+            read_limited(&output[..], MAX_LISTING_OUTPUT)
+                .await
+                .unwrap()
+                .len(),
+            MAX_OUTPUT + 1
+        );
+    }
+
+    #[test]
+    fn focus_guard_binds_one_atomic_generation() {
+        let generation = Arc::new(AtomicU64::new(7));
+        let guard = FocusGuard::new(generation.clone(), 7);
+        assert!(guard.check().is_ok());
+        generation.store(8, Ordering::Release);
+        assert_eq!(guard.check().unwrap_err(), "navigation_cancelled");
+        assert_eq!(guard.clone().check().unwrap_err(), "navigation_cancelled");
+    }
+
+    #[tokio::test]
+    async fn stale_focus_guard_refuses_navigation_before_validation_or_io() {
+        let generation = Arc::new(AtomicU64::new(2));
+        let guard = FocusGuard::new(generation, 1);
+        let context = Context {
+            socket: PathBuf::from("/definitely/not/a/native/socket"),
+            client: None,
+        };
+        let error = context
+            .navigate_guarded(
+                "invalid-boot",
+                "not-a-pane",
+                "bad",
+                None,
+                Path::new("/bad"),
+                &guard,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, "navigation_cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_generation_change_during_preflight_prevents_the_dispatch_boundary() {
+        let generation = Arc::new(AtomicU64::new(11));
+        let guard = FocusGuard::new(generation.clone(), 11);
+        let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        guard.check().unwrap();
+        tokio::task::yield_now().await;
+        generation.store(12, Ordering::Release);
+        if guard.check().is_ok() {
+            effects.fetch_add(1, Ordering::Relaxed);
+        }
+
+        assert_eq!(effects.load(Ordering::Relaxed), 0);
+        assert_eq!(guard.check().unwrap_err(), "navigation_cancelled");
+    }
+
+    #[test]
+    fn named_client_uses_its_own_view_and_never_falls_back_to_another_client() {
+        let rows = "/dev/ttys001\t0\t0\t%1\t@1\tclient-one\t7\n/dev/ttys002\t0\t0\t%2\t@2\tclient-two\t9\n";
+        let first = client_from_listing(rows, Some("/dev/ttys001")).unwrap();
+        assert_eq!(
+            (
+                first.pane_id.as_str(),
+                first.id.as_str(),
+                first.view_revision.as_str()
+            ),
+            ("%1", "client-one", "7")
+        );
+        let second = client_from_listing(rows, Some("/dev/ttys002")).unwrap();
+        assert_eq!(
+            (second.pane_id.as_str(), second.id.as_str()),
+            ("%2", "client-two")
+        );
+        assert!(client_from_listing(rows, None).is_err());
+        assert!(client_from_listing(rows, Some("/dev/ttys003")).is_err());
+        let readonly = rows.replacen("\t0\t0", "\t1\t0", 1);
+        assert!(client_from_listing(&readonly, Some("/dev/ttys001")).is_err());
+        assert_eq!(
+            client_from_listing(&readonly, None).unwrap().name,
+            "/dev/ttys002"
+        );
+    }
+
     const BOOT: &str = "01234567-89ab-4def-8123-456789abcdef";
+
+    #[test]
+    fn focus_reconnect_refreshes_only_the_client_view_identity() {
+        let mut params = json!({
+            "expected_core_boot_id": BOOT,
+            "client_id": "old:1",
+            "expected_view_revision": "4",
+            "session_id": "$2",
+            "window_id": "@8",
+            "window_link_id": "l13",
+        });
+        let fresh = ClientInfo {
+            name: "/dev/ttys001".into(),
+            pane_id: "%7".into(),
+            window_id: "@8".into(),
+            id: "new:1".into(),
+            view_revision: "1".into(),
+        };
+
+        refresh_focus_client(&mut params, &fresh);
+
+        assert_eq!(params["expected_core_boot_id"], BOOT);
+        assert_eq!(params["client_id"], "new:1");
+        assert_eq!(params["expected_view_revision"], "1");
+        assert_eq!(params["session_id"], "$2");
+        assert_eq!(params["window_id"], "@8");
+        assert_eq!(params["window_link_id"], "l13");
+    }
 
     #[test]
     fn core_focus_rejections_read_like_the_native_guard() {
@@ -1726,6 +2237,140 @@ mod tests {
         assert!(guard.contains("#{==:42,#{masil_pty_generation}}"));
         assert!(guard.contains("#{<=:#{window_active_clients},1}"));
         assert!(guard.contains("#{==:,#{window_modal_pane}}"));
+    }
+
+    fn exact_target() -> ExactNavigationTarget {
+        ExactNavigationTarget {
+            core_boot_id: BOOT.into(),
+            pane_id: "%7".into(),
+            pty_generation: "42".into(),
+            session_id: "$3".into(),
+            window_id: "@8".into(),
+            window_link_id: "l13".into(),
+        }
+    }
+
+    #[test]
+    fn exact_selector_uses_current_index_and_rejects_relinked_membership() {
+        let target = exact_target();
+        let listing = "$3\t@2\tl9\t1\n$3\t@8\tl13\t27\n";
+        assert_eq!(
+            exact_selector_from_listing(&target, listing).unwrap(),
+            "$3:27.%7"
+        );
+        let moved = "$3\t@8\tl13\t4\n";
+        assert_eq!(
+            exact_selector_from_listing(&target, moved).unwrap(),
+            "$3:4.%7"
+        );
+        assert!(exact_selector_from_listing(&target, "$3\t@8\tl14\t27\n").is_err());
+    }
+
+    #[test]
+    fn exact_target_and_native_guard_bind_every_membership_id() {
+        let target = exact_target();
+        target.validate().unwrap();
+        let parsed =
+            parse_exact_target(&format!("{BOOT}\t42\t%7\t@8\t120\t0\t0\t\t1\t0\t$3\tl13")).unwrap();
+        assert_eq!(parsed.target.pane_id, "%7");
+        assert_eq!(parsed.target.window_id, "@8");
+        assert_eq!(parsed.session_id, "$3");
+        assert_eq!(parsed.window_link_id, "l13");
+
+        let guard = exact_membership_guard(&target);
+        for field in [BOOT, "42", "%7", "$3", "@8", "l13"] {
+            assert!(guard.contains(field), "{field}");
+        }
+        assert!(guard.contains("#{masil_workspace_link_id}"));
+        // Pane-only navigation retains the original native guard exactly.
+        assert_eq!(
+            core_guard(BOOT, "42"),
+            and(
+                format!("#{{==:{BOOT},#{{masil_core_boot_id}}}}"),
+                and(
+                    "#{==:42,#{masil_pty_generation}}".into(),
+                    and(
+                        "#{<=:#{window_active_clients},1}".into(),
+                        "#{==:,#{window_modal_pane}}".into(),
+                    ),
+                ),
+            )
+        );
+    }
+
+    #[test]
+    fn exact_target_rejects_membership_overflow_and_zero_link() {
+        for (field, value) in [
+            ("session", "$4294967296"),
+            ("window", "@4294967296"),
+            ("link", "l0"),
+            ("link", "l18446744073709551616"),
+        ] {
+            let mut target = exact_target();
+            match field {
+                "session" => target.session_id = value.into(),
+                "window" => target.window_id = value.into(),
+                "link" => target.window_link_id = value.into(),
+                _ => unreachable!(),
+            }
+            assert!(target.validate().is_err(), "{field}: {value}");
+        }
+    }
+
+    #[test]
+    fn current_navigation_capture_preserves_the_clients_exact_membership() {
+        let client = client_from_listing(
+            "/dev/ttys001\t0\t0\t%7\t@8\tclient-one\t12\n",
+            Some("/dev/ttys001"),
+        )
+        .unwrap();
+        let line = format!("/dev/ttys001\t0\t0\tclient-one\t12\t{BOOT}\t42\t%7\t$3\t@8\tl13\t0");
+
+        assert_eq!(
+            current_navigation_from_line(&line, &client).unwrap(),
+            exact_target()
+        );
+    }
+
+    #[test]
+    fn current_navigation_capture_rejects_a_changed_client_view() {
+        let client = client_from_listing(
+            "/dev/ttys001\t0\t0\t%7\t@8\tclient-one\t12\n",
+            Some("/dev/ttys001"),
+        )
+        .unwrap();
+        let valid = format!("/dev/ttys001\t0\t0\tclient-one\t12\t{BOOT}\t42\t%7\t$3\t@8\tl13\t0");
+        for (from, to) in [
+            ("/dev/ttys001", "/dev/ttys002"),
+            ("client-one", "client-two"),
+            ("\t12\t", "\t13\t"),
+            ("\t%7\t", "\t%9\t"),
+            ("\t@8\t", "\t@9\t"),
+        ] {
+            let changed = valid.replacen(from, to, 1);
+            assert_eq!(
+                current_navigation_from_line(&changed, &client).unwrap_err(),
+                "native client view changed before navigation capture"
+            );
+        }
+    }
+
+    #[test]
+    fn current_navigation_capture_validates_boot_link_and_client_eligibility() {
+        let client = client_from_listing(
+            "/dev/ttys001\t0\t0\t%7\t@8\tclient-one\t12\n",
+            Some("/dev/ttys001"),
+        )
+        .unwrap();
+        let valid = format!("/dev/ttys001\t0\t0\tclient-one\t12\t{BOOT}\t42\t%7\t$3\t@8\tl13\t0");
+        for invalid in [
+            valid.replace(BOOT, "missing-boot"),
+            valid.replace("\tl13\t", "\tl0\t"),
+            valid.replacen("\t0\t0\t", "\t1\t0\t", 1),
+            valid.strip_suffix('0').unwrap().to_owned() + "1",
+        ] {
+            assert!(current_navigation_from_line(&invalid, &client).is_err());
+        }
     }
 
     #[test]

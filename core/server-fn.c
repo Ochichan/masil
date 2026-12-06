@@ -286,13 +286,14 @@ server_renumber_all(void)
 		server_renumber_session(s);
 }
 
-int
-server_link_window(struct session *src, struct winlink *srcwl,
+static int
+server_link_window1(struct session *src, struct winlink *srcwl,
     struct session *dst, int dstidx, int killflag, int selectflag,
-    char **cause)
+    int preserve_id, char **cause)
 {
-	struct winlink		*dstwl;
+	struct winlink		*dstwl, *peer_src, *peer_dst;
 	struct session_group	*srcsg, *dstsg;
+	struct session		*peer;
 
 	srcsg = session_group_contains(src);
 	dstsg = session_group_contains(dst);
@@ -332,6 +333,25 @@ server_link_window(struct session *src, struct winlink *srcwl,
 	dstwl = session_attach(dst, srcwl->window, dstidx, cause);
 	if (dstwl == NULL)
 		return (-1);
+	if (preserve_id) {
+		dstwl->masil_workspace_id = srcwl->masil_workspace_id;
+		/* A grouped same-session move preserves every peer membership. */
+		if (src == dst && srcsg != NULL) {
+			TAILQ_FOREACH(peer, &srcsg->sessions, gentry) {
+				if (peer == src)
+					continue;
+				peer_src = winlink_find_by_index(&peer->windows,
+				    srcwl->idx);
+				peer_dst = winlink_find_by_index(&peer->windows,
+				    dstwl->idx);
+				if (peer_src != NULL && peer_dst != NULL &&
+				    peer_src->window == srcwl->window &&
+				    peer_dst->window == srcwl->window)
+					peer_dst->masil_workspace_id =
+					    peer_src->masil_workspace_id;
+			}
+		}
+	}
 
 	if (marked_pane.wl == srcwl)
 		marked_pane.wl = dstwl;
@@ -340,6 +360,25 @@ server_link_window(struct session *src, struct winlink *srcwl,
 	server_redraw_session_group(dst);
 
 	return (0);
+}
+
+int
+server_link_window(struct session *src, struct winlink *srcwl,
+    struct session *dst, int dstidx, int killflag, int selectflag,
+    char **cause)
+{
+	return (server_link_window1(src, srcwl, dst, dstidx, killflag,
+	    selectflag, 0, cause));
+}
+
+/* masil: transfer a moved membership before selection publishes its view. */
+int
+server_link_window_preserve_id(struct session *src, struct winlink *srcwl,
+    struct session *dst, int dstidx, int killflag, int selectflag,
+    char **cause)
+{
+	return (server_link_window1(src, srcwl, dst, dstidx, killflag,
+	    selectflag, 1, cause));
 }
 
 void

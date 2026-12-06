@@ -1,6 +1,7 @@
 //! Settings shown by `masil-agent settings`. Each entry saves one `@masil-*`
 //! choice that the built-in UI layer (core/masil-ui-layer.conf) reads.
 
+use crate::session::policy::{self, ExclusionKind};
 use crate::ui::model::Language;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,16 +10,18 @@ pub(crate) enum Group {
     Panes,
     Input,
     Look,
+    Workspace,
     Plugins,
     Layer,
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Bar,
         Self::Panes,
         Self::Input,
         Self::Look,
+        Self::Workspace,
         Self::Plugins,
         Self::Layer,
     ];
@@ -33,6 +36,8 @@ impl Group {
             (Self::Input, Language::Korean) => "마우스와 입력",
             (Self::Look, Language::English) => "Appearance",
             (Self::Look, Language::Korean) => "모양",
+            (Self::Workspace, Language::English) => "Workspace",
+            (Self::Workspace, Language::Korean) => "작업 공간",
             (Self::Plugins, Language::English) => "Plugins",
             (Self::Plugins, Language::Korean) => "플러그인",
             (Self::Layer, Language::English) => "masil UI",
@@ -68,6 +73,7 @@ impl Choice {
 pub(crate) enum Kind {
     Choices(&'static [Choice]),
     Number { min: u32, max: u32, step: u32 },
+    ExclusionList(ExclusionKind),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +114,7 @@ impl Setting {
             Kind::Number { min, max, step } => value
                 .parse::<u32>()
                 .is_ok_and(|number| (min..=max).contains(&number) && (number - min) % step == 0),
+            Kind::ExclusionList(kind) => policy::exclusion_list(Some(value), kind).is_ok(),
         }
     }
 }
@@ -324,6 +331,58 @@ pub(crate) const SETTINGS: &[Setting] = &[
         ko: "언어",
         help_en: "Language of masil buttons, menus and this screen.",
         help_ko: "masil 버튼, 메뉴, 이 화면의 언어입니다.",
+    },
+    Setting {
+        key: "@masil-session-restore",
+        default: "agents",
+        kind: Kind::Choices(&[
+            choice("off", "Off", "끄기"),
+            choice("layout", "Layout only", "레이아웃만"),
+            choice("agents", "Layout and agents", "레이아웃과 에이전트"),
+        ]),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Restore on next start",
+        ko: "다음 시작 때 복원",
+        help_en: "At the next masil start, restore nothing, only the saved layout, or the layout and supported agent conversations.",
+        help_ko: "다음에 masil을 시작할 때 아무것도 복원하지 않거나, 저장한 레이아웃만 복원하거나, 레이아웃과 지원하는 에이전트 대화를 함께 복원합니다.",
+    },
+    Setting {
+        key: policy::EXCLUDE_PROJECTS_KEY,
+        default: "[]",
+        kind: Kind::ExclusionList(ExclusionKind::Projects),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Projects excluded from agent restore",
+        ko: "에이전트 복원에서 제외할 프로젝트",
+        help_en: "From the next start or restore retry, native agents in these absolute directories and their descendants are not resumed. Running agents are not stopped; layout and ordinary shells remain.",
+        help_ko: "다음 시작 또는 복원 재시도부터 이 절대 경로와 하위 경로의 네이티브 에이전트를 다시 시작하지 않습니다. 실행 중인 에이전트는 종료하지 않으며 레이아웃과 일반 셸은 그대로 둡니다.",
+    },
+    Setting {
+        key: policy::EXCLUDE_AGENTS_KEY,
+        default: "[]",
+        kind: Kind::ExclusionList(ExclusionKind::Agents),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Agent names excluded from restore",
+        ko: "복원에서 제외할 에이전트 이름",
+        help_en: "From the next start or restore retry, native agents with these exact names are not resumed. Running agents are not stopped; layout and ordinary shells remain.",
+        help_ko: "다음 시작 또는 복원 재시도부터 이름이 정확히 일치하는 네이티브 에이전트를 다시 시작하지 않습니다. 실행 중인 에이전트는 종료하지 않으며 레이아웃과 일반 셸은 그대로 둡니다.",
+    },
+    Setting {
+        key: "@masil-session-autosave",
+        default: "on",
+        kind: Kind::Choices(ON_OFF),
+        group: Group::Workspace,
+        sections: &[],
+        readback: None,
+        en: "Save workspace automatically",
+        ko: "작업 공간 자동 저장",
+        help_en: "Saves workspace snapshots automatically. This is independent of restoring them at the next start.",
+        help_ko: "작업 공간 저장본을 자동으로 만듭니다. 다음 시작 때 복원할지는 별도 설정입니다.",
     },
 ];
 

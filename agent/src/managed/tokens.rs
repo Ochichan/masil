@@ -44,6 +44,14 @@ pub(crate) fn create(socket: &Path, run: &str) -> Result<(PathBuf, String), Stri
     create_in(&directory(socket)?, run)
 }
 
+/// The only token-file environment path admitted for this socket/run.
+pub(super) fn expected_path(socket: &Path, run: &str) -> Result<PathBuf, String> {
+    if !valid(run) {
+        return Err("invalid run for a token".into());
+    }
+    Ok(directory(socket)?.join(run))
+}
+
 fn create_in(directory: &Path, run: &str) -> Result<(PathBuf, String), String> {
     let mut token = [0u8; 32];
     std::fs::File::open("/dev/urandom")

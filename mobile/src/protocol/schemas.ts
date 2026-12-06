@@ -552,16 +552,6 @@ export interface TimelinePage {
   has_more: boolean;
 }
 
-export interface QueuedPromptItem {
-  id: number | string;
-  body?: string;
-  text?: string;
-  position?: number;
-  revision?: number;
-  attachments?: string[];
-  created_ms?: number;
-}
-
 export interface ProviderModelOption {
   id: string;
   label: string;

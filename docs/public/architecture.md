@@ -45,8 +45,9 @@ The extension API has read, act and admin scopes. It excludes direct approval
 answers and arbitrary key injection. These restrictions prevent mistakes in
 API use; they do not sandbox code running with the same user's shell access.
 
-Agent management is bounded to 64 panes per server and eight registered
-endpoints. SSH uses the user's authentication and host-key configuration.
+Agent management is bounded to 64 agent panes per server and eight registered
+endpoints. Shells and other panes without an agent do not count toward that
+bound; inventories and workspace snapshots read up to 4096 panes per server. SSH uses the user's authentication and host-key configuration.
 Remote paths refer to the remote host. Some remote operations are deliberately
 read-only; remote availability is not equivalent to local feature parity.
 

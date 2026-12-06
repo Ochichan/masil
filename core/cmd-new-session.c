@@ -39,9 +39,9 @@ const struct cmd_entry cmd_new_session_entry = {
 	.name = "new-session",
 	.alias = "new",
 
-	.args = { "Ac:dDe:EF:f:n:Ps:t:x:Xy:", 0, -1, NULL },
-	.usage = "[-AdDEPX] [-c start-directory] [-e environment] [-F format] "
-		 "[-f flags] [-n window-name] [-s session-name] "
+	.args = { "Ac:dDe:EF:f:n:PRs:t:U:x:Xy:", 0, -1, NULL },
+	.usage = "[-AdDEPRX] [-c start-directory] [-e environment] [-F format] "
+		 "[-f flags] [-n window-name] [-s session-name] [-U restore-binding] "
 		 CMD_TARGET_SESSION_USAGE " [-x width] [-y height] "
 		 "[shell-command [argument ...]]",
 
@@ -72,6 +72,7 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 	struct cmd_find_state	*target = cmdq_get_target(item);
 	struct client		*c = cmdq_get_client(item);
 	struct session		*s, *as, *groupwith = NULL;
+	struct winlink		*wl;
 	struct environ		*env;
 	struct options		*oo;
 	struct termios		 tio, *tiop;
@@ -99,6 +100,13 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 		cmdq_error(item, "command or window name given with target");
 		return (CMD_RETURN_ERROR);
 	}
+	/* Masil: reserve an inert initial pane for guarded workspace restore. */
+	if (args_has(args, 'R') && (count != 0 || args_has(args, 't'))) {
+		cmdq_error(item, "a reserved session cannot have a command or group target");
+		return (CMD_RETURN_ERROR);
+	}
+	if (masil_restore_binding_check(item, args) != 0)
+		return (CMD_RETURN_ERROR);
 
 	if ((tmp = args_get(args, 'n')) != NULL) {
 		ename = format_single(item, tmp, c, NULL, NULL, NULL);
@@ -312,13 +320,16 @@ cmd_new_session_exec(struct cmd *self, struct cmdq_item *item)
 	sc.cwd = args_get(args, 'c');
 
 	sc.flags = 0;
+	if (args_has(args, 'R'))
+		sc.flags |= SPAWN_EMPTY;
 
-	if (spawn_window(&sc, &cause) == NULL) {
+	if ((wl = spawn_window(&sc, &cause)) == NULL) {
 		session_destroy(s, 0, __func__);
 		cmdq_error(item, "create window failed: %s", cause);
 		free(cause);
 		goto fail;
 	}
+	masil_restore_binding_apply(args, wl->window->active);
 
 	/*
 	 * If a target session is given, this is to be part of a session group,

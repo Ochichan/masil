@@ -114,6 +114,23 @@ contains = ["STATE:idle"]
         self.assertEqual(self.server.text('show-buffer', '-b', 'masil-agent-draft'), 'hello\n한국어')
         self.assertEqual(self.cli('get', 'renamed')['state'], 'idle')
 
+    def test_send_keys_run_names_the_observed_run(self):
+        self.start()
+        run = self.cli('get', 'builder')['run']
+        stale = self.cli('send-keys', 'builder', '--run', 'run-that-ended', 'blocked', 'Enter', check=False)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn('identity_mismatch', stale.stderr + stale.stdout)
+        for args in (['--run'], ['--run', run]):
+            usage = self.cli('send-keys', 'builder', *args, check=False)
+            self.assertNotEqual(usage.returncode, 0)
+            self.assertIn('usage: send-keys TARGET [--run RUN] KEY...', usage.stderr + usage.stdout)
+        self.assertNotIn('blocked', self.cli('read', 'builder')['text'])
+        result = self.cli('send-keys', 'builder', '--run', run, 'blocked', 'Enter')
+        self.assertEqual(result['stage'], 'keys_delivered')
+        self.assertEqual(result['run'], run)
+        self.assertEqual(self.cli('wait', 'builder', '--state', 'blocked', '--timeout', '3')['outcome'],
+                         'state_observed')
+
     def test_delivery_wait_and_shared_seen_do_not_approve(self):
         self.start()
         result = self.cli('send-keys', 'builder', 'blocked', 'Enter')
@@ -127,8 +144,9 @@ contains = ["STATE:idle"]
         self.assertTrue(self.cli('get', 'builder')['seen'])
         self.assertEqual(self.cli('get', 'builder')['state'], 'blocked')
         self.cli('send-keys', 'builder', 'idle', 'Enter')
-        self.assertEqual(self.cli('get', 'builder')['state'], 'idle')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'idle')
         self.cli('send-keys', 'builder', 'blocked', 'Enter')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'blocked')
         current = self.cli('get', 'builder')
         self.assertFalse(current['seen'])
         self.assertNotEqual(current['revision'], agent['revision'])
@@ -322,14 +340,16 @@ contains = ["STATE:idle"]
         self.start()
         self.assertFalse(self.cli('get', 'builder')['returned_idle'])
         self.cli('send-keys', 'builder', 'working', 'Enter')
-        self.assertEqual(self.cli('get', 'builder')['state'], 'working')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'working')
         self.cli('send-keys', 'builder', 'idle', 'Enter')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'idle')
         idle = self.cli('get', 'builder')
         self.assertTrue(idle['returned_idle'])
         self.assertFalse(idle['seen'])
         self.cli('ack', 'builder', '--run', idle['run'], '--revision', idle['revision'])
         self.assertTrue(self.cli('get', 'builder')['seen'])
         self.cli('send-keys', 'builder', 'working', 'Enter')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'working')
         self.assertFalse(self.cli('get', 'builder')['returned_idle'])
 
     def test_python_versioned_foreground_wrapper_is_discovered(self):
@@ -398,6 +418,7 @@ contains = ["STATE:idle"]
         self.assertNotEqual(self.cli('prompt', 'builder', 'new work', check=False).returncode, 0)
         self.assertEqual(self.cli('prompt-receipt', 'builder')['stage'], 'delivered')
         self.cli('send-keys', 'builder', 'blocked', 'Enter')
+        wait_for(lambda: self.cli('get', 'builder')['state'] == 'blocked')
         self.assertNotEqual(self.cli('prompt', 'builder', 'yes', check=False).returncode, 0)
         self.assertEqual(self.cli('get', 'builder')['state'], 'blocked')
 

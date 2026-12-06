@@ -282,6 +282,9 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	} else if (argc == 0) {
 		msg = MSG_COMMAND;
 		flags |= CLIENT_STARTSERVER;
+		if (masil_ui_enabled &&
+		    !(flags & (CLIENT_CONTROL|CLIENT_READONLY)))
+			flags |= CLIENT_MASIL_WORKSPACE;
 	} else
 		msg = MSG_COMMAND;
 

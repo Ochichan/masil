@@ -5,7 +5,6 @@
 
 use crate::managed::Manager;
 use crate::native_ui::tmux_quote;
-use crate::providers;
 use crate::ui::settings::catalog::Scope;
 use crate::ui::settings::server::Server;
 use serde::{Deserialize, Serialize};
@@ -21,13 +20,29 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
-const VERSION: u32 = 1;
-/// Snapshots kept of each kind; older ones are removed after a save.
-const KEEP: usize = 20;
+mod conversation_menu;
+pub(crate) mod conversations;
+mod history;
+mod history_menu;
+mod layout_resume;
+mod lifecycle;
+mod native;
+pub(crate) mod policy;
+mod provider_history;
+mod recovery;
+mod report;
+mod report_menu;
+mod retention;
+mod source;
+mod startup;
+use native::NativeResume;
+use source::Source;
+
+const VERSION: u32 = 2;
 /// Snapshots listed in the restore menu.
 const MENU_ITEMS: usize = 12;
 const MENU_BORDER_ROWS: usize = 2;
-const MENU_BASE_ROWS: usize = 2; // Save and its separator.
+const MENU_BASE_ROWS: usize = 4; // Save, recovery report, conversation history, separator.
 const MENU_PAGING_ROWS: usize = 3; // Separator plus newer and older links.
 const MENU_BORDER_COLUMNS: usize = 4;
 const MENU_HOTKEY_COLUMNS: usize = 4; // Space plus "(1)".
@@ -37,8 +52,20 @@ const MAX_PANES: usize = 4096;
 const MAX_TEXT: usize = 4096;
 const MAX_LAYOUT: usize = 512 * 1024;
 const MAX_ARGS: usize = 256;
-const AUTOSAVE_MINUTES: u64 = 15;
-const AUTOSAVE_CHECK: Duration = Duration::from_secs(30);
+const AUTOSAVE_CHECK: Duration = Duration::from_secs(5);
+/// Save refusals that are a policy, not a failure.
+const RESTORE_PREPARING: &str = "workspace restore is still preparing its layout";
+const AUTOSAVE_DISABLED: &str = "automatic session saving is disabled";
+/// Captures that lost a race with a change on the server; the saver tries
+/// again at its next check.
+const CHANGED: &str = "workspace changed during capture";
+const RESTARTED_CAPTURE: &str = "server restarted during workspace capture";
+const RESTARTED_COMMIT: &str = "server restarted before workspace commit";
+/// Lost races in a row before the saver reports them.
+const SAVE_RACES_SHOWN: u32 = 3;
+/// The saver's last failure, for the restore menu and `session policy`.
+const SAVE_ERROR_KEY: &str = "@masil-workspace-save-error";
+const SAVE_ERROR_CHARS: usize = 240;
 /// Programs a restore starts again when no @masil-restore-commands is set.
 const DEFAULT_COMMANDS: &[&str] = &[
     "vi", "vim", "nvim", "view", "emacs", "nano", "micro", "hx", "helix", "less", "more", "man",
@@ -49,13 +76,26 @@ const SEP: char = '\u{1f}';
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Snapshot {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
+    #[serde(default, skip_serializing_if = "zero_sequence")]
+    close_sequence: u64,
+    /// Legacy snapshots remain available for explicit manual restore only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Source>,
     created_at_ms: u64,
     kind: String,
     sessions: Vec<SavedSession>,
 }
 
+fn zero_sequence(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedSession {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    origin: String,
     name: String,
     last_attached: u64,
     active_window: i64,
@@ -64,6 +104,10 @@ struct SavedSession {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SavedWindow {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    link: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    origin: String,
     index: i64,
     name: String,
     zoomed: bool,
@@ -87,6 +131,8 @@ struct SavedPane {
     /// commands, this does not depend on the restore command allow-list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeResume>,
     /// The saved pane's ID; a pane listed under several sessions runs its
     /// command once.
     #[serde(default)]
@@ -118,7 +164,11 @@ struct Options {
 
 fn usage() -> String {
     "usage: masil-agent session [--socket MASIL_SOCKET] [--client CLIENT] \
-     save [--auto]|list|preview [NAME]|restore [NAME]|menu [PAGE]|autosave [--boot]"
+     save [--auto]|list|policy|startup|slots NAME|resume-slot NAME INDEX PANE GENERATION|\
+     history|conversations [QUERY]|conversation SNAPSHOT DIGEST INDEX|resume-conversation SNAPSHOT DIGEST INDEX BOOT OPERATION|\
+     provider-conversations PROVIDER [QUERY]|\
+     preview [NAME]|restore [NAME]|restore-reviewed NAME DIGEST|menu [PAGE]|report|report-menu [PAGE]|\
+     retry-recovery DIGEST INDEX BOOT|autosave [--boot]"
         .into()
 }
 
@@ -129,6 +179,13 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     }
     if options.boot {
         return Err(usage());
+    }
+    if let [command, boot, pairs @ ..] = options.words.as_slice()
+        && command == "record-close"
+    {
+        lifecycle::record(&options.socket, boot, pairs)?;
+        println!("{{\"stage\":\"recorded\"}}");
+        return Ok(0);
     }
     let server = Server::locate(Some(&options.socket))?;
     // From a key or menu, results go to the client's status line; run-shell
@@ -158,6 +215,252 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
     };
     let words: Vec<&str> = options.words.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["provider-conversations", provider] | ["provider-conversations", provider, _] => Ok((
+            0,
+            Some(
+                serde_json::to_string(&conversations::list_provider(
+                    provider,
+                    words.get(2).copied().unwrap_or(""),
+                )?)
+                .map_err(|error| error.to_string())?,
+            ),
+        )),
+        ["conversation-providers"] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("conversation-providers requires --client")?;
+            conversation_menu::providers(server, &options.socket, client, korean)?;
+            Ok((0, None))
+        }
+        ["provider-conversations-menu", provider, query, page] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("provider-conversations-menu requires --client")?;
+            let page = page
+                .parse::<usize>()
+                .ok()
+                .and_then(|p| p.checked_sub(1))
+                .ok_or("invalid history page")?;
+            conversation_menu::provider_menu(
+                server,
+                &options.socket,
+                client,
+                korean,
+                provider,
+                query,
+                page,
+            )?;
+            Ok((0, None))
+        }
+        ["conversation", name, digest, index] => Ok((
+            0,
+            Some(
+                conversations::detail(
+                    server,
+                    &options.socket,
+                    name,
+                    digest,
+                    index.parse().map_err(|_| "invalid conversation index")?,
+                )?
+                .to_string(),
+            ),
+        )),
+        ["conversations-menu", query, page] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("conversations-menu requires --client")?;
+            let page = page
+                .parse::<usize>()
+                .ok()
+                .and_then(|p| p.checked_sub(1))
+                .ok_or("invalid history page")?;
+            conversation_menu::menu(server, &options.socket, client, korean, query, page)?;
+            Ok((0, None))
+        }
+        ["conversation-item", name, digest, index] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("conversation-item requires --client")?;
+            conversation_menu::item(
+                server,
+                &options.socket,
+                client,
+                korean,
+                name,
+                digest,
+                index.parse().map_err(|_| "invalid conversation index")?,
+            )?;
+            Ok((0, None))
+        }
+        ["copy-conversation", name, digest, index] => Ok((
+            0,
+            Some(
+                conversations::copy(
+                    server,
+                    &options.socket,
+                    options.client.as_deref(),
+                    name,
+                    digest,
+                    index.parse().map_err(|_| "invalid conversation index")?,
+                )?
+                .to_string(),
+            ),
+        )),
+        ["resume-conversation", name, digest, index, boot, operation] => {
+            let outcome = conversations::resume(
+                &options.socket,
+                options.client.as_deref(),
+                name,
+                digest,
+                index.parse().map_err(|_| "invalid conversation index")?,
+                boot,
+                operation,
+            )?;
+            if let Some(client) = options.client.as_deref() {
+                tell(
+                    server,
+                    Some(client),
+                    outcome["focus_error"].as_str().unwrap_or_else(|| {
+                        outcome["stage"]
+                            .as_str()
+                            .unwrap_or("Resume outcome available")
+                    }),
+                );
+            }
+            Ok((0, Some(outcome.to_string())))
+        }
+        ["conversations"] | ["conversations", _] => Ok((
+            0,
+            Some(
+                serde_json::to_string(&conversations::list(
+                    &options.socket,
+                    words.get(1).copied().unwrap_or(""),
+                )?)
+                .map_err(|error| error.to_string())?,
+            ),
+        )),
+        ["history"] => {
+            let entries = history::list(&options.socket)?;
+            let usage = history::usage(&entries);
+            Ok((
+                0,
+                Some(serde_json::json!({"snapshots":entries,"storage":usage}).to_string()),
+            ))
+        }
+        ["preview-menu", name, digest] | ["preview-menu", name, digest, _] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("preview-menu requires --client")?;
+            let page = match words.get(3) {
+                None => 0,
+                Some(value) => value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or("invalid preview page")?,
+            };
+            history_menu::menu(server, &options.socket, client, korean, name, digest, page)?;
+            Ok((0, None))
+        }
+        ["report"] => Ok((0, Some(report::read(server, &options.socket)?.to_string()))),
+        ["report-menu"] | ["report-menu", _] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("report-menu requires --client")?;
+            let page = match words.get(1) {
+                None => 0,
+                Some(value) => value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or("invalid report page")?,
+            };
+            report_menu::menu(server, &options.socket, client, korean, page)?;
+            Ok((0, None))
+        }
+        ["report-item", digest, index, boot] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("report-item requires --client")?;
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore index")?;
+            report_menu::item(server, &options.socket, client, korean, digest, index, boot)?;
+            Ok((0, None))
+        }
+        ["retry-recovery", digest, index, boot] => {
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore index")?;
+            let outcome = report::retry(server, &options.socket, digest, index, boot)?;
+            if let Some(client) = options.client.as_deref() {
+                report_menu::item(server, &options.socket, client, korean, digest, index, boot)?;
+            }
+            Ok((0, Some(outcome.to_string())))
+        }
+        ["visit-recovery", digest, index, boot] => {
+            let client = options
+                .client
+                .as_deref()
+                .ok_or("visit-recovery requires --client")?;
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore index")?;
+            report::visit(server, &options.socket, client, digest, index, boot)?;
+            Ok((0, None))
+        }
+        ["startup"] => Ok((0, Some(startup::run(server, &options.socket)?.to_string()))),
+        ["resume-layout", digest, boot] => {
+            let outcome = layout_resume::run(server, &options.socket, digest, boot)?;
+            if let Some(client) = options.client.as_deref() {
+                report_menu::menu(server, &options.socket, client, korean, 0)?;
+            }
+            Ok((0, Some(outcome.to_string())))
+        }
+        ["slots", name] => Ok((0, Some(recovery::slots(name, &options.socket)?.to_string()))),
+        ["resume-slot", name, index, pane, generation] => {
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid restore slot index")?;
+            Ok((
+                0,
+                Some(
+                    recovery::resume_slot(server, &options.socket, name, index, pane, generation)?
+                        .to_string(),
+                ),
+            ))
+        }
+        ["policy"] => {
+            let exclusions = policy::Exclusions::read(server)?;
+            let restore = policy_value(server, policy::RESTORE_KEY)?;
+            let autosave = policy_value(server, policy::AUTOSAVE_KEY)?;
+            let mode = match policy::restore_mode(restore.as_deref())? {
+                policy::RestoreMode::Off => "off",
+                policy::RestoreMode::Layout => "layout",
+                policy::RestoreMode::Agents => "agents",
+            };
+            Ok((
+                0,
+                Some(
+                    serde_json::json!({
+                        "restore": mode,
+                        "autosave": policy::autosave_enabled(autosave.as_deref())?,
+                        "exclude_projects": exclusions.projects,
+                        "exclude_agents": exclusions.agents,
+                        "source": Source::current(&options.socket)?,
+                        "save_error": policy_value(server, SAVE_ERROR_KEY)?,
+                    })
+                    .to_string(),
+                ),
+            ))
+        }
         ["save"] => {
             // --auto saves as an automatic snapshot, only if something changed.
             let kind = if options.auto {
@@ -231,24 +534,35 @@ fn execute(server: &Server, options: &Options) -> Result<(i32, Option<String>), 
                     let snapshot = load(&dir.join(format!("{name}.json"))).ok()?;
                     let (sessions, panes) = counts(&snapshot);
                     Some(serde_json::json!({"name": name, "kind": snapshot.kind,
-                        "created_at_ms": snapshot.created_at_ms, "sessions": sessions, "panes": panes}))
+                        "created_at_ms": snapshot.created_at_ms, "sessions": sessions, "panes": panes,
+                        "source": snapshot.source, "version": snapshot.version}))
                 })
                 .collect::<Vec<_>>();
             Ok((0, Some(serde_json::Value::Array(list).to_string())))
         }
         ["preview"] | ["preview", _] => {
-            let (name, snapshot) = selected_snapshot(&words, "preview", &text)?;
-            let plan = plan_restore(server, &snapshot)?;
-            let output = serde_json::json!({
-                "stage": "preview",
-                "snapshot": name,
-                "sessions": plan.sessions,
-                "counts": plan.counts,
-            });
+            let name = match words.get(1) {
+                Some(name) => valid_name(name)?.to_owned(),
+                None => history::list(&options.socket)?
+                    .into_iter()
+                    .find(|entry| entry.digest.is_some())
+                    .map(|entry| entry.name)
+                    .ok_or_else(|| {
+                        text(
+                            "No readable saved sessions",
+                            "읽을 수 있는 저장본이 없습니다",
+                        )
+                    })?,
+            };
+            let output = history::preview(server, &options.socket, &name, None)?;
             Ok((0, Some(output.to_string())))
         }
-        ["restore"] | ["restore", _] => {
-            let (name, snapshot) = selected_snapshot(&words, "restore", &text)?;
+        ["restore"] | ["restore", _] | ["restore-reviewed", _, _] => {
+            let (name, snapshot) = if let ["restore-reviewed", name, digest] = words.as_slice() {
+                history::load_checked(name, digest)?
+            } else {
+                selected_snapshot(&words, "restore", &text)?
+            };
             let plan = plan_restore(server, &snapshot)?;
             let report = execute_restore(
                 server,
@@ -391,6 +705,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" => {
+                words.extend(args.cloned());
+                break;
+            }
             "--socket" => socket = Some(args.next().ok_or_else(usage)?.clone()),
             "--client" => client = Some(args.next().ok_or_else(usage)?.clone()),
             "--auto" => auto = true,
@@ -450,6 +768,14 @@ fn masil(server: &Server, args: &[&str]) -> Result<String, String> {
     server.run(&refs)
 }
 
+/// Quiet show-options prints nothing for an absent option, but a newline for
+/// an explicitly empty one. Policy reads must preserve that distinction and
+/// propagate read failures rather than interpreting them as product defaults.
+fn policy_value(server: &Server, key: &str) -> Result<Option<String>, String> {
+    let value = masil(server, &["show-options", "-gqv", key])?;
+    Ok((!value.is_empty()).then(|| value.strip_suffix('\n').unwrap_or(&value).to_owned()))
+}
+
 /// Shows a message on the client that asked, or prints it.
 fn tell(server: &Server, client: Option<&str>, message: &str) {
     match client {
@@ -494,6 +820,7 @@ fn fields(line: &str, count: usize) -> Option<Vec<&str>> {
 /// `=$3:` resolves by session id, not by name.
 fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), String> {
     let format = |parts: &[&str]| parts.join(&SEP.to_string());
+    let before = structure(server)?;
     let sessions = masil(
         server,
         &[
@@ -503,6 +830,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
                 "#{session_name}",
                 "#{session_last_attached}",
                 "#{window_index}",
+                "#{session_id}",
             ]),
         ],
     )?;
@@ -519,6 +847,8 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
                 "#{window_zoomed_flag}",
                 "#{window_layout}",
                 "#{@masil-columns}",
+                "#{window_id}",
+                "#{masil_workspace_link_id}",
             ]),
         ],
     )?;
@@ -539,16 +869,24 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
                 "#{masil_foreground_pgid}",
                 "#{pane_title}",
                 "#{host}",
+                "#{masil_core_boot_id}",
+                "#{masil_pty_generation}",
             ]),
         ],
     )?;
 
     let allowed = allowed_commands(server);
-    let agents = resumable_agents(socket);
+    let agents = resumable_agents(socket)?;
+    // The listings and the native pass are separate commands. A window moved
+    // or a pane respawned between them would pair a layout with the wrong
+    // panes or a pane with another run's conversation.
+    if structure(server)? != before {
+        return Err(CHANGED.into());
+    }
     let mut saved = Vec::new();
     let mut skipped = 0;
     for line in sessions.lines() {
-        let Some(f) = fields(line, 3) else { continue };
+        let Some(f) = fields(line, 4) else { continue };
         if f[0].is_empty() || plain(f[0]).is_none() {
             continue;
         }
@@ -557,6 +895,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
             continue;
         }
         saved.push(SavedSession {
+            origin: f[3].to_owned(),
             name: f[0].to_owned(),
             last_attached: f[1].parse().unwrap_or(0),
             active_window: f[2].parse().unwrap_or(0),
@@ -564,11 +903,13 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         });
     }
     for line in windows.lines() {
-        let Some(f) = fields(line, 6) else { continue };
+        let Some(f) = fields(line, 8) else { continue };
         let Some(session) = saved.iter_mut().find(|s| s.name == f[0]) else {
             continue;
         };
         session.windows.push(SavedWindow {
+            link: f[7].to_owned(),
+            origin: f[6].to_owned(),
             index: f[1].parse().map_err(|_| "invalid window index")?,
             name: clean(f[2]),
             zoomed: f[3] == "1",
@@ -582,7 +923,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         });
     }
     for line in panes.lines() {
-        let Some(f) = fields(line, 10) else { continue };
+        let Some(f) = fields(line, 12) else { continue };
         let Some(window) = saved
             .iter_mut()
             .find(|s| s.name == f[0])
@@ -596,7 +937,19 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         // back: they would edit the shell's line.
         // As before the split, an argv with control characters is dropped
         // here rather than failing the whole snapshot at validation.
-        let resume = agents.get(f[3]).cloned().filter(|argv| safe_argv(argv));
+        let captured = agents.get(f[3]);
+        if let Some(Resumable {
+            native,
+            live_group: Some(live_group),
+            ..
+        }) = captured
+            && (native.boot != f[10] || native.generation != f[11] || *live_group != group)
+        {
+            // The listing and the native pass saw different runs of this pane.
+            return Err(CHANGED.into());
+        }
+        let native = captured.map(|captured| captured.native.clone());
+        let resume = native.as_ref().and_then(|saved| saved.resume_argv().ok());
         let command = if resume.is_none() {
             (group > 0 && group != pid)
                 .then(|| crate::process::argv(group))
@@ -609,7 +962,9 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
         window.panes.push(SavedPane {
             index: f[2].parse().map_err(|_| "invalid pane index")?,
             active: f[4] == "1",
-            cwd: plain(f[5]).unwrap_or_default(),
+            cwd: captured
+                .and_then(|captured| captured.cwd.clone())
+                .unwrap_or_else(|| plain(f[5]).unwrap_or_default()),
             title: if f[8] == f[9] {
                 String::new()
             } else {
@@ -617,6 +972,7 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
             },
             command,
             resume,
+            native,
             origin: f[3].to_owned(),
         });
     }
@@ -629,6 +985,21 @@ fn capture(server: &Server, socket: &str) -> Result<(Vec<SavedSession>, usize), 
     }
     saved.retain(|session| !session.windows.is_empty());
     Ok((saved, skipped))
+}
+
+/// What a capture places panes by, read before and after it: session names,
+/// window links and pane runs. Titles, paths and layouts are left out because
+/// they change while agents work.
+fn structure(server: &Server) -> Result<String, String> {
+    masil(
+        server,
+        &[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_id} #{session_name} #{window_id} #{window_index} #{masil_workspace_link_id} #{pane_id} #{pane_index} #{masil_pty_generation}",
+        ],
+    )
 }
 
 /// Text without control characters and within the size limit.
@@ -676,33 +1047,46 @@ fn is_allowed(argv: &[String], allowed: &HashSet<String>) -> bool {
     !argv.is_empty() && allowed.contains(program(argv))
 }
 
-/// Coding agents that report a native session, by pane ID, as the argv that
-/// resumes that session.
-fn resumable_agents(socket: &str) -> HashMap<String, Vec<String>> {
+/// A native conversation to save with a pane.
+struct Resumable {
+    native: NativeResume,
+    /// The directory a held reference resumes in; a live agent's is its pane's.
+    cwd: Option<String>,
+    /// A live agent's foreground process group; None for a held reference,
+    /// which belongs to an earlier run by design.
+    live_group: Option<i32>,
+}
+
+/// Coding agents that report a native session, indexed by current pane ID.
+/// The read is not bound by agent management's pane limit and writes nothing.
+fn resumable_agents(socket: &str) -> Result<HashMap<String, Resumable>, String> {
     let mut map = HashMap::new();
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    else {
-        return map;
-    };
-    let Ok(manager) = Manager::new(PathBuf::from(socket), None) else {
-        return map;
-    };
-    let Ok(agents) = runtime.block_on(manager.list()) else {
-        return map;
-    };
+        .map_err(|error| error.to_string())?;
+    let manager = Manager::new(PathBuf::from(socket), None)?;
+    let agents = runtime.block_on(manager.native_identities())?;
     for agent in agents {
-        if agent.process != "running" {
-            continue;
-        }
-        if let Some(session) = &agent.session_id
-            && let Ok(argv) = providers::resume(&agent.provider, session)
-        {
-            map.insert(agent.pane_id.clone(), argv);
+        if let Some(native) = NativeResume::capture(&agent) {
+            map.insert(
+                agent.pane_id.clone(),
+                Resumable {
+                    native,
+                    cwd: None,
+                    live_group: Some(agent.foreground_group),
+                },
+            );
         }
     }
-    map
+    for (pane, (native, cwd)) in recovery::held_native(socket)? {
+        map.entry(pane).or_insert(Resumable {
+            native,
+            cwd: Some(cwd),
+            live_group: None,
+        });
+    }
+    Ok(map)
 }
 
 // ---------------------------------------------------------------- storage
@@ -779,6 +1163,17 @@ fn order(name: &str) -> (&str, u32, &str) {
 }
 
 fn load(path: &Path) -> Result<Snapshot, String> {
+    decode_snapshot(&read_snapshot(path)?)
+}
+
+fn load_reviewed(path: &Path) -> Result<(Snapshot, String), String> {
+    use sha2::{Digest, Sha256};
+    let text = read_snapshot(path)?;
+    let snapshot = decode_snapshot(&text)?;
+    Ok((snapshot, format!("{:x}", Sha256::digest(text.as_bytes()))))
+}
+
+fn read_snapshot(path: &Path) -> Result<String, String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -789,28 +1184,59 @@ fn load(path: &Path) -> Result<Snapshot, String> {
         return Err(format!("{} is not a snapshot", path.display()));
     }
     let mut text = String::new();
-    file.take(MAX_BYTES)
+    file.take(MAX_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|error| error.to_string())?;
-    let snapshot: Snapshot = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err("snapshot exceeds the file size limit".into());
+    }
+    Ok(text)
+}
+
+fn decode_snapshot(text: &str) -> Result<Snapshot, String> {
+    let snapshot: Snapshot = serde_json::from_str(text).map_err(|error| error.to_string())?;
     validate(&snapshot)?;
     Ok(snapshot)
 }
 
 fn validate(snapshot: &Snapshot) -> Result<(), String> {
     let bad_text = |text: &str| text.len() > MAX_TEXT || text.chars().any(char::is_control);
-    if snapshot.version != VERSION {
+    if snapshot.version != 1 && snapshot.version != VERSION {
         return Err(format!("unsupported snapshot version {}", snapshot.version));
+    }
+    if snapshot.version == VERSION && !snapshot.source.as_ref().is_some_and(Source::valid) {
+        return Err("snapshot is missing a valid server source".into());
+    }
+    if snapshot.version == 1 && snapshot.source.is_some() {
+        return Err("legacy snapshot cannot declare a server source".into());
+    }
+    if let Some(boot) = &snapshot.boot {
+        crate::managed::valid_boot(boot)?;
+    }
+    if snapshot.close_sequence > i64::MAX as u64 {
+        return Err("invalid snapshot close sequence".into());
     }
     if snapshot.sessions.len() > MAX_SESSIONS {
         return Err("too many sessions".into());
     }
     let mut panes = 0;
     for session in &snapshot.sessions {
+        if !session.origin.is_empty() {
+            crate::managed::Store::workspace_object("session", &session.origin)?;
+        }
         if session.name.is_empty() || bad_text(&session.name) || session.name.contains(':') {
             return Err("invalid session name".into());
         }
         for window in &session.windows {
+            if !window.link.is_empty() {
+                crate::managed::Store::workspace_object(
+                    "linkpane",
+                    &format!("{}:%0", window.link),
+                )?;
+            }
+            if !window.origin.is_empty() {
+                crate::managed::Store::workspace_object("window", &window.origin)?;
+            }
             if window.index < 0
                 || bad_text(&window.name)
                 || window.layout.len() > MAX_LAYOUT
@@ -833,6 +1259,14 @@ fn validate(snapshot: &Snapshot) -> Result<(), String> {
                     && !safe_argv(argv)
                 {
                     return Err(format!("invalid resume in session {}", session.name));
+                }
+                if let Some(native) = &pane.native {
+                    native.validate()?;
+                    if pane.command.is_some()
+                        || pane.resume.as_ref() != Some(&native.resume_argv()?)
+                    {
+                        return Err("saved native identity and resume command disagree".into());
+                    }
                 }
                 if pane.command.is_some() && pane.resume.is_some() {
                     return Err(format!(
@@ -883,7 +1317,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (year, month, date)
 }
 
-/// Local time for menus, as MM-DD HH:MM.
+/// Local time for menus, as MM-DD HH:MM:SS.
 fn local_time(ms: u64) -> String {
     let seconds = (ms / 1000) as libc::time_t;
     // SAFETY: tm is plain data and localtime_r writes it fully on success.
@@ -893,11 +1327,12 @@ fn local_time(ms: u64) -> String {
         return stamp(ms);
     }
     format!(
-        "{:02}-{:02} {:02}:{:02}",
+        "{:02}-{:02} {:02}:{:02}:{:02}",
         tm.tm_mon + 1,
         tm.tm_mday,
         tm.tm_hour,
-        tm.tm_min
+        tm.tm_min,
+        tm.tm_sec
     )
 }
 
@@ -944,15 +1379,35 @@ type Saved = (Option<(String, Snapshot)>, usize);
 /// Saves a snapshot. An automatic save is skipped when nothing changed since
 /// the latest snapshot.
 fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
+    if kind == Kind::Auto && policy_value(server, startup::RESTORING)?.as_deref() == Some("on") {
+        return Err(RESTORE_PREPARING.into());
+    }
+    // The periodic saver and explicit --auto share this gate. Keep the saver
+    // alive for coordinator duties and for a later opt-in, but never write
+    // automatically after an explicit opt-out (or an invalid/read-failed policy).
+    if kind == Kind::Auto
+        && !policy::autosave_enabled(policy_value(server, policy::AUTOSAVE_KEY)?.as_deref())?
+    {
+        return Err(AUTOSAVE_DISABLED.into());
+    }
+    let boot = lifecycle::capture_fence(server)?;
+    let source = Source::current(socket)?;
     let (sessions, skipped) = capture(server, socket)?;
     if sessions.is_empty() {
         return Ok((None, skipped));
     }
+    if lifecycle::capture_fence(server)? != boot {
+        return Err(RESTARTED_CAPTURE.into());
+    }
     let dir = snapshot_dir()?;
     let names = list_snapshots(&dir)?;
     if kind == Kind::Auto
-        && let Some(latest) = names.first()
-        && let Ok(previous) = load(&dir.join(format!("{latest}.json")))
+        && let Some(previous) = names.iter().find_map(|name| {
+            let previous = load(&dir.join(format!("{name}.json"))).ok()?;
+            (previous.source.as_ref() == Some(&source)).then_some(previous)
+        })
+        && previous.boot.as_deref() == Some(&boot.0)
+        && previous.close_sequence == boot.1
         && previous.sessions == sessions
     {
         return Ok((None, skipped));
@@ -960,6 +1415,9 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     let created_at_ms = now_ms();
     let snapshot = Snapshot {
         version: VERSION,
+        source: Some(source.clone()),
+        boot: Some(boot.0.clone()),
+        close_sequence: boot.1,
         created_at_ms,
         kind: kind.as_str().into(),
         sessions,
@@ -970,6 +1428,9 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
     let mut name = format!("{base}-{}", kind.as_str());
     let mut n = 2;
     loop {
+        if lifecycle::capture_fence(server)? != boot {
+            return Err(RESTARTED_COMMIT.into());
+        }
         match write_private(&dir.join(format!("{name}.json")), &bytes) {
             Err(error) if error == EXISTS && n < 100 => {
                 name = format!("{base}-{n}-{}", kind.as_str());
@@ -978,7 +1439,35 @@ fn save(server: &Server, socket: &str, kind: Kind) -> Result<Saved, String> {
             result => break result?,
         }
     }
-    prune(&dir, kind)?;
+    if kind == Kind::Auto
+        && let Some(_storage_guard) = recovery::storage_lock(socket)?
+    {
+        // A failed recovery remains retryable even after enough later saves
+        // would otherwise age its source snapshot out of the normal ring.
+        let mut protected = recovery::protected_snapshots(socket)?;
+        let committed = dir.join(format!("{name}.json"));
+        protected.insert(committed.canonicalize().unwrap_or(committed));
+        let decision = prune(&dir, kind, &source, &protected)?;
+        let warning = if decision.over_budget {
+            format!(
+                "Automatic snapshots exceed their limit or could not be pruned ({} bytes). Recovery snapshots are retained.",
+                decision.retained_bytes
+            )
+        } else {
+            String::new()
+        };
+        // The durable write already succeeded; an unavailable status channel
+        // must not turn it into a reported save failure during shutdown.
+        let _ = masil(
+            server,
+            &[
+                "set-option",
+                "-gq",
+                "@masil-workspace-storage-warning",
+                &warning,
+            ],
+        );
+    }
     Ok((Some((name, snapshot)), skipped))
 }
 
@@ -1005,17 +1494,52 @@ fn remove_stale_temporaries(dir: &Path) {
     }
 }
 
-fn prune(dir: &Path, kind: Kind) -> Result<(), String> {
+fn prune(
+    dir: &Path,
+    kind: Kind,
+    source: &Source,
+    protected: &HashSet<PathBuf>,
+) -> Result<retention::Decision, String> {
     remove_stale_temporaries(dir);
+    if kind == Kind::Manual {
+        return Ok(retention::decide(&[]));
+    }
     let suffix = format!("-{}", kind.as_str());
-    let names: Vec<_> = list_snapshots(dir)?
+    let candidates: Vec<_> = list_snapshots(dir)?
         .into_iter()
         .filter(|name| name.ends_with(&suffix))
+        .filter_map(|name| {
+            let path = dir.join(format!("{name}.json"));
+            let snapshot = load(&path).ok()?;
+            if snapshot.source.as_ref() != Some(source) || snapshot.kind != "auto" {
+                return None;
+            }
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some(retention::Candidate {
+                name,
+                created_at_ms: snapshot.created_at_ms,
+                bytes: metadata.len(),
+                protected: protected.contains(&path.canonicalize().unwrap_or(path)),
+            })
+        })
         .collect();
-    for name in names.iter().skip(KEEP) {
-        let _ = fs::remove_file(dir.join(format!("{name}.json")));
+    let mut decision = retention::decide(&candidates);
+    for name in &decision.remove {
+        let path = dir.join(format!("{name}.json"));
+        if fs::remove_file(path).is_err() {
+            decision.over_budget = true;
+            decision.retained_bytes = decision.retained_bytes.saturating_add(
+                candidates
+                    .iter()
+                    .find(|entry| entry.name == *name)
+                    .map_or(0, |entry| entry.bytes),
+            );
+        }
     }
-    Ok(())
+    Ok(decision)
 }
 
 // ---------------------------------------------------------------- restore
@@ -1071,6 +1595,7 @@ struct RestorePanePlan {
     cwd_exists: bool,
     command: Option<Vec<String>>,
     command_allowed: bool,
+    will_run: bool,
     resume: Option<Vec<String>>,
     #[serde(skip)]
     effective_cwd: String,
@@ -1080,6 +1605,8 @@ struct RestorePanePlan {
     active: bool,
     #[serde(skip)]
     origin: String,
+    #[serde(skip)]
+    reservation: Option<(usize, String)>,
 }
 
 #[derive(Default)]
@@ -1098,6 +1625,8 @@ struct Report {
     /// Column windows restored as ordinary windows (`session:window`, then
     /// `: error` when column mode failed rather than the layout falling back).
     columns_skipped: Vec<String>,
+    reservations: Vec<(usize, String, String)>,
+    workspace: Option<lifecycle::BindingWriter>,
 }
 
 /// One wait for every restored shell to be ready to read a command.
@@ -1260,11 +1789,13 @@ fn plan_restore(server: &Server, snapshot: &Snapshot) -> Result<RestorePlan, Str
                     cwd_exists,
                     command: pane.command.clone(),
                     command_allowed,
+                    will_run,
                     resume: pane.resume.clone(),
                     effective_cwd: directory(&pane.cwd),
                     title: pane.title.clone(),
                     active: pane.active,
                     origin: pane.origin.clone(),
+                    reservation: None,
                 });
             }
             windows.push(RestoreWindowPlan {
@@ -1514,7 +2045,7 @@ fn restore_session(
     for (number, window) in session.windows.iter().enumerate() {
         let cwd = &window.panes[0].effective_cwd;
         if number == 0 {
-            masil(
+            create_restore_pane(
                 server,
                 &[
                     "new-session",
@@ -1530,6 +2061,9 @@ fn restore_session(
                     "-y",
                     &window.height.max(5).to_string(),
                 ],
+                window.panes[0].reservation.is_some(),
+                (session, window, &window.panes[0]),
+                report,
             )?;
             let first = masil(
                 server,
@@ -1554,108 +2088,17 @@ fn restore_session(
                 )?;
             }
         } else {
-            masil(
-                server,
-                &[
-                    "new-window",
-                    "-d",
-                    "-t",
-                    &target(window),
-                    "-n",
-                    &literal(&window.name),
-                    "-c",
-                    &literal(cwd),
-                ],
-            )?;
+            create_window(server, &target(window), session, window, report)?;
         }
-        // Extra panes start floating; the saved layout places every pane.
-        for pane in &window.panes[1..] {
-            masil(
-                server,
-                &[
-                    "new-pane",
-                    "-d",
-                    "-t",
-                    &target(window),
-                    "-x",
-                    "8",
-                    "-y",
-                    "4",
-                    "-c",
-                    &literal(&pane.effective_cwd),
-                ],
-            )?;
-        }
-        // A column layout is wider than the screen. select-layout resizes the
-        // window to it, and without a manual size the server shrinks the
-        // window back to the client, losing the columns off screen.
-        // A layout without a readable size gives no width to keep.
-        let mut columns_error = None;
-        if window.columns {
-            if window.layout_fallback {
-                columns_error = Some("the saved layout has no readable size".to_owned());
-            } else if let Err(error) = masil(
-                server,
-                &[
-                    "resize-window",
-                    "-t",
-                    &target(window),
-                    "-x",
-                    &window.width.max(10).to_string(),
-                    "-y",
-                    &window.height.max(5).to_string(),
-                ],
-            ) {
-                columns_error = Some(error);
-            }
-        }
-        let layout_applied = !window.layout.is_empty()
-            && masil(
-                server,
-                &["select-layout", "-t", &target(window), &window.layout],
-            )
-            .is_ok();
-        if !layout_applied {
-            // Without the saved layout the extra panes are tiled.
-            report.layout_fallbacks += 1;
-            let floating = masil(
-                server,
-                &[
-                    "list-panes",
-                    "-t",
-                    &target(window),
-                    "-F",
-                    "#{pane_id} #{pane_floating_flag}",
-                ],
-            )
-            .unwrap_or_default();
-            for line in floating.lines() {
-                if let Some(id) = line.strip_suffix(" 1") {
-                    let _ = masil(server, &["join-pane", "-d", "-s", id, "-t", id]);
-                }
-            }
-            let _ = masil(server, &["select-layout", "-t", &target(window), "tiled"]);
-        }
-        let mut column_window = false;
-        if window.columns {
-            let result = match columns_error {
-                Some(error) => Err(Some(error)),
-                None if !layout_applied => Err(None),
-                None => crate::columns::restored_blocking(socket, &target(window)).map_err(Some),
-            };
-            match result {
-                Ok(()) => column_window = true,
-                Err(error) => {
-                    // Not half on: no mark, and a window that follows the
-                    // client again instead of the manual size set above.
-                    let _ = crate::columns::abandon_blocking(socket, &target(window));
-                    report.columns_skipped.push(match error {
-                        Some(error) => format!("{name}:{}: {error}", window.index),
-                        None => format!("{name}:{}", window.index),
-                    });
-                }
-            }
-        }
+        add_window_panes(server, &target(window), session, window, 1, report)?;
+        let column_window = arrange_window(
+            server,
+            socket,
+            &target(window),
+            &format!("{name}:{}", window.index),
+            window,
+            report,
+        );
         let ids: Vec<String> = masil(
             server,
             &["list-panes", "-t", &target(window), "-F", "#{pane_id}"],
@@ -1666,6 +2109,19 @@ fn restore_session(
         let mut active = None;
         for (pane, id) in window.panes.iter().zip(&ids) {
             report.panes += 1;
+            if let Some((index, slot)) = &pane.reservation {
+                masil(
+                    server,
+                    &["set-option", "-p", "-t", id, "@masil-restore-slot", slot],
+                )?;
+                let generation = masil(
+                    server,
+                    &["display-message", "-p", "-t", id, "#{masil_pty_generation}"],
+                )?;
+                report
+                    .reservations
+                    .push((*index, id.clone(), generation.trim().to_owned()));
+            }
             if !pane.title.is_empty() {
                 let _ = masil(
                     server,
@@ -1705,6 +2161,202 @@ fn restore_session(
         ],
     );
     Ok(())
+}
+
+fn create_window(
+    server: &Server,
+    target: &str,
+    session: &RestoreSessionPlan,
+    window: &RestoreWindowPlan,
+    report: &mut Report,
+) -> Result<String, String> {
+    create_restore_pane(
+        server,
+        &[
+            "new-window",
+            "-d",
+            "-t",
+            target,
+            "-n",
+            &literal(&window.name),
+            "-c",
+            &literal(&window.panes[0].effective_cwd),
+        ],
+        window.panes[0].reservation.is_some(),
+        (session, window, &window.panes[0]),
+        report,
+    )
+}
+
+/// Creates the window's panes from `from` on and returns their IDs. Extra
+/// panes start floating; the saved layout places every pane.
+fn add_window_panes(
+    server: &Server,
+    target: &str,
+    session: &RestoreSessionPlan,
+    window: &RestoreWindowPlan,
+    from: usize,
+    report: &mut Report,
+) -> Result<Vec<String>, String> {
+    let mut created = Vec::new();
+    for pane in &window.panes[from..] {
+        let output = create_restore_pane(
+            server,
+            &[
+                "new-pane",
+                "-d",
+                "-t",
+                target,
+                "-x",
+                "8",
+                "-y",
+                "4",
+                "-c",
+                &literal(&pane.effective_cwd),
+            ],
+            pane.reservation.is_some(),
+            (session, window, pane),
+            report,
+        )?;
+        created.push(output.split(SEP).next().unwrap_or_default().to_owned());
+    }
+    Ok(created)
+}
+
+/// Applies the saved layout, or tiles the panes when it cannot be applied,
+/// and turns column mode back on. Returns whether the window is a column
+/// window. `label` names the window in the report.
+fn arrange_window(
+    server: &Server,
+    socket: &Path,
+    target: &str,
+    label: &str,
+    window: &RestoreWindowPlan,
+    report: &mut Report,
+) -> bool {
+    // A column layout is wider than the screen. select-layout resizes the
+    // window to it, and without a manual size the server shrinks the
+    // window back to the client, losing the columns off screen.
+    // A layout without a readable size gives no width to keep.
+    let mut columns_error = None;
+    if window.columns {
+        if window.layout_fallback {
+            columns_error = Some("the saved layout has no readable size".to_owned());
+        } else if let Err(error) = masil(
+            server,
+            &[
+                "resize-window",
+                "-t",
+                target,
+                "-x",
+                &window.width.max(10).to_string(),
+                "-y",
+                &window.height.max(5).to_string(),
+            ],
+        ) {
+            columns_error = Some(error);
+        }
+    }
+    let layout_applied = !window.layout.is_empty()
+        && masil(server, &["select-layout", "-t", target, &window.layout]).is_ok();
+    if !layout_applied {
+        // Without the saved layout the extra panes are tiled.
+        report.layout_fallbacks += 1;
+        let floating = masil(
+            server,
+            &[
+                "list-panes",
+                "-t",
+                target,
+                "-F",
+                "#{pane_id} #{pane_floating_flag}",
+            ],
+        )
+        .unwrap_or_default();
+        for line in floating.lines() {
+            if let Some(id) = line.strip_suffix(" 1") {
+                let _ = masil(server, &["join-pane", "-d", "-s", id, "-t", id]);
+            }
+        }
+        let _ = masil(server, &["select-layout", "-t", target, "tiled"]);
+    }
+    let mut column_window = false;
+    if window.columns {
+        let result = match columns_error {
+            Some(error) => Err(Some(error)),
+            None if !layout_applied => Err(None),
+            None => crate::columns::restored_blocking(socket, target).map_err(Some),
+        };
+        match result {
+            Ok(()) => column_window = true,
+            Err(error) => {
+                // Not half on: no mark, and a window that follows the
+                // client again instead of the manual size set above.
+                let _ = crate::columns::abandon_blocking(socket, target);
+                report.columns_skipped.push(match error {
+                    Some(error) => format!("{label}: {error}"),
+                    None => label.to_owned(),
+                });
+            }
+        }
+    }
+    // A pass that resumes an interrupted layout arranges a whole window
+    // again when this mark is missing.
+    if report.workspace.is_some() {
+        let _ = masil(
+            server,
+            &[
+                "set-option",
+                "-wq",
+                "-t",
+                target,
+                "@masil-restore-arranged",
+                "1",
+            ],
+        );
+    }
+    column_window
+}
+
+fn create_restore_pane(
+    server: &Server,
+    args: &[&str],
+    reserved: bool,
+    binding: (&RestoreSessionPlan, &RestoreWindowPlan, &RestorePanePlan),
+    report: &mut Report,
+) -> Result<String, String> {
+    let mut command = args.to_vec();
+    if reserved {
+        command.insert(1, if args[0] == "new-session" { "-R" } else { "-E" });
+    }
+    // The core sets the tag as it creates the pane, so a pass that resumes
+    // an interrupted layout finds every pane this one made.
+    let tag = report
+        .workspace
+        .as_ref()
+        .and_then(|writer| writer.tag(&binding.0.name, binding.1.index, &binding.2.origin));
+    if let Some(tag) = &tag {
+        command.extend(["-U", tag.as_str()]);
+    }
+    command.extend([
+        "-P",
+        "-F",
+        "#{pane_id}\u{1f}#{session_id}\u{1f}#{window_id}\u{1f}#{masil_workspace_link_id}",
+    ]);
+    let output = masil(server, &command)?;
+    let values = fields(output.trim_end_matches('\n'), 4).ok_or("invalid created pane identity")?;
+    if let Some(writer) = &mut report.workspace {
+        writer.record((
+            binding.0.name.clone(),
+            binding.1.index,
+            binding.2.origin.clone(),
+            values[0].to_owned(),
+            values[1].to_owned(),
+            values[2].to_owned(),
+            values[3].to_owned(),
+        ))?;
+    }
+    Ok(output)
 }
 
 fn shell_word(word: &str) -> String {
@@ -1765,14 +2417,6 @@ struct MenuPage {
 enum MenuPageError {
     TooShort,
     OutOfRange,
-}
-
-struct MenuSnapshot {
-    name: String,
-    created_at_ms: u64,
-    kind: String,
-    sessions: usize,
-    panes: usize,
 }
 
 /// Reads both sides of the actual drawing area. A shared window can be larger
@@ -1935,29 +2579,25 @@ fn menu(
     })?;
     let title = text("Restore sessions", "세션 불러오기");
     let minimum_width = UnicodeWidthStr::width(title) + MENU_BORDER_COLUMNS;
-    if geometry.width < minimum_width || geometry.height < 5 {
+    if geometry.width < minimum_width || geometry.height < MENU_BORDER_ROWS + MENU_BASE_ROWS + 1 {
         return Err(text(
             "Terminal is too small for the restore menu",
             "세션 불러오기 메뉴를 열기에는 터미널이 너무 작습니다",
         )
         .into());
     }
-    let dir = snapshot_dir()?;
-    let snapshots = list_snapshots(&dir)?
-        .into_iter()
-        .filter_map(|name| {
-            let snapshot = load(&dir.join(format!("{name}.json"))).ok()?;
-            let (sessions, panes) = counts(&snapshot);
-            Some(MenuSnapshot {
-                name,
-                created_at_ms: snapshot.created_at_ms,
-                kind: snapshot.kind,
-                sessions,
-                panes,
-            })
-        })
-        .collect::<Vec<_>>();
-    let page = menu_page(snapshots.len(), geometry.height, requested_page).map_err(|error| {
+    let snapshots = history::list(socket)?;
+    let storage_warning = history::usage(&snapshots)["warning"] == true;
+    // Any client can set the option, so its text is made literal below.
+    let save_error = policy_value(server, SAVE_ERROR_KEY).unwrap_or(None);
+    let page = menu_page(
+        snapshots.len(),
+        geometry
+            .height
+            .saturating_sub(usize::from(storage_warning) + usize::from(save_error.is_some())),
+        requested_page,
+    )
+    .map_err(|error| {
         match error {
             MenuPageError::TooShort => text(
                 "Terminal is too short for the restore menu",
@@ -1990,13 +2630,51 @@ fn menu(
     args.push(text("Save now", "지금 저장").into());
     args.push("C-s".into());
     args.push(run_self(socket, client, &["save"])?);
+    args.push(text("Restore report", "복원 결과").into());
+    args.push("r".into());
+    args.push(run_self(socket, client, &["report-menu"])?);
+    args.push(text("Conversation history", "대화 이력").into());
+    args.push("h".into());
+    args.push(run_self(socket, client, &["conversations-menu", "", "1"])?);
+    if storage_warning {
+        let label = nav_label(
+            text(
+                "Saved files exceed 50 MiB; manual/recovery files are kept",
+                "저장본 50 MiB 초과 · 수동/복구 저장본 보존",
+            ),
+            text("Storage exceeds 50 MiB", "저장본 50 MiB 초과"),
+            geometry.width.saturating_sub(MENU_BORDER_COLUMNS + 1),
+        );
+        args.extend([format!("-{label}"), String::new(), String::new()]);
+    }
+    if let Some(error) = &save_error {
+        let message = format!(
+            "{}: {error}",
+            text("Automatic save failed", "자동 저장 실패")
+        );
+        if let Some(label) = report_menu::literal_label(
+            &message,
+            geometry.width.saturating_sub(MENU_BORDER_COLUMNS + 1),
+        ) {
+            args.extend([format!("-{label}"), String::new(), String::new()]);
+        }
+    }
     args.push(String::new());
     let label_width = geometry
         .width
         .saturating_sub(MENU_BORDER_COLUMNS + MENU_HOTKEY_COLUMNS);
     for (shown, snapshot) in snapshots[page.start..page.end].iter().enumerate() {
-        let label = snapshot_menu_label(
-            &local_time(snapshot.created_at_ms),
+        if snapshot.error.is_some() {
+            let label = report_menu::literal_label(
+                &format!("{} · {}", text("Unreadable", "읽을 수 없음"), snapshot.name),
+                label_width,
+            )
+            .ok_or_else(|| "restore menu is too narrow".to_owned())?;
+            args.extend([format!("-{label}"), String::new(), String::new()]);
+            continue;
+        }
+        let mut label = snapshot_menu_label(
+            &local_time(snapshot.created_at_ms.unwrap_or_default()),
             &snapshot.kind,
             snapshot.sessions,
             snapshot.panes,
@@ -2010,14 +2688,36 @@ fn menu(
             )
             .to_owned()
         })?;
-        // Labels are formats; keep a literal #.
-        args.push(label.replace('#', "##"));
+        if snapshot.source != "current" {
+            label = format!(
+                "{} · {label}",
+                if snapshot.source == "legacy" {
+                    text("Legacy", "이전 형식")
+                } else {
+                    text("Other server", "다른 서버")
+                }
+            );
+        }
+        args.push(
+            report_menu::literal_label(&label, label_width).ok_or("restore menu is too narrow")?,
+        );
         args.push(if shown < 9 {
             (shown + 1).to_string()
         } else {
             String::new()
         });
-        args.push(run_self(socket, client, &["restore", &snapshot.name])?);
+        args.push(run_self(
+            socket,
+            client,
+            &[
+                "preview-menu",
+                &snapshot.name,
+                snapshot
+                    .digest
+                    .as_deref()
+                    .ok_or("snapshot digest unavailable")?,
+            ],
+        )?);
     }
     if snapshots.is_empty() {
         let empty = nav_label(
@@ -2161,6 +2861,27 @@ pub(crate) fn autosave_running(socket: &Path) -> bool {
     })
 }
 
+/// Publishes the saver's last failure, or clears it after a save, only when
+/// it changes: each option write redraws attached clients.
+fn show_save_error(server: &Server, shown: &mut Option<String>, error: Option<String>) {
+    let error = error.map(|error| {
+        clean(&error)
+            .chars()
+            .take(SAVE_ERROR_CHARS)
+            .collect::<String>()
+    });
+    if *shown == error {
+        return;
+    }
+    let result = match &error {
+        Some(message) => masil(server, &["set-option", "-gq", SAVE_ERROR_KEY, message]),
+        None => masil(server, &["set-option", "-gqu", SAVE_ERROR_KEY]),
+    };
+    if result.is_ok() {
+        *shown = error;
+    }
+}
+
 fn after_manual_save(server: &Server, socket: &str) {
     match crate::ui::settings::store::settings_path() {
         Some(path) => {
@@ -2225,6 +2946,13 @@ fn boot_autosave_needed(used: Option<&str>, marker: Option<&str>, socket: &Path)
 }
 
 fn boot_autosave_enabled(server: &Server, socket: &Path) -> bool {
+    if policy_value(server, policy::AUTOSAVE_KEY)
+        .ok()
+        .and_then(|v| policy::autosave_enabled(v.as_deref()).ok())
+        == Some(true)
+    {
+        return true;
+    }
     let live_used = server.global("@masil-autosave-used", Scope::Session);
     let live_marker = server.global("@masil-coordinator-boot", Scope::Session);
     if boot_autosave_needed(live_used.as_deref(), live_marker.as_deref(), socket) {
@@ -2248,7 +2976,8 @@ fn boot_autosave_enabled(server: &Server, socket: &Path) -> bool {
 /// Marks a saver that masil-agent started after a save or a feature change.
 const SPAWNED_BY_AGENT: &str = "MASIL_AUTOSAVE_SPAWNED";
 
-/// Saves automatically every @masil-autosave minutes while this server lives.
+/// Saves changed workspaces every five seconds by default. An explicit legacy
+/// @masil-autosave value overrides the interval in minutes.
 /// One saver runs per socket; it stops when no server answers there or the
 /// masil UI layer is turned off, and waits while @masil-autosave is off or 0.
 fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
@@ -2260,6 +2989,17 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
         .map_err(|error| format!("resolving server socket: {error}"))?;
     let socket_text = socket.to_str().ok_or("server socket path is not UTF-8")?;
     let server = Server::locate(Some(raw_socket))?;
+    if boot {
+        loop {
+            if policy_value(&server, "@masil-workspace-config-ready")?.as_deref() == Some("on") {
+                break;
+            }
+            if UnixStream::connect(raw_socket).is_err() {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     if boot && !boot_autosave_enabled(&server, &socket) {
         return Ok(0);
     }
@@ -2280,6 +3020,8 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
     };
     let mut last = std::time::Instant::now();
     let mut boot = None;
+    let mut races = 0;
+    let mut shown = policy_value(&server, SAVE_ERROR_KEY).unwrap_or(None);
     loop {
         std::thread::sleep(AUTOSAVE_CHECK);
         // A server restarted on the same socket is saved by this saver; its
@@ -2289,7 +3031,7 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
             &[
                 "display-message",
                 "-p",
-                "#{@masil-agent}\u{1f}#{@masil-ui}\u{1f}#{@masil-autosave}\u{1f}#{masil_core_boot_id}\u{1f}#{@masil-inbox}\u{1f}#{@masil-answers}\u{1f}#{@masil-coordinator-wanted}",
+                "#{@masil-agent}\u{1f}#{@masil-ui}\u{1f}#{@masil-autosave}\u{1f}#{masil_core_boot_id}\u{1f}#{@masil-inbox}\u{1f}#{@masil-answers}\u{1f}#{@masil-coordinator-wanted}\u{1f}#{@masil-workspace-config-ready}",
             ],
         ) else {
             // A slow reply is no reason to stop; a socket nobody listens on is.
@@ -2299,12 +3041,30 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
             continue;
         };
         let fields: Vec<_> = state.trim_end_matches('\n').split('\u{1f}').collect();
-        let [agent, ui, value, current, inbox, answers, wanted] = fields.as_slice() else {
+        let [
+            agent,
+            ui,
+            value,
+            current,
+            inbox,
+            answers,
+            wanted,
+            config_ready,
+        ] = fields.as_slice()
+        else {
             continue;
         };
+        if *config_ready != "on" {
+            if agent.is_empty() {
+                return Ok(0);
+            }
+            continue;
+        }
         // A server restarted on this socket: start its coordinator if a
         // feature needs one.
         if boot.as_deref().is_some_and(|boot| boot != *current) {
+            // A new server starts without the error option.
+            shown = policy_value(&server, SAVE_ERROR_KEY).unwrap_or(None);
             crate::coordinator::restart_if_enabled(&socket);
         } else if *inbox == "on" || *answers == "on" || !wanted.is_empty() {
             // The inbox, `--answers` runs, notifications and schedules need
@@ -2319,13 +3079,42 @@ fn autosave(raw_socket: &str, boot: bool) -> Result<i32, String> {
             return Ok(0);
         }
         // Off waits here, so turning it on again needs no new saver.
-        let minutes = match *value {
-            "" => AUTOSAVE_MINUTES,
-            value => value.parse::<u64>().unwrap_or(0),
+        let interval = match *value {
+            "" => Some(AUTOSAVE_CHECK),
+            value => value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(|n| Duration::from_secs(n.saturating_mul(60))),
         };
-        if minutes > 0 && last.elapsed() >= Duration::from_secs(minutes.saturating_mul(60)) {
-            let _ = save(&server, socket_text, Kind::Auto);
-            last = std::time::Instant::now();
+        if interval.is_some_and(|interval| last.elapsed() >= interval) {
+            let report = match save(&server, socket_text, Kind::Auto) {
+                Ok(_) => {
+                    races = 0;
+                    last = std::time::Instant::now();
+                    Some(None)
+                }
+                Err(error) if error == RESTORE_PREPARING || error == AUTOSAVE_DISABLED => {
+                    last = std::time::Instant::now();
+                    None
+                }
+                // `last` stays, so the next check tries again rather than a
+                // whole interval later.
+                Err(error)
+                    if [CHANGED, RESTARTED_CAPTURE, RESTARTED_COMMIT].contains(&error.as_str()) =>
+                {
+                    races += 1;
+                    (races >= SAVE_RACES_SHOWN).then_some(Some(error))
+                }
+                Err(error) => {
+                    races = 0;
+                    last = std::time::Instant::now();
+                    Some(Some(error))
+                }
+            };
+            if let Some(error) = report {
+                show_save_error(&server, &mut shown, error);
+            }
         }
     }
 }
@@ -2375,6 +3164,25 @@ mod tests {
             socket
         ));
         assert!(!boot_autosave_needed(None, None, socket));
+    }
+
+    #[test]
+    fn positional_separator_keeps_search_queries_out_of_option_parsing() {
+        for query in ["--boot", "--socket", "--client", "--auto", "--"] {
+            let args = [
+                "--socket",
+                "/tmp/test.sock",
+                "--",
+                "conversations-menu",
+                query,
+                "1",
+            ]
+            .map(str::to_owned);
+            let options = parse(&args).unwrap();
+            assert_eq!(options.socket, "/tmp/test.sock");
+            assert!(!options.boot && !options.auto);
+            assert_eq!(options.words, ["conversations-menu", query, "1"]);
+        }
     }
 
     #[test]
@@ -2462,7 +3270,7 @@ mod tests {
     #[test]
     fn restore_menu_pages_fit_and_keep_every_snapshot_reachable() {
         assert_eq!(
-            menu_page(8, 12, 0),
+            menu_page(8, 14, 0),
             Ok(MenuPage {
                 start: 0,
                 end: 8,
@@ -2471,7 +3279,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 12, 0),
+            menu_page(13, 14, 0),
             Ok(MenuPage {
                 start: 0,
                 end: 5,
@@ -2480,7 +3288,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 12, 1),
+            menu_page(13, 14, 1),
             Ok(MenuPage {
                 start: 5,
                 end: 10,
@@ -2489,7 +3297,7 @@ mod tests {
             })
         );
         assert_eq!(
-            menu_page(13, 12, 2),
+            menu_page(13, 14, 2),
             Ok(MenuPage {
                 start: 10,
                 end: 13,
@@ -2497,8 +3305,8 @@ mod tests {
                 older: false,
             })
         );
-        assert_eq!(menu_page(13, 12, 3), Err(MenuPageError::OutOfRange));
-        assert_eq!(menu_page(4, 7, 0), Err(MenuPageError::TooShort));
+        assert_eq!(menu_page(13, 14, 3), Err(MenuPageError::OutOfRange));
+        assert_eq!(menu_page(4, 8, 0), Err(MenuPageError::TooShort));
     }
 
     #[test]
@@ -2533,17 +3341,26 @@ mod tests {
             title: String::new(),
             command: Some(vec!["vim".into()]),
             resume: None,
+            native: None,
             origin: "%0".into(),
         };
         let mut snapshot = Snapshot {
             version: VERSION,
+            boot: None,
+            close_sequence: 0,
+            source: Some(Source {
+                server_key: "a".repeat(64),
+            }),
             created_at_ms: 0,
             kind: "manual".into(),
             sessions: vec![SavedSession {
+                origin: String::new(),
                 name: "work".into(),
                 last_attached: 0,
                 active_window: 0,
                 windows: vec![SavedWindow {
+                    link: String::new(),
+                    origin: String::new(),
                     index: 0,
                     name: "w".into(),
                     zoomed: false,
@@ -2571,8 +3388,10 @@ mod tests {
         assert_eq!(clean("a\tb"), "a_b");
     }
 
-    fn saved_window(columns: bool) -> SavedWindow {
+    pub(super) fn saved_window(columns: bool) -> SavedWindow {
         SavedWindow {
+            link: String::new(),
+            origin: String::new(),
             index: 1,
             name: "w".into(),
             zoomed: false,
@@ -2585,6 +3404,7 @@ mod tests {
                 title: String::new(),
                 command: None,
                 resume: None,
+                native: None,
                 origin: "%0".into(),
             }],
         }

@@ -2450,6 +2450,38 @@ format_cb_masil_core_boot_id(__unused struct format_tree *ft)
 	return (xstrdup(masil_bridge_get_boot_id()));
 }
 
+/* True once graceful server teardown has started. */
+static void *
+format_cb_masil_workspace_exiting(__unused struct format_tree *ft)
+{
+	return (format_printf("%d", masil_workspace_exiting));
+}
+
+/* Last sequence assigned to an explicit workspace close intent. */
+static void *
+format_cb_masil_workspace_close_sequence(__unused struct format_tree *ft)
+{
+	return (format_printf("%llu",
+	    (unsigned long long)masil_workspace_close_sequence));
+}
+
+/* True while an explicit workspace close is not yet recorded. */
+static void *
+format_cb_masil_workspace_closes_pending(__unused struct format_tree *ft)
+{
+	return (format_printf("%d", masil_workspace_closes_pending()));
+}
+
+/* Stable identity for a session/window link. */
+static void *
+format_cb_masil_workspace_link_id(struct format_tree *ft)
+{
+	if (ft->wl == NULL)
+		return (NULL);
+	return (format_printf("l%llu",
+	    (unsigned long long)ft->wl->masil_workspace_id));
+}
+
 /*
  * masil: this value is fixed for the boot when the bridge starts with actions
  * built in. A lost socket fails effects instead of switching callers to another
@@ -2476,6 +2508,17 @@ static void *
 format_cb_masil_bridge_socket(__unused struct format_tree *ft)
 {
 	return (xstrdup(masil_bridge_get_socket_path()));
+}
+
+/* Canonical foreground provider, independent of retained managed metadata. */
+static void *
+format_cb_masil_pane_agent_id(struct format_tree *ft)
+{
+	const char	*id;
+
+	if (ft->wp == NULL || (id = masil_agent_id(ft->wp->fd)) == NULL)
+		return (xstrdup(""));
+	return (xstrdup(id));
 }
 
 /* Callback for masil_pane_agent_name. */
@@ -4027,6 +4070,9 @@ static const struct format_table_entry format_table[] = {
 	{ "masil_osc_progress", FORMAT_TABLE_STRING,
 	  format_cb_masil_osc_progress
 	},
+	{ "masil_pane_agent_id", FORMAT_TABLE_STRING,
+	  format_cb_masil_pane_agent_id
+	},
 	{ "masil_pane_agent_name", FORMAT_TABLE_STRING,
 	  format_cb_masil_pane_agent_name
 	},
@@ -4038,6 +4084,18 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "masil_viewport_width", FORMAT_TABLE_STRING,
 	  format_cb_masil_viewport_width
+	},
+	{ "masil_workspace_close_sequence", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_close_sequence
+	},
+	{ "masil_workspace_closes_pending", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_closes_pending
+	},
+	{ "masil_workspace_exiting", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_exiting
+	},
+	{ "masil_workspace_link_id", FORMAT_TABLE_STRING,
+	  format_cb_masil_workspace_link_id
 	},
 	{ "mouse_all_flag", FORMAT_TABLE_STRING,
 	  format_cb_mouse_all_flag

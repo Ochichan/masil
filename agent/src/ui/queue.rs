@@ -7,7 +7,10 @@ use super::{
     model::{Language, Theme},
     view::{cell_width, ellipsize, wrap},
 };
-use crate::managed::{Agent, queue::QueueOp};
+use crate::managed::{
+    Agent,
+    queue::{self, QueueOp},
+};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -178,11 +181,7 @@ impl QueueWindow {
             }
             // The item changed, was sent, or belongs to an earlier run: the
             // text can only go in as a new prompt.
-            (Err(error), Some(Mode::Edit { text, cursor, .. }))
-                if ["queue_stale", "queue_held", "queue_not_staged"]
-                    .iter()
-                    .any(|code| error.starts_with(code)) =>
-            {
+            (Err(error), Some(Mode::Edit { text, cursor, .. })) if moved_on(error) => {
                 self.mode = Mode::Edit {
                     id: None,
                     revision: 0,
@@ -204,9 +203,39 @@ impl QueueWindow {
                 self.mode = pending;
                 self.touched = true;
             }
+            // A path that did not check out comes back to be fixed. One for
+            // an item that moved on does not: the list now shows the item
+            // as it is, and attaching to it starts from there.
+            (Err(error), Some(pending @ Mode::Attach { .. })) if !moved_on(error) => {
+                self.mode = pending;
+            }
             _ => {}
         }
-        self.notice = Some(notice);
+        self.notice = Some(match result {
+            Err(error) if moved_on(error) => format!("{notice} {}", self.next_step(error)),
+            _ => notice,
+        });
+    }
+
+    /// What to do after a change was refused because the item moved on. The
+    /// list was read again after the change, so it shows the item now.
+    fn next_step(&self, error: &str) -> &'static str {
+        if error.starts_with("queue_held") {
+            self.word(
+                "It belongs to an earlier run now; press r to queue a copy.",
+                "이제 이전 run의 항목입니다. r로 복사해 넣으세요.",
+            )
+        } else if error.starts_with("queue_sending") {
+            self.word(
+                "Wait for the send to finish, then look again.",
+                "전송이 끝나기를 기다린 뒤 다시 보세요.",
+            )
+        } else {
+            self.word(
+                "The list shows it as it is now; press the key again if you still want it.",
+                "지금 상태를 목록에 보입니다. 그래도 원하면 키를 다시 누르세요.",
+            )
+        }
     }
 
     /// `Show` came back: open the editor on the whole body.
@@ -246,21 +275,52 @@ impl QueueWindow {
         self.entries().into_iter().nth(self.selected)
     }
 
-    /// The selected item, if it is one of this run's prompts in one of
-    /// `states`.
-    fn of_run(&self, states: &[&str]) -> Option<(i64, i64)> {
+    /// The selected item's id and revision, if it allows `action` now by
+    /// the rule every client reads (`queue::actions`). After the agent
+    /// restarted under the window, an item of this run counts as held for
+    /// anything but removal: the window still shows the run it opened for.
+    fn allows(&self, action: &str) -> Option<(i64, i64)> {
         let entry = self.current()?;
-        let state = entry.item["state"].as_str().unwrap_or_default();
-        (!entry.held && states.contains(&state) && !self.run_changed()).then(|| {
+        let item = entry.item;
+        let held = entry.held || (action != "remove" && self.run_changed());
+        let allowed = queue::actions(
+            item["state"].as_str().unwrap_or_default(),
+            held,
+            !item["preview"].is_null(),
+        )
+        .contains(&action);
+        (allowed && !(action == "copy" && self.run_changed())).then(|| {
             (
-                entry.item["id"].as_i64().unwrap_or(0),
-                entry.item["revision"].as_i64().unwrap_or(0),
+                item["id"].as_i64().unwrap_or(0),
+                item["revision"].as_i64().unwrap_or(0),
             )
         })
     }
 
     fn staged(&self) -> Option<(i64, i64)> {
-        self.of_run(&["staged"])
+        self.allows("edit")
+    }
+
+    /// Why the selected item does not take that key.
+    fn refusal(&self) -> String {
+        if let Some(entry) = self.current()
+            && self.allows("resolve").is_some()
+        {
+            let key = entry.item["operation_key"].as_str().unwrap_or_default();
+            return match self.language {
+                Language::English => format!(
+                    "Outcome unknown: check the pane, then `agent operation resolve {key}`."
+                ),
+                Language::Korean => format!(
+                    "결과를 모릅니다. pane을 본 뒤 `agent operation resolve {key}`로 정하세요."
+                ),
+            };
+        }
+        self.word(
+            "Only a staged prompt of this run can change; press r to queue a copy.",
+            "이 run의 대기 중인 prompt만 바꿀 수 있습니다. r로 복사해 넣으세요.",
+        )
+        .into()
     }
 
     pub(super) fn handle(&mut self, event: Event) -> QueueOutcome {
@@ -491,10 +551,6 @@ impl QueueWindow {
             return QueueOutcome::None;
         }
         let count = self.entries().len();
-        let not_here = self.word(
-            "Only a staged prompt of this run can change; press r to queue a copy.",
-            "이 run의 대기 중인 prompt만 바꿀 수 있습니다. r로 복사해 넣으세요.",
-        );
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return QueueOutcome::Close,
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
@@ -512,9 +568,9 @@ impl QueueWindow {
             }
             KeyCode::Enter => match self.staged() {
                 Some((id, _)) => return QueueOutcome::Op(QueueOp::Show { id }),
-                None => self.notice = Some(not_here.into()),
+                None => self.notice = Some(self.refusal()),
             },
-            KeyCode::Char('a') => match self.staged() {
+            KeyCode::Char('a') => match self.allows("attach") {
                 Some((id, revision)) => {
                     self.mode = Mode::Attach {
                         id,
@@ -523,11 +579,11 @@ impl QueueWindow {
                         cursor: 0,
                     };
                 }
-                None => self.notice = Some(not_here.into()),
+                None => self.notice = Some(self.refusal()),
             },
             // The store places by rank among the run's items: this run's
             // items come first in the list, so the rank is the row.
-            KeyCode::Char(code @ ('K' | 'J')) => match self.staged() {
+            KeyCode::Char(code @ ('K' | 'J')) => match self.allows("move") {
                 Some((id, revision)) => {
                     let rank = self.selected as i64 + 1;
                     let position = if code == 'K' { rank - 1 } else { rank + 1 };
@@ -537,35 +593,21 @@ impl QueueWindow {
                         revision,
                     });
                 }
-                None => self.notice = Some(not_here.into()),
+                None => self.notice = Some(self.refusal()),
             },
-            KeyCode::Char('x') => {
-                if let Some(entry) = self.current() {
-                    let id = entry.item["id"].as_i64().unwrap_or(0);
-                    let revision = entry.item["revision"].as_i64().unwrap_or(0);
-                    // Being sent or of unknown outcome: a person settles it first.
-                    let state = entry.item["state"].as_str().unwrap_or_default();
-                    let removable = entry.held || matches!(state, "staged" | "sent" | "not_sent");
-                    if removable {
-                        self.mode = Mode::Remove { id, revision };
-                    } else {
-                        self.notice = Some(not_here.into());
-                    }
-                }
-            }
+            // Being sent or of unknown outcome: a person settles it first.
+            KeyCode::Char('x') if self.current().is_some() => match self.allows("remove") {
+                Some((id, revision)) => self.mode = Mode::Remove { id, revision },
+                None => self.notice = Some(self.refusal()),
+            },
             // A cut-off send is sent again to settle it.
-            KeyCode::Char('s') => match self.of_run(&["staged", "sending"]) {
+            KeyCode::Char('s') => match self.allows("send").or_else(|| self.allows("settle")) {
                 Some((id, revision)) => self.mode = Mode::Send { id, revision },
-                None => self.notice = Some(not_here.into()),
+                None => self.notice = Some(self.refusal()),
             },
             // A copy only of what surely was or was not sent.
             KeyCode::Char('r') => {
-                if let Some(entry) = self.current()
-                    && (entry.held
-                        || matches!(entry.item["state"].as_str(), Some("sent" | "not_sent")))
-                    && !self.run_changed()
-                {
-                    let id = entry.item["id"].as_i64().unwrap_or(0);
+                if let Some((id, _)) = self.allows("copy") {
                     return QueueOutcome::Op(QueueOp::AddFrom { id });
                 }
             }
@@ -1038,6 +1080,19 @@ fn edit(text: &mut String, cursor: &mut usize, key: KeyEvent, limit: usize, line
     text.len() != before
 }
 
+/// A refusal because the item changed, was sent or settled, is being sent,
+/// or belongs to an earlier run since the window showed it.
+fn moved_on(error: &str) -> bool {
+    [
+        "queue_stale",
+        "queue_held",
+        "queue_not_staged",
+        "queue_sending",
+    ]
+    .iter()
+    .any(|code| error.starts_with(code))
+}
+
 /// Adds typed or pasted text at `cursor`: line breaks (CRLF and CR as LF)
 /// and tabs only where `lines`, no other control characters, up to `limit`
 /// bytes in all.
@@ -1123,6 +1178,80 @@ mod tests {
 
     fn key(window: &mut QueueWindow, code: KeyCode, modifiers: KeyModifiers) -> QueueOutcome {
         window.handle(Event::Key(KeyEvent::new(code, modifiers)))
+    }
+
+    #[test]
+    fn each_key_follows_the_shared_actions() {
+        let view = json!({"run": "r1", "items": [
+            {"id": 1, "position": 1, "state": "unknown", "revision": 1, "preview": "u", "attachments": [], "operation_key": "run:r1/prompt/q1"},
+            {"id": 2, "position": 2, "state": "sent", "revision": 1, "preview": null, "attachments": []},
+            {"id": 3, "position": 3, "state": "sending", "revision": 4, "preview": "s", "attachments": []}
+        ], "held": []});
+        let mut window = QueueWindow::new(Language::English, agent(), view);
+        // Unknown: nothing to do here but settle it on the host.
+        for code in ['s', 'x', 'a'] {
+            assert!(matches!(
+                key(&mut window, KeyCode::Char(code), KeyModifiers::NONE),
+                QueueOutcome::None
+            ));
+            let notice = window.notice.clone().expect("a reason");
+            assert!(
+                notice.contains("operation resolve run:r1/prompt/q1"),
+                "{notice}"
+            );
+        }
+        // A sent item whose body was cleared cannot be copied.
+        key(&mut window, KeyCode::Down, KeyModifiers::NONE);
+        assert!(matches!(
+            key(&mut window, KeyCode::Char('r'), KeyModifiers::NONE),
+            QueueOutcome::None
+        ));
+        // A cut-off send settles with s, with the shown revision.
+        key(&mut window, KeyCode::Down, KeyModifiers::NONE);
+        key(&mut window, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert!(matches!(
+            key(&mut window, KeyCode::Enter, KeyModifiers::NONE),
+            QueueOutcome::Op(QueueOp::Send { id: 3, revision: 4 })
+        ));
+    }
+
+    #[test]
+    fn a_refusal_for_an_item_that_moved_on_says_what_to_do_next() {
+        let mut window = QueueWindow::new(Language::English, agent(), view());
+        window.finished(
+            "moved",
+            Err("queue_stale: the queued prompt changed since it was shown; look at it again"),
+            "The queued prompt changed".into(),
+        );
+        let notice = window.notice.clone().unwrap();
+        assert!(notice.contains("press the key again"), "{notice}");
+        window.finished(
+            "sent",
+            Err("queue_held: this prompt was queued for an earlier run"),
+            "Earlier run".into(),
+        );
+        assert!(window.notice.clone().unwrap().contains("press r"));
+        // A path that did not check out comes back to be fixed; one for an
+        // item that moved on does not.
+        key(&mut window, KeyCode::Char('a'), KeyModifiers::NONE);
+        window.handle(Event::Paste("/no/such".into()));
+        key(&mut window, KeyCode::Enter, KeyModifiers::NONE);
+        window.finished(
+            "attached",
+            Err("attachment_missing: /no/such: gone"),
+            "gone".into(),
+        );
+        assert!(matches!(&window.mode, Mode::Attach { text, .. } if text == "/no/such"));
+        key(&mut window, KeyCode::Enter, KeyModifiers::NONE);
+        window.finished("attached", Err("queue_stale: changed"), "changed".into());
+        assert!(matches!(window.mode, Mode::List));
+        assert!(
+            window
+                .notice
+                .clone()
+                .unwrap()
+                .contains("press the key again")
+        );
     }
 
     #[test]

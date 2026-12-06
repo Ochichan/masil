@@ -3,7 +3,9 @@ pub(crate) mod answer;
 pub(crate) mod changes;
 mod cli;
 mod commands;
+pub(crate) mod composer_drafts;
 pub(crate) mod core_action;
+pub(crate) mod desk_state;
 mod dictation;
 mod durable;
 pub(crate) mod endpoints;
@@ -14,6 +16,8 @@ pub(crate) mod fleet;
 pub(crate) mod inbox;
 mod integration;
 pub(crate) mod links;
+pub(crate) mod location;
+pub(crate) mod navigation_history;
 mod notifications;
 mod observe;
 mod operations;
@@ -28,6 +32,7 @@ pub(crate) mod stream;
 pub(crate) mod tokens;
 pub(crate) mod transfer;
 mod view;
+pub(crate) mod workspace_groups;
 
 use crate::{detection::Engine, native_ui, observation::now_ms, provider_support, providers};
 pub(crate) use cli::run;
@@ -47,7 +52,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) use store::validate_private_metadata;
-pub(crate) use view::{CLIENT_FLAG, save_client_ui};
+pub(crate) use view::{
+    CLIENT_FLAG, load_desk_state, load_navigation_history, load_workspace_groups, save_desk_state,
+    save_navigation_history, save_workspace_groups,
+};
 
 const META: &str = "@masil-managed-agent";
 const TRACKED: &str = "@masil-managed-observation";
@@ -75,8 +83,15 @@ const HELD_REDRAWS_PER_SECOND: u64 = 5;
 const HELD_LOOK_AFTER_MS: u64 = 2_000;
 /// Output this soon after an idle report still belongs to the turn it ended.
 const IDLE_SETTLE_MS: u64 = 3_000;
-/// Panes per server that agent management handles.
-const MAX_PANES: usize = 64;
+/// Agent panes per server that agent management handles. Shells and other
+/// panes that are no agent do not count: screen capture and judgment run only
+/// for agent panes.
+pub(crate) const MAX_AGENT_PANES: usize = 64;
+/// Panes per server an inventory reads, agents or not. It matches the
+/// workspace snapshot's pane bound.
+pub(crate) const MAX_INVENTORY_PANES: usize = 4096;
+const TOO_MANY_AGENTS: &str =
+    "too_many_agents: agent management supports at most 64 agent panes per server";
 const TRACKED_LOST: &str = "identity_mismatch: agent run changed before the action";
 /// A report that lost its guard to a concurrent write; the caller may read
 /// the agent again and retry.
@@ -958,7 +973,7 @@ pub(crate) struct Agent {
     #[serde(skip)]
     tracked_encoded: String,
     #[serde(skip)]
-    foreground_group: i32,
+    pub(crate) foreground_group: i32,
     #[serde(skip)]
     output_generation: u64,
     #[serde(skip)]
@@ -970,6 +985,7 @@ pub(crate) struct Agent {
 pub(crate) struct Manager {
     pub native: native_ui::Context,
     engine: Engine,
+    pub(crate) locations: location::Publisher,
     cache: Mutex<HashMap<String, (String, Arc<Evidence>)>>,
     /// Set only in the coordinator, whose Manager lives across ticks.
     resident: Option<resident::Resident>,
@@ -977,6 +993,19 @@ pub(crate) struct Manager {
     lock_wait: std::time::Duration,
     /// Set only for the coordinator's query Manager (`query.rs`).
     queries: Option<QueryState>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RestorePlacement {
+    pub pane_id: String,
+    pub pty_generation: String,
+    pub restore_slot: String,
+}
+
+impl RestorePlacement {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        durable::validate_restore_placement(self)
+    }
 }
 
 /// What the query Manager keeps beyond a CLI Manager: when each cached
@@ -996,6 +1025,7 @@ impl Manager {
         Ok(Self {
             native: native_ui::Context { socket, client },
             engine: Engine::load()?,
+            locations: location::Publisher::default(),
             cache: Mutex::new(HashMap::new()),
             resident: None,
             lock_wait: std::time::Duration::ZERO,
@@ -1021,6 +1051,7 @@ impl Manager {
                 client: None,
             },
             engine,
+            locations: location::Publisher::default(),
             cache: Mutex::new(HashMap::new()),
             resident: None,
             lock_wait: std::time::Duration::ZERO,
@@ -1053,6 +1084,21 @@ impl Manager {
         let result = self
             .native
             .tmux(args.iter().map(OsString::from), None)
+            .await
+            .map_err(server_unreachable)?;
+        String::from_utf8(result.stdout).map_err(|_| "native response is not UTF-8".into())
+    }
+
+    /// `command` for a pane listing, which may print up to
+    /// `MAX_INVENTORY_PANES` rows.
+    pub(crate) async fn listing(&self, args: &[&str]) -> Result<String, String> {
+        let result = self
+            .native
+            .tmux_limited(
+                args.iter().map(OsString::from),
+                None,
+                native_ui::MAX_LISTING_OUTPUT,
+            )
             .await
             .map_err(server_unreachable)?;
         String::from_utf8(result.stdout).map_err(|_| "native response is not UTF-8".into())
@@ -1145,15 +1191,13 @@ impl Manager {
     /// Parses raw `list-panes -a -F FORMAT` output into distinct bounded pane records.
     pub(super) fn parse_inventory_text(output: &str) -> Result<(Vec<Vec<String>>, String), String> {
         let records = distinct_panes(records(output)?);
-        if records.len() > MAX_PANES {
-            return Err("agent management supports at most 64 panes per server".into());
-        }
+        bound_inventory(&records)?;
         Ok((records, output.to_owned()))
     }
 
     /// The inventory and the text of `list-panes` it was parsed from.
     async fn inventory_text(&self) -> Result<(Vec<Vec<String>>, String), String> {
-        let output = self.command(&["list-panes", "-a", "-F", FORMAT]).await?;
+        let output = self.listing(&["list-panes", "-a", "-F", FORMAT]).await?;
         Self::parse_inventory_text(&output)
     }
 
@@ -1380,7 +1424,7 @@ impl Manager {
         if with_store {
             command.extend([";", "display-message", "-p", store_format.as_str()]);
         }
-        let output = self.command(&command).await.map_err(|error| {
+        let output = self.listing(&command).await.map_err(|error| {
             // The commands after the listing name the pane, which can be
             // gone by now.
             if !after.is_empty() && error.contains("can't find pane") {
@@ -1395,11 +1439,10 @@ impl Manager {
             (output.as_str(), "")
         };
         let inventory = distinct_panes(records(listing)?);
-        if inventory.len() > MAX_PANES {
-            return Err("agent management supports at most 64 panes per server".into());
-        }
+        bound_inventory(&inventory)?;
         validate_inventory(&inventory)?;
         let identified = identify_foregrounds(&inventory).await;
+        bound_agent_panes(&inventory, &identified)?;
         let mut seen_panes = HashSet::new();
         let mut matches = Vec::new();
         for fields in &inventory {
@@ -1427,6 +1470,27 @@ impl Manager {
             return Err("unknown_target_syntax: ambiguous agent name; use a pane ID".into());
         }
         Ok((agent, recorded.to_owned()))
+    }
+
+    /// Every agent pane's identity for a workspace snapshot, from one listing:
+    /// no screen capture and no writes. It is not bound by `MAX_AGENT_PANES`,
+    /// so a snapshot keeps every reference, and it fails rather than return
+    /// part of a server larger than `MAX_INVENTORY_PANES`. State and binding
+    /// are not read; a caller needs only process, run and the registered
+    /// native session.
+    pub(crate) async fn native_identities(&self) -> Result<Vec<Agent>, String> {
+        let output = self.listing(&["list-panes", "-a", "-F", FORMAT]).await?;
+        let inventory = snapshot_inventory(&output)?;
+        let identified = identify_foregrounds(&inventory).await;
+        let mut agents = Vec::new();
+        for fields in &inventory {
+            let identified = identified.get(&fields[0]).copied();
+            let Some((provider, metadata)) = resolve_pane(fields, identified) else {
+                continue;
+            };
+            agents.push(identity_agent(fields, provider, metadata, identified)?);
+        }
+        Ok(agents)
     }
 
     /// Every agent as a read-only pass sees it (nothing is written), with
@@ -1557,6 +1621,7 @@ impl Manager {
             .map(|fields| fields[0].clone())
             .collect();
         let identified = identify_foregrounds(&inventory).await;
+        bound_agent_panes(&inventory, &identified)?;
         let mut prepared = self
             .capture_cache_misses(&inventory, &identified, target)
             .await?;
@@ -1976,7 +2041,9 @@ impl Manager {
                 .filter(|agent| agent.bridge_watchable())
                 .map(|agent| agent.pane_id.clone()),
         );
+        let location_write = !read_only && self.locations.publish(self, &agents).await;
         let had_secondary = captured_any
+            || location_write
             || (!read_only && (!tracked_groups.is_empty() || !epoch_groups.is_empty()));
         Ok((
             agents,
@@ -2548,6 +2615,7 @@ impl Manager {
     }
 
     /// Create the pane with `run` as its identity and register it.
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &self,
         prepared: PreparedLaunch,
@@ -2555,6 +2623,7 @@ impl Manager {
         ticket: &operations::Ticket,
         session: Option<&str>,
         split: Option<&str>,
+        restore: Option<&RestorePlacement>,
         worktree: Option<(i64, &str)>,
     ) -> Result<Value, String> {
         let PreparedLaunch {
@@ -2568,6 +2637,12 @@ impl Manager {
             worktree: _,
             sandbox,
         } = prepared;
+        if restore.is_some() && !core_path {
+            return Err(
+                "unsupported_action: restoring into a reserved pane requires native core launch"
+                    .into(),
+            );
+        }
         let run = ticket.ticket.as_str();
         let operation_key = ticket.key.as_str();
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -2650,10 +2725,12 @@ impl Manager {
         }
         launch_argv.extend(argv.iter().cloned());
         if core_path {
-            let mode = if split.is_some() { "split" } else { "window" };
-            let target = match split {
-                Some(target) => target.to_owned(),
-                None => match self
+            let (mode, target) = if let Some(restore) = restore {
+                ("pane", restore.pane_id.clone())
+            } else if let Some(target) = split {
+                ("split", target.to_owned())
+            } else {
+                let target = match self
                     .command(&["display-message", "-p", "#{session_id}"])
                     .await
                 {
@@ -2662,9 +2739,10 @@ impl Manager {
                         tokens::remove(&self.native.socket, run);
                         return Err(error);
                     }
-                },
+                };
+                ("window", target)
             };
-            let params = json!({
+            let mut params = json!({
                 "operation": "launch",
                 "operation_key": operation_key,
                 "operation_ticket": run,
@@ -2685,6 +2763,10 @@ impl Manager {
                 "target": target,
                 "worktree": worktree.map(|(id, name)| json!({"id": id, "name": name})),
             });
+            if let Some(restore) = restore {
+                params["restore_slot"] = json!(&restore.restore_slot);
+                params["expected_pty_generation"] = json!(&restore.pty_generation);
+            }
             let socket = self.native.socket.clone();
             let launched = match tokio::task::spawn_blocking(move || {
                 crate::coordinator::action_after_ensure(&socket, params)
@@ -2991,17 +3073,60 @@ impl Manager {
         agent: &Agent,
         origin: Option<&str>,
     ) -> Result<Option<String>, String> {
-        self.native
-            .navigate(
-                &agent.boot,
-                &agent.pane_id,
-                &agent.generation,
-                origin,
-                &self.native.socket,
-            )
-            .await
+        self.focus_from_inner(agent, origin, None).await
+    }
+
+    pub async fn focus_from_guarded(
+        &self,
+        agent: &Agent,
+        origin: Option<&str>,
+        guard: &native_ui::FocusGuard,
+    ) -> Result<Option<String>, String> {
+        guard.check()?;
+        let current = self.get_identity(&agent.pane_id).await?;
+        guard.check()?;
+        if current.run != agent.run {
+            return Err("identity_mismatch: agent run changed before focus".into());
+        }
+        self.focus_from_inner(agent, origin, Some(guard)).await
+    }
+
+    async fn focus_from_inner(
+        &self,
+        agent: &Agent,
+        origin: Option<&str>,
+        guard: Option<&native_ui::FocusGuard>,
+    ) -> Result<Option<String>, String> {
+        let result = match guard {
+            Some(guard) => {
+                self.native
+                    .navigate_guarded(
+                        &agent.boot,
+                        &agent.pane_id,
+                        &agent.generation,
+                        origin,
+                        &self.native.socket,
+                        guard,
+                    )
+                    .await
+            }
+            None => {
+                self.native
+                    .navigate(
+                        &agent.boot,
+                        &agent.pane_id,
+                        &agent.generation,
+                        origin,
+                        &self.native.socket,
+                    )
+                    .await
+            }
+        };
+        result
             .map_err(|error| {
-                if error.contains("identity") || error.contains("stale") {
+                if error == "navigation_cancelled" {
+                    error
+                } else if error.contains("identity") || error.contains("stale") {
                     format!("identity_mismatch: {error}")
                 } else {
                     server_unreachable(error)
@@ -4344,7 +4469,7 @@ fn command_word_os(arg: OsString) -> OsString {
     OsString::from_vec(bytes)
 }
 
-fn valid_boot(boot: &str) -> Result<&str, String> {
+pub(crate) fn valid_boot(boot: &str) -> Result<&str, String> {
     if boot.len() != 36
         || !boot.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
@@ -4562,6 +4687,47 @@ fn records(text: &str) -> Result<Vec<Vec<String>>, String> {
         return Err("truncated native inventory".into());
     }
     Ok(rows)
+}
+
+/// The distinct, validated pane rows of a snapshot listing.
+fn snapshot_inventory(output: &str) -> Result<Vec<Vec<String>>, String> {
+    let inventory = distinct_panes(records(output)?);
+    bound_inventory(&inventory)?;
+    validate_inventory(&inventory)?;
+    Ok(inventory)
+}
+
+/// Refuses a listing of more distinct panes than an inventory reads.
+fn bound_inventory(inventory: &[Vec<String>]) -> Result<(), String> {
+    if inventory.len() > MAX_INVENTORY_PANES {
+        return Err(format!(
+            "too_many_panes: masil reads at most {MAX_INVENTORY_PANES} panes per server"
+        ));
+    }
+    Ok(())
+}
+
+/// Panes of an inventory that are agents: a foreground provider or the
+/// registration of one, as `resolve_pane` decides.
+fn agent_pane_count(
+    inventory: &[Vec<String>],
+    identified: &HashMap<String, &'static providers::Provider>,
+) -> usize {
+    inventory
+        .iter()
+        .filter(|fields| resolve_pane(fields, identified.get(&fields[0]).copied()).is_some())
+        .count()
+}
+
+/// Refuses a server with more agent panes than agent management handles.
+fn bound_agent_panes(
+    inventory: &[Vec<String>],
+    identified: &HashMap<String, &'static providers::Provider>,
+) -> Result<(), String> {
+    if agent_pane_count(inventory, identified) > MAX_AGENT_PANES {
+        return Err(TOO_MANY_AGENTS.into());
+    }
+    Ok(())
 }
 
 /// One row per pane ID: a linked window lists its panes once per session,
@@ -4915,22 +5081,20 @@ async fn identify_foregrounds(
         return identified;
     }
 
-    let mut ttys = Vec::new();
-    for (_, tty, _, _) in &runtime {
-        let tty = tty.trim_start_matches("/dev/");
-        if !ttys.contains(&tty) {
-            ttys.push(tty);
-        }
-    }
-    let tty_argument = ttys.join(",");
-    let tty_names = ps_tty_names(&runtime);
-    let columns = if tty_names.is_some() {
-        "tdev=,pgid=,args="
-    } else {
-        "tty=,pgid=,args="
-    };
-    let batch = if tty_argument.len() <= MAX_PS_TTY_ARGUMENT {
-        native_ui::run_process(
+    for chunk in ps_chunks(runtime) {
+        let tty_argument = chunk
+            .ttys
+            .iter()
+            .map(|tty| tty.trim_start_matches("/dev/"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tty_names = ps_tty_names(&chunk.entries);
+        let columns = if tty_names.is_some() {
+            "tdev=,pgid=,args="
+        } else {
+            "tty=,pgid=,args="
+        };
+        let batch = native_ui::run_process(
             std::ffi::OsStr::new("/bin/ps"),
             [
                 OsString::from("-t"),
@@ -4943,26 +5107,65 @@ async fn identify_foregrounds(
         .await
         .ok()
         .and_then(|result| String::from_utf8(result.stdout).ok())
-        .and_then(|text| parse_ps_inventory(&text, &runtime, tty_names.as_ref()))
-    } else {
-        None
-    };
+        .and_then(|text| parse_ps_inventory(&text, &chunk.entries, tty_names.as_ref()));
 
-    if let Some(batch) = batch {
-        for (pane, tty, _, group) in runtime {
-            if let Some(provider) = batch.get(&(tty.trim_start_matches("/dev/").to_owned(), group))
-            {
-                identified.insert(pane.clone(), *provider);
+        if let Some(batch) = batch {
+            for (pane, tty, _, group) in chunk.entries {
+                if let Some(provider) =
+                    batch.get(&(tty.trim_start_matches("/dev/").to_owned(), group))
+                {
+                    identified.insert(pane.clone(), *provider);
+                }
             }
-        }
-    } else {
-        for (pane, tty, command, group) in runtime {
-            if let Some(provider) = identify_foreground(tty, command, group).await {
-                identified.insert(pane.clone(), provider);
+        } else {
+            for (pane, tty, command, group) in chunk.entries {
+                if let Some(provider) = identify_foreground(tty, command, group).await {
+                    identified.insert(pane.clone(), provider);
+                }
             }
         }
     }
     identified
+}
+
+/// Runtime-foreground panes to identify with one `ps` call, and the ttys that
+/// call names.
+struct PsChunk<'a> {
+    entries: Vec<(&'a String, &'a String, &'a String, i32)>,
+    ttys: Vec<&'a String>,
+}
+
+/// Groups panes so each `ps -t` argument stays within `MAX_PS_TTY_ARGUMENT`.
+/// Panes on one tty share a chunk, so a chunk's listing is complete for each
+/// tty it names. A server small enough for one argument gets one chunk.
+fn ps_chunks<'a>(runtime: Vec<(&'a String, &'a String, &'a String, i32)>) -> Vec<PsChunk<'a>> {
+    let mut chunks: Vec<PsChunk<'a>> = Vec::new();
+    let mut argument_lengths: Vec<usize> = Vec::new();
+    let mut chunk_of: HashMap<&'a str, usize> = HashMap::new();
+    for entry in runtime {
+        if let Some(&index) = chunk_of.get(entry.1.as_str()) {
+            chunks[index].entries.push(entry);
+            continue;
+        }
+        let length = entry.1.trim_start_matches("/dev/").len();
+        let fits = argument_lengths
+            .last()
+            .is_some_and(|used| used + 1 + length <= MAX_PS_TTY_ARGUMENT);
+        if !fits {
+            chunks.push(PsChunk {
+                entries: Vec::new(),
+                ttys: Vec::new(),
+            });
+            argument_lengths.push(length);
+        } else if let Some(used) = argument_lengths.last_mut() {
+            *used += 1 + length;
+        }
+        let index = chunks.len() - 1;
+        chunk_of.insert(entry.1.as_str(), index);
+        chunks[index].ttys.push(entry.1);
+        chunks[index].entries.push(entry);
+    }
+    chunks
 }
 
 // Darwin's symbolic tty formatting resolves each device name separately. Match
@@ -6799,5 +7002,102 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_inventory_tests {
+    use super::*;
+
+    fn rows(count: usize) -> String {
+        let boot = "00000000-0000-0000-0000-000000000001";
+        (0..count)
+            .map(|pane| {
+                format!(
+                    "%{pane}\t@{pane}\tmain\t1\t0\t{boot}\t1\tzsh\t/tmp\ttitle\t/dev/ttys{pane:03}\t\t\t0\t0\t\t\t\t0\t0\n"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inventory_reads_past_the_agent_bound_and_refuses_to_truncate() {
+        let listing = rows(MAX_AGENT_PANES + 1);
+        assert_eq!(
+            Manager::parse_inventory_text(&listing).unwrap().0.len(),
+            MAX_AGENT_PANES + 1
+        );
+        assert_eq!(
+            snapshot_inventory(&listing).unwrap().len(),
+            MAX_AGENT_PANES + 1
+        );
+        assert_eq!(
+            snapshot_inventory(&rows(MAX_INVENTORY_PANES))
+                .unwrap()
+                .len(),
+            MAX_INVENTORY_PANES
+        );
+        let error = snapshot_inventory(&rows(MAX_INVENTORY_PANES + 1)).unwrap_err();
+        assert!(error.starts_with("too_many_panes:"), "{error}");
+        assert!(Manager::parse_inventory_text(&rows(MAX_INVENTORY_PANES + 1)).is_err());
+    }
+
+    #[test]
+    fn agent_bound_counts_agent_panes_only() {
+        let inventory = snapshot_inventory(&rows(MAX_INVENTORY_PANES)).unwrap();
+        let mut identified = HashMap::new();
+        assert!(bound_agent_panes(&inventory, &identified).is_ok());
+        let provider = providers::find("codex").unwrap();
+        for fields in inventory.iter().take(MAX_AGENT_PANES) {
+            identified.insert(fields[0].clone(), provider);
+        }
+        assert_eq!(agent_pane_count(&inventory, &identified), MAX_AGENT_PANES);
+        assert!(bound_agent_panes(&inventory, &identified).is_ok());
+        identified.insert(inventory[MAX_AGENT_PANES][0].clone(), provider);
+        let error = bound_agent_panes(&inventory, &identified).unwrap_err();
+        assert!(error.starts_with("too_many_agents:"), "{error}");
+    }
+
+    #[test]
+    fn snapshot_inventory_counts_a_linked_pane_once() {
+        let mut listing = rows(2);
+        listing.push_str(&rows(1).replace("\tmain\t", "\tother\t"));
+        assert_eq!(snapshot_inventory(&listing).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn ps_chunks_bound_each_argument_and_keep_a_tty_in_one_chunk() {
+        let panes: Vec<String> = (0..1200).map(|n| format!("%{n}")).collect();
+        let ttys: Vec<String> = (0..1200)
+            .map(|n| format!("/dev/ttys{:03}", n % 1000))
+            .collect();
+        let command = "node".to_owned();
+        let runtime = panes
+            .iter()
+            .zip(&ttys)
+            .map(|(pane, tty)| (pane, tty, &command, 7))
+            .collect::<Vec<_>>();
+        let chunks = ps_chunks(runtime);
+        assert!(chunks.len() > 1);
+        let mut owner = HashMap::new();
+        let mut entries = 0;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let argument = chunk
+                .ttys
+                .iter()
+                .map(|tty| tty.trim_start_matches("/dev/"))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert!(argument.len() <= MAX_PS_TTY_ARGUMENT);
+            for (_, tty, _, _) in &chunk.entries {
+                assert_eq!(*owner.entry(tty.as_str()).or_insert(index), index);
+                assert!(chunk.ttys.contains(tty));
+            }
+            entries += chunk.entries.len();
+        }
+        assert_eq!(entries, 1200);
+
+        let small = ps_chunks(vec![(&panes[0], &ttys[0], &command, 7)]);
+        assert_eq!(small.len(), 1);
     }
 }

@@ -74,6 +74,168 @@ enum ReceiptState {
 }
 
 impl Manager {
+    pub(crate) async fn workspace_report_records(&self) -> Result<Vec<Value>, String> {
+        let instance = self
+            .command(&["show-options", "-gqv", super::STORE_OPTION])
+            .await?;
+        super::operations::Store::workspace_report_readonly(&self.native.socket, instance.trim())
+    }
+
+    pub(crate) async fn workspace_recovery_entries(&self) -> Result<Vec<Value>, String> {
+        if super::operation_store_status(&self.native.socket)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.operation_store().await?.workspace_recovery_entries()
+    }
+
+    pub(crate) async fn record_workspace_layout(
+        &self,
+        digest: &str,
+        path: &Path,
+        boot: &str,
+        stage: &str,
+    ) -> Result<(), String> {
+        super::valid_boot(boot)?;
+        if !matches!(stage, "layout_pending" | "layout_partial" | "ready")
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.boot().await? != boot
+        {
+            return Err("invalid workspace layout identity".into());
+        }
+        let mut store = self.operation_store().await?;
+        let (plan, _) = store.restore_plan(
+            &format!("workspace:{digest}"),
+            &path.to_string_lossy(),
+            &[],
+            now_ms(),
+        )?;
+        // A session snapshot has at most 4096 panes, indexed 0..4095.
+        let target = RestoreTarget {
+            index: 4096,
+            stage: stage.into(),
+            boot: Some(boot.into()),
+            attempt: 0,
+            start_key: None,
+            pane_id: None,
+            run: None,
+            detail: None,
+        };
+        store.restore_set(plan, "workspace-layout", &target, now_ms())
+    }
+
+    /// Keep a native slot whose window a layout resume left alone. The row has
+    /// no pane; it keeps the snapshot that holds the native reference and
+    /// lists the slot in the restore report. A row this boot already placed
+    /// is never replaced.
+    pub(crate) async fn record_workspace_refused(
+        &self,
+        digest: &str,
+        path: &Path,
+        index: usize,
+        name: &str,
+        boot: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        super::valid_boot(boot)?;
+        if index >= 4096
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.boot().await? != boot
+        {
+            return Err("invalid workspace refusal identity".into());
+        }
+        let mut store = self.operation_store().await?;
+        let (plan, _) = store.restore_plan(
+            &format!("workspace:{digest}"),
+            &path.to_string_lossy(),
+            &[],
+            now_ms(),
+        )?;
+        let target = RestoreTarget {
+            index,
+            stage: "layout_refused".into(),
+            boot: Some(boot.into()),
+            attempt: 0,
+            start_key: None,
+            pane_id: None,
+            run: None,
+            detail: Some(json!({ "reason": reason }).to_string()),
+        };
+        store.workspace_refuse_set(plan, name, &target, now_ms())
+    }
+
+    /// Immutable session snapshots still needed by incomplete workspace
+    /// restoration. Reading this list does not create a management store.
+    pub(crate) async fn workspace_recovery_snapshots(&self) -> Result<Vec<String>, String> {
+        if super::operation_store_status(&self.native.socket)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.operation_store().await?.workspace_recovery_snapshots()
+    }
+
+    /// Keep a workspace slot in the existing restore journal. The launch key
+    /// itself remains owned by durable start; this row records its placement
+    /// and preserves the immutable snapshot needed for partial recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_workspace_restore(
+        &self,
+        digest: &str,
+        path: &Path,
+        index: usize,
+        name: &str,
+        boot: &str,
+        placement: &super::RestorePlacement,
+        operation_id: &str,
+        outcome: Option<&Value>,
+    ) -> Result<(), String> {
+        placement.validate()?;
+        super::valid_boot(boot)?;
+        if self.boot().await? != boot {
+            return Err(
+                "identity_mismatch: workspace server restarted before placement admission".into(),
+            );
+        }
+        if digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || !super::operations::valid_id(operation_id)
+        {
+            return Err("invalid workspace restore identity".into());
+        }
+        let mut store = self.operation_store().await?;
+        let (plan, _) = store.restore_plan(
+            &format!("workspace:{digest}"),
+            &path.to_string_lossy(),
+            &[],
+            now_ms(),
+        )?;
+        let target = RestoreTarget {
+            index,
+            stage: outcome
+                .and_then(|v| v["stage"].as_str())
+                .unwrap_or("pending")
+                .to_owned(),
+            boot: Some(boot.to_owned()),
+            attempt: 0,
+            start_key: Some(super::operations::key(
+                &format!("boot:{boot}"),
+                "start",
+                operation_id,
+            )),
+            pane_id: Some(placement.pane_id.clone()),
+            run: outcome.and_then(|v| v["run"].as_str()).map(str::to_owned),
+            detail: Some(
+                json!({
+                    "generation": placement.pty_generation,
+                    "restore_slot": placement.restore_slot,
+                    "outcome": outcome,
+                })
+                .to_string(),
+            ),
+        };
+        store.workspace_restore_set(plan, name, &target, outcome.is_some(), now_ms())
+    }
+
     /// Save native identities and resumable provider state. Screens and
     /// process environments are deliberately excluded.
     pub async fn save(&self, path: &Path) -> Result<Value, String> {
@@ -753,6 +915,16 @@ fn saved_agent(agent: &Agent) -> SavedAgent {
 fn original_args(agent: &Agent) -> Option<Vec<String>> {
     let metadata = agent.metadata.as_ref()?;
     Some(metadata.original_args.clone())
+}
+
+impl Agent {
+    /// Launch arguments that Masil originally recorded, excluding native
+    /// resume syntax and environment variables. Discovered agents may lack it.
+    pub(crate) fn original_launch_args(&self) -> Option<&[String]> {
+        self.metadata
+            .as_ref()
+            .map(|metadata| metadata.original_args.as_slice())
+    }
 }
 
 fn same_native_run(agent: &Agent, saved: &SavedAgent) -> bool {

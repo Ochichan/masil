@@ -58,6 +58,36 @@ class Server:
         try:
             self.run('kill-server', check=False)
         finally:
+            # kill-server can return before the resident finishes its final writes.
+            # Do not remove its private data directory while it is still running.
+            sockets = {str(self.socket), str(self.socket.resolve())}
+            deadline = time.monotonic() + 10
+            while True:
+                processes = subprocess.run(
+                    ['ps', '-axww', '-o', 'pid=,comm='], check=True, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
+                helpers = set()
+                for line in processes.stdout.splitlines():
+                    fields = line.strip().split(None, 1)
+                    if len(fields) == 2 and Path(fields[1]).name == 'masil-agent':
+                        helpers.add(fields[0])
+                processes = subprocess.run(
+                    ['ps', '-axww', '-o', 'pid=,args='], check=True, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
+                active = False
+                for line in processes.stdout.splitlines():
+                    fields = line.split()
+                    # ps args are unquoted. The fixture's socket has no spaces;
+                    # executable identity comes from comm, not parsing argv[0].
+                    if fields and fields[0] in helpers and sockets.intersection(fields[1:]):
+                        active = True
+                        break
+                if not active:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError('private server helpers did not exit: '
+                                         + str(self.socket))
+                time.sleep(.05)
             self.temp.cleanup()
 
 
@@ -95,6 +125,23 @@ def attached(server):
 class BasicContracts(unittest.TestCase):
     """Public core contracts that do not need the upstream comparison build."""
 
+    def test_cleanup_waits_for_private_helper_final_write(self):
+        server = Server(MASIL)
+        with server:
+            helper_dir = server.path / "helper's path"
+            helper_dir.mkdir()
+            executable = helper_dir / 'masil-agent'
+            executable.symlink_to(sys.executable)
+            helper = subprocess.Popen(
+                [str(executable), '-c',
+                 'import pathlib,sys,time; time.sleep(.3); '
+                 'pathlib.Path(sys.argv[1]).with_name("final-write").write_text("done")',
+                 str(server.socket.resolve())],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self.addCleanup(helper.communicate, timeout=3)
+        self.assertEqual(helper.wait(timeout=3), 0)
+        self.assertFalse(server.path.exists())
+
     def test_empty_hook_counts_and_configured_hook_formats(self):
         with Server(MASIL) as server:
             server.run('set-window-option', 'automatic-rename', 'off')
@@ -124,6 +171,41 @@ class BasicContracts(unittest.TestCase):
                 os.write(master, b'\x02d')
                 child.wait(timeout=3)
             self.assertEqual(len(server.text('list-windows').splitlines()), 2)
+
+    def test_reserved_session_starts_without_a_process_and_rejects_commands(self):
+        with Server(MASIL) as server:
+            self.assertEqual(server.text('show-options', '-gqv',
+                                         '@masil-workspace-config-ready'), '')
+            pane = server.text('new-session', '-dR', '-s', 'reserved', '-P',
+                               '-F', '#{pane_id}').strip()
+            self.assertEqual(server.text('display-message', '-p', '-t', pane,
+                                         '#{pane_pid}').strip(), '')
+            refused = server.run('new-session', '-dR', '-s', 'refused',
+                                 '/bin/sh', check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertNotIn('refused', server.text('list-sessions', '-F', '#{session_name}'))
+
+    def test_restore_binding_is_set_as_the_pane_is_created(self):
+        with Server(MASIL) as server:
+            created = [
+                server.text('new-session', '-dR', '-s', 'bound', '-U', 'workspace.ab.0',
+                            '-P', '-F', '#{pane_id}').strip(),
+                server.text('new-window', '-dE', '-t', 'bound:5', '-U', 'workspace.ab.1',
+                            '-P', '-F', '#{pane_id}').strip(),
+                server.text('new-pane', '-dE', '-t', 'bound:5', '-U', 'workspace.ab.2',
+                            '-P', '-F', '#{pane_id}').strip(),
+            ]
+            self.assertEqual([server.text('show-options', '-pqv', '-t', pane,
+                                          '@masil-restore-binding').strip() for pane in created],
+                             ['workspace.ab.0', 'workspace.ab.1', 'workspace.ab.2'])
+            before = server.text('list-panes', '-a', '-F', '#{pane_id}')
+            for command in (['new-pane', '-d', '-t', 'bound:5', '-U', 'bad tag'],
+                            ['new-window', '-d', '-t', 'bound:', '-U', ''],
+                            ['new-window', '-d', '-t', 'bound:', '-U', 'x' * 129],
+                            ['split-window', '-d', '-t', 'bound:5', '-U', 'workspace.ab.3']):
+                refused = server.run(*command, check=False)
+                self.assertNotEqual(refused.returncode, 0, command)
+            self.assertEqual(server.text('list-panes', '-a', '-F', '#{pane_id}'), before)
 
     def test_control_mode_round_trip(self):
         with Server(MASIL) as server:
@@ -182,7 +264,8 @@ class Compatibility(unittest.TestCase):
             extension = ('[-bdefGhIklPvWZ]', '[-bdefhIklPvWZ]')
             for query in queries:
                 with self.subTest(query=query):
-                    self.assertEqual(base.text(*query), masil.text(*query).replace(*extension))
+                    self.assertEqual(base.text(*query), masil.text(*query).replace(*extension)
+                                     .replace('[-AdDEPRX]', '[-AdDEPX]'))
             self.assertEqual(len(masil.text('list-commands').splitlines()), 92)
             self.assertEqual(masil.text('show-options', '-gv', 'prefix').strip(), 'C-b')
 

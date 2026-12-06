@@ -483,6 +483,7 @@ mod tests {
             "ui",
             "sidebar",
             "focus",
+            "locate",
             "receive",
             "put",
         ];

@@ -65,6 +65,7 @@ cmd_kill_pane_exec(struct cmd *self, struct cmdq_item *item)
 		cmdq_error(item, "no active pane to kill");
 		return (CMD_RETURN_ERROR);
 	}
+	masil_workspace_closed("pane", wp->id);
 	server_kill_pane(wp);
 	return (CMD_RETURN_NORMAL);
 }
@@ -84,6 +85,7 @@ cmd_kill_pane_all(struct cmdq_item *item, const char *filter)
 			continue;
 		if (!cmd_kill_pane_filter(item, s, wl, loopwp, filter))
 			continue;
+		masil_workspace_closed("pane", loopwp->id);
 		server_client_remove_pane(loopwp);
 		layout_close_pane(loopwp);
 		window_remove_pane(wl->window, loopwp);

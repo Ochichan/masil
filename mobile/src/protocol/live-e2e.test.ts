@@ -591,7 +591,6 @@ describe.skipIf(!pairUri)("live cross-language E2EE remote stack", () => {
           server_socket: serverSocket,
           target: agyName,
           text: "/status",
-          force_keys: true,
         });
         expect(slashRes.delivered).toBe(true);
 

@@ -1,74 +1,77 @@
-//! The agent desk's state for one terminal client (D1, RL-12): its filter
-//! tab, selected agent and list scroll, kept in the server's operation store
-//! under the client's terminal profile, and the client's own saved list view.
-//! A desk that cannot tell its client apart (several clients attached, or a
-//! terminal without a stable identity) shows the server's view and writes
-//! nothing. The compact sidebar keeps nothing either: a sidebar in each
-//! window would share the full desk's row.
-
+//! Per-profile desk presentation with revision-fenced writes. An unavailable
+//! profile keeps memory only; corrupt stored state is never replaced by defaults.
 use super::model::{App, Filter, Language};
-use crate::managed::Manager;
+use crate::managed::{
+    Manager,
+    desk_state::{Density, DeskFilter, DeskState},
+};
 use crossterm::event::{Event, KeyEventKind, MouseEventKind};
 use futures_util::FutureExt;
-use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-/// Selection and scroll are written once they have not changed this long.
 const SETTLE: Duration = Duration::from_secs(2);
-/// After a failed write, the next one waits this long.
 const RETRY: Duration = Duration::from_secs(10);
 const MAX_SELECTED: usize = 256;
 const MAX_SCROLL: usize = 100_000;
 
-/// What the desk keeps for a client.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct UiState {
     filter: Filter,
     selected: Option<String>,
     scroll: usize,
+    scroll_anchor: Option<String>,
+    density: Density,
 }
 
 impl UiState {
-    /// What a client row holds; anything missing or unknown is the default.
-    fn parse(text: &str) -> Self {
-        let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-        let filter = match value["filter"].as_str() {
-            Some("attention") => Filter::Attention,
-            Some("working") => Filter::Working,
-            Some("unavailable") => Filter::Unavailable,
-            _ => Filter::All,
-        };
-        let selected = value["selected"]
-            .as_str()
-            .filter(|id| valid_selection(id))
-            .map(str::to_owned);
-        let scroll = value["scroll"]
-            .as_u64()
-            .map_or(0, |scroll| scroll.min(MAX_SCROLL as u64) as usize);
+    fn from_stored(state: &DeskState) -> Self {
         Self {
-            filter,
-            selected,
-            scroll,
+            filter: match state.filter {
+                DeskFilter::All => Filter::All,
+                DeskFilter::Attention => Filter::Attention,
+                DeskFilter::Working => Filter::Working,
+                DeskFilter::Unavailable => Filter::Unavailable,
+            },
+            selected: state.selected.clone(),
+            scroll: state.scroll,
+            scroll_anchor: state.scroll_anchor.clone(),
+            density: state.density,
         }
     }
 
-    fn encode(&self) -> String {
-        let filter = match self.filter {
-            Filter::All => "all",
-            Filter::Attention => "attention",
-            Filter::Working => "working",
-            Filter::Unavailable => "unavailable",
-        };
-        json!({"filter": filter, "selected": self.selected, "scroll": self.scroll}).to_string()
+    fn persisted(&self, revision: u64) -> DeskState {
+        DeskState {
+            version: 1,
+            revision,
+            filter: match self.filter {
+                Filter::All => DeskFilter::All,
+                Filter::Attention => DeskFilter::Attention,
+                Filter::Working => DeskFilter::Working,
+                Filter::Unavailable => DeskFilter::Unavailable,
+            },
+            selected: self.selected.clone(),
+            scroll: self.scroll,
+            scroll_anchor: self.scroll_anchor.clone(),
+            density: self.density,
+        }
     }
 
     fn of(app: &App) -> Self {
         Self {
             filter: app.filter,
-            selected: app.selected_id.clone().filter(|id| valid_selection(id)),
+            selected: app
+                .selected_id
+                .clone()
+                .or_else(|| app.latent_selected_id.clone())
+                .filter(|id| valid_selection(id)),
             scroll: app.list_scroll.min(MAX_SCROLL),
+            scroll_anchor: app
+                .visual_rows()
+                .get(app.list_scroll)
+                .map(|row| app.list_row_key(row)),
+            density: app.density,
         }
     }
 }
@@ -85,39 +88,62 @@ fn text(language: Language, english: &str, korean: &str) -> String {
     .to_owned()
 }
 
+#[derive(Debug)]
+enum WriteOutcome {
+    Saved(u64),
+    Conflict(Result<DeskState, String>),
+    Corrupt(String),
+}
+
+fn write_state(
+    socket: &Path,
+    profile: &str,
+    revision: u64,
+    state: &UiState,
+) -> Result<WriteOutcome, String> {
+    let next = revision.checked_add(1).ok_or("desk revision overflow")?;
+    match crate::managed::save_desk_state(socket, profile, revision, &state.persisted(next)) {
+        Ok(()) => Ok(WriteOutcome::Saved(next)),
+        Err(error) if error.starts_with("revision_mismatch:") => Ok(WriteOutcome::Conflict(
+            crate::managed::load_desk_state(socket, profile),
+        )),
+        Err(error)
+            if error.starts_with("desk_state_corrupt:")
+                || error.starts_with("invalid client UI state:") =>
+        {
+            Ok(WriteOutcome::Corrupt(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) struct ClientView {
     socket: PathBuf,
-    /// None: this desk keeps nothing.
     profile: Option<String>,
-    /// What the store holds (as loaded, or as last written).
     stored: UiState,
-    /// The selection and scroll to put back once the first rows arrive.
-    /// Any input from the user before that drops it: their choice wins.
+    revision: u64,
     restore: Option<UiState>,
-    /// The scroll to put back once the rows with the restored selection are
-    /// shown.
     restored: Option<UiState>,
-    /// Shown when the desk opens, and again once the first rows replace
-    /// the toast the opening showed.
     notice: Option<String>,
-    /// The state last seen.
     seen: UiState,
-    /// Whether the user gave input since the last turn of the desk loop. A
-    /// change of state in a turn with input is the user's; any other change
-    /// (an agent that is gone, a list that grew) is the desk's own and is
-    /// not written.
     touched: bool,
-    /// When the user's last change was made, while it is not written yet.
     changed_at: Option<Instant>,
-    writing: Option<(UiState, JoinHandle<Result<(), String>>)>,
+    writing: Option<(UiState, JoinHandle<Result<WriteOutcome, String>>)>,
     retry_at: Option<Instant>,
     warned: bool,
+    write_disabled: Option<String>,
+    conflict_blocked: bool,
+    needs_reload: bool,
+    reloading: Option<JoinHandle<Result<DeskState, String>>>,
+    last_error: Option<String>,
 }
 
 impl ClientView {
-    /// Finds the desk's client and what is kept for it. Returns the state,
-    /// the client's own saved list view for the fleet (None: the server's),
-    /// and a notice for the footer when nothing is kept.
+    /// Bound once; sibling features must not discover another client later.
+    pub(super) fn persistence_profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
     pub(super) async fn open(
         manager: &Manager,
         language: Language,
@@ -127,6 +153,7 @@ impl ClientView {
             socket: manager.native.socket.clone(),
             profile: None,
             stored: UiState::default(),
+            revision: 0,
             restore: None,
             restored: None,
             notice: None,
@@ -136,6 +163,11 @@ impl ClientView {
             writing: None,
             retry_at: None,
             warned: false,
+            write_disabled: None,
+            conflict_blocked: false,
+            needs_reload: false,
+            reloading: None,
+            last_error: None,
         };
         if compact {
             return (state, None, None);
@@ -156,7 +188,7 @@ impl ClientView {
                         "붙은 client가 없어 보기를 저장하지 않습니다",
                     )
                 } else {
-                    let error = crate::managed::failure::human(&error).to_owned();
+                    let error = crate::managed::failure::human(&error);
                     text(
                         language,
                         &format!("The desk view is not kept: {error}"),
@@ -176,7 +208,7 @@ impl ClientView {
             state.notice = Some(notice.clone());
             return (state, None, Some(notice));
         };
-        let (view, notice) = match client.check() {
+        let (view, mut notice) = match client.check() {
             Ok(()) => (client.view_text().map(str::to_owned), None),
             Err(_) => (
                 None,
@@ -188,54 +220,59 @@ impl ClientView {
             ),
         };
         state.profile = Some(profile);
+        match client
+            .ui()
+            .map(DeskState::parse_ui)
+            .unwrap_or_else(|| Ok(DeskState::default()))
+        {
+            Ok(saved) => {
+                state.revision = saved.revision;
+                state.stored = UiState::from_stored(&saved);
+                state.seen = state.stored.clone();
+                state.restore = Some(state.stored.clone());
+            }
+            Err(error) => {
+                state.write_disabled = Some(error);
+                notice = Some(text(
+                    language,
+                    "Saved desk state is damaged; this desk will not replace it",
+                    "저장된 화면 상태가 손상되어 덮어쓰지 않습니다",
+                ));
+            }
+        }
         state.notice.clone_from(&notice);
-        state.stored = client.ui().map(UiState::parse).unwrap_or_default();
-        state.seen = state.stored.clone();
-        state.restore = Some(state.stored.clone());
         (state, view, notice)
     }
 
-    /// Puts back the filter tab before anything is drawn.
     pub(super) fn restore_filter(&self, app: &mut App) {
         if let Some(restore) = &self.restore {
             app.filter = restore.filter;
+            app.density = restore.density;
             app.filter_focus = Filter::ALL
                 .iter()
                 .position(|filter| *filter == restore.filter)
                 .unwrap_or_default();
         }
+        self.update_status(app);
     }
 
-    /// Notes input from the user, before the desk handles it. What the
-    /// input changes is measured from the state now, so nothing the desk
-    /// changed before it (a fallback selection, a scroll the last draw
-    /// moved) counts as the user's. Before the saved selection is put back,
-    /// input drops it, so a restore that waits for an endpoint never
-    /// overrides what the user chose meanwhile.
     pub(super) fn input(&mut self, app: &App, event: &Event) {
         let by_user = match event {
             Event::Key(key) => key.kind != KeyEventKind::Release,
             Event::Paste(_) => true,
-            // A click acts on its release, and a drag may come as moves.
             Event::Mouse(mouse) => mouse.kind != MouseEventKind::Moved || app.drag.is_some(),
             _ => false,
         };
         if by_user {
-            // A turn whose input was not noted yet keeps its starting point.
             if !self.touched {
                 self.seen = UiState::of(app);
             }
             self.touched = true;
             self.restore = None;
+            self.restored = None;
         }
     }
 
-    /// Puts back the saved selection before a snapshot is applied, so the
-    /// desk's guards and epoch see the restored agent. It waits for this
-    /// server's rows (`local_ready`); while an endpoint is still
-    /// `connecting`, an endpoint agent not listed yet waits for it. An agent
-    /// that is gone leaves the desk's own choice. `listed` tells whether an
-    /// agent id is in the new list.
     pub(super) fn restore_selection(
         &mut self,
         app: &mut App,
@@ -250,17 +287,23 @@ impl ClientView {
             return;
         };
         match restore.selected.as_deref() {
-            Some(id) if listed(id) => app.selected_id = Some(id.to_owned()),
+            Some(id) if listed(id) => app.restore_agent_selection(id),
             Some(id) if connecting && !id.starts_with("local::") => return,
             _ => {}
         }
         self.restored = self.restore.take();
     }
 
-    /// After a snapshot is applied: puts back the scroll of a restore, and
-    /// shows the opening notice again once this server's rows replaced the
-    /// toast the opening showed.
-    pub(super) fn rows_shown(&mut self, app: &mut App, local_ready: bool) {
+    /// Called after current observations AND groups have been projected. A
+    /// missing anchor during incomplete discovery stays pending until input.
+    pub(super) fn rows_shown(
+        &mut self,
+        app: &mut App,
+        local_ready: bool,
+        catalog_settled: bool,
+        anchor_absence_confirmed: bool,
+        connecting: bool,
+    ) {
         if !local_ready {
             return;
         }
@@ -269,71 +312,107 @@ impl ClientView {
         {
             app.notify(notice);
         }
-        let Some(restored) = self.restored.take() else {
+        if !catalog_settled {
+            return;
+        }
+        let Some(restored) = &self.restored else {
             return;
         };
-        app.list_scroll = restored.scroll;
-        app.reveal_selection();
-        app.dirty = true;
+        let scroll = match restored.scroll_anchor.as_deref() {
+            Some(anchor) => {
+                match app
+                    .visual_rows()
+                    .iter()
+                    .position(|row| app.list_row_key(row) == anchor)
+                {
+                    Some(index) => index,
+                    None if !anchor_absence_confirmed
+                        || (connecting && anchor.starts_with("agent:")) =>
+                    {
+                        return;
+                    }
+                    None => restored.scroll,
+                }
+            }
+            None => restored.scroll,
+        };
+        self.restored = None;
+        app.restore_scroll(scroll);
         self.seen = UiState::of(app);
         self.touched = false;
         self.changed_at = None;
     }
 
-    /// Writes the state when it is due: a new filter tab at once, a new
-    /// selection or scroll once it has settled. Called after every turn of
-    /// the desk loop, which turns at least once a second.
-    pub(super) fn tick(&mut self, app: &mut App, now: Instant) {
-        if self.profile.is_none() {
-            return;
-        }
-        // Every turn, so a turn that writes nothing still settles what it saw.
-        self.note(&UiState::of(app), now);
-        if self.restore.is_some() {
-            return;
-        }
-        if let Some((written, mut handle)) = self.writing.take() {
-            if !handle.is_finished() {
-                self.writing = Some((written, handle));
-                return;
-            }
-            // A finished task can still poll as pending when the runtime's
-            // budget for this turn is spent; keep it for the next turn.
-            match (&mut handle).now_or_never() {
-                Some(Ok(Ok(()))) => self.stored = written,
-                Some(Ok(Err(error))) => self.failed(app, &error, now),
-                Some(Err(error)) => self.failed(app, &error.to_string(), now),
-                None => {
-                    self.writing = Some((written, handle));
-                    return;
-                }
-            }
-        }
-        if let Some(due) = self.due(UiState::of(app), now) {
-            let socket = self.socket.clone();
-            let profile = self.profile.clone().unwrap_or_default();
-            let encoded = due.encode();
-            let handle = tokio::task::spawn_blocking(move || {
-                crate::managed::save_client_ui(&socket, &profile, &encoded)
-            });
-            self.writing = Some((due, handle));
-        }
+    pub(super) fn pending_anchor(&self) -> Option<&str> {
+        self.restored.as_ref()?.scroll_anchor.as_deref()
     }
 
-    /// Ends a turn: a change made in a turn with input from the user is
-    /// theirs; any other change is the desk's own and only becomes the
-    /// state the next input is measured from.
+    pub(super) fn tick(&mut self, app: &mut App, now: Instant) {
+        self.note(&UiState::of(app), now);
+        if self.profile.is_some() && self.restore.is_none() && self.restored.is_none() {
+            if let Some((written, mut handle)) = self.writing.take() {
+                if !handle.is_finished() {
+                    self.writing = Some((written, handle));
+                } else {
+                    let completed = (&mut handle).now_or_never();
+                    match completed {
+                        Some(result) => {
+                            if let Some(error) = self.complete(
+                                written,
+                                result
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|result| result),
+                                now,
+                            ) && !self.warned
+                            {
+                                self.warned = true;
+                                app.notify(text(
+                                    app.language,
+                                    &format!("Could not keep the desk view: {error}"),
+                                    &format!("보기를 저장하지 못했습니다: {error}"),
+                                ));
+                            }
+                        }
+                        None => self.writing = Some((written, handle)),
+                    }
+                }
+            }
+            self.reload_if_due(now);
+            if self.writing.is_none()
+                && let Some(due) = self.due(UiState::of(app), now)
+            {
+                let socket = self.socket.clone();
+                let profile = self.profile.clone().unwrap();
+                let revision = self.revision;
+                let saved = due.clone();
+                self.writing = Some((
+                    due,
+                    tokio::task::spawn_blocking(move || {
+                        write_state(&socket, &profile, revision, &saved)
+                    }),
+                ));
+            }
+        }
+        self.update_status(app);
+    }
+
     fn note(&mut self, current: &UiState, now: Instant) {
         if std::mem::take(&mut self.touched) && current != &self.seen {
             self.changed_at = Some(now);
+            if self.conflict_blocked {
+                self.conflict_blocked = false;
+                self.last_error = None;
+                self.retry_at = None;
+                self.warned = false;
+            }
         }
         self.seen = current.clone();
     }
 
-    /// The state to write now, if any: the user's change, a new filter tab
-    /// at once, a new selection or scroll once it has settled. Called with
-    /// no write in flight.
     fn due(&mut self, current: UiState, now: Instant) -> Option<UiState> {
+        if self.conflict_blocked || self.needs_reload || self.write_disabled.is_some() {
+            return None;
+        }
         let changed_at = self.changed_at?;
         if current == self.stored {
             self.changed_at = None;
@@ -342,56 +421,254 @@ impl ClientView {
         if self.retry_at.is_some_and(|at| now < at) {
             return None;
         }
-        let settled = now.duration_since(changed_at) >= SETTLE;
-        if current.filter != self.stored.filter || settled {
+        if current.filter != self.stored.filter
+            || current.density != self.stored.density
+            || now.duration_since(changed_at) >= SETTLE
+        {
             self.changed_at = None;
-            return Some(current);
-        }
-        None
-    }
-
-    fn failed(&mut self, app: &mut App, error: &str, now: Instant) {
-        self.retry_at = Some(now + RETRY);
-        // The user's change is still unsaved; it is written again once the
-        // retry wait is over.
-        self.changed_at = Some(now);
-        if !self.warned {
-            self.warned = true;
-            let error = crate::managed::failure::human(error).to_owned();
-            app.notify(text(
-                app.language,
-                &format!("Could not keep the desk view: {error}"),
-                &format!("보기를 저장하지 못했습니다: {error}"),
-            ));
+            Some(current)
+        } else {
+            None
         }
     }
 
-    /// The last write, when the desk closes with a state the store lacks.
-    pub(super) async fn finish(&mut self, app: &App) {
-        if let Some((written, handle)) = self.writing.take() {
-            match handle.await {
-                Ok(Ok(())) => self.stored = written,
-                // The change it carried is still unsaved.
-                _ => self.changed_at = Some(Instant::now()),
+    fn complete(
+        &mut self,
+        written: UiState,
+        result: Result<WriteOutcome, String>,
+        now: Instant,
+    ) -> Option<String> {
+        match result {
+            Ok(WriteOutcome::Saved(revision)) => {
+                self.stored = written;
+                self.revision = revision;
+                self.last_error = None;
+                self.retry_at = None;
+                self.warned = false;
+                None
+            }
+            Ok(WriteOutcome::Conflict(latest)) => {
+                self.conflict_blocked = true;
+                self.changed_at = None;
+                let error = match latest {
+                    Ok(latest) => {
+                        self.revision = latest.revision;
+                        // Only the comparison baseline changes. Never apply
+                        // another desk's presentation to this live App.
+                        self.stored = UiState::from_stored(&latest);
+                        self.needs_reload = false;
+                        "The view changed in another desk; change this view again to save"
+                            .to_owned()
+                    }
+                    Err(error) => {
+                        self.complete_reload(Err(error.clone()), now);
+                        format!("The view changed and could not be reloaded: {error}")
+                    }
+                };
+                self.last_error = Some(error.clone());
+                Some(error)
+            }
+            Ok(WriteOutcome::Corrupt(error)) => {
+                self.write_disabled = Some(error.clone());
+                self.last_error = Some(error.clone());
+                self.changed_at = None;
+                Some(error)
+            }
+            Err(error) => {
+                self.retry_at = Some(now + RETRY);
+                self.changed_at = Some(now);
+                self.last_error = Some(error.clone());
+                Some(error)
             }
         }
-        let Some(profile) = self.profile.clone() else {
-            return;
-        };
-        if self.restore.is_some() {
-            return;
+    }
+
+    fn complete_reload(&mut self, result: Result<DeskState, String>, now: Instant) {
+        match result {
+            Ok(latest) => {
+                self.revision = latest.revision;
+                self.stored = UiState::from_stored(&latest);
+                self.needs_reload = false;
+                self.retry_at = None;
+                if !self.conflict_blocked {
+                    self.last_error = None;
+                    self.warned = false;
+                }
+            }
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                if error.starts_with("desk_state_corrupt:")
+                    || error.starts_with("invalid client UI state:")
+                {
+                    self.write_disabled = Some(error);
+                    self.needs_reload = false;
+                } else {
+                    self.needs_reload = true;
+                    self.retry_at = Some(now + RETRY);
+                }
+            }
         }
+    }
+
+    /// Conflict recovery only reads. It cannot release the user-change barrier.
+    fn reload_if_due(&mut self, now: Instant) {
+        if let Some(mut handle) = self.reloading.take() {
+            if handle.is_finished() {
+                match (&mut handle).now_or_never() {
+                    Some(result) => self.complete_reload(
+                        result
+                            .map_err(|error| error.to_string())
+                            .and_then(|result| result),
+                        now,
+                    ),
+                    None => self.reloading = Some(handle),
+                }
+            } else {
+                self.reloading = Some(handle);
+            }
+        }
+        if self.needs_reload
+            && self.reloading.is_none()
+            && self.write_disabled.is_none()
+            && self.retry_at.is_none_or(|at| now >= at)
+            && let Some(profile) = self.profile.clone()
+        {
+            let socket = self.socket.clone();
+            self.reloading = Some(tokio::task::spawn_blocking(move || {
+                crate::managed::load_desk_state(&socket, &profile)
+            }));
+        }
+    }
+
+    fn update_status(&self, app: &mut App) {
+        let (status, warning) = if self.write_disabled.is_some() {
+            (
+                text(
+                    app.language,
+                    "View: saving unavailable",
+                    "보기: 저장할 수 없음",
+                ),
+                true,
+            )
+        } else if self.conflict_blocked {
+            (
+                text(
+                    app.language,
+                    "View: changed in another desk",
+                    "보기: 다른 창에서 변경됨",
+                ),
+                true,
+            )
+        } else if self.last_error.is_some() {
+            (
+                text(app.language, "View: save failed", "보기: 저장 실패"),
+                true,
+            )
+        } else if let Some(profile) = &self.profile {
+            if self.changed_at.is_some() || self.writing.is_some() {
+                (
+                    text(app.language, "View: unsaved changes", "보기: 저장 중"),
+                    false,
+                )
+            } else {
+                let short = &profile[..profile.len().min(8)];
+                (
+                    text(
+                        app.language,
+                        &format!("View: terminal {short}"),
+                        &format!("보기: 터미널 {short}"),
+                    ),
+                    false,
+                )
+            }
+        } else {
+            (
+                text(
+                    app.language,
+                    "View: this desk only",
+                    "보기: 이 창에서만 유지",
+                ),
+                false,
+            )
+        };
+        let status = Some((status, warning));
+        if app.persistence_status != status {
+            app.persistence_status = status;
+            app.dirty = true;
+        }
+    }
+
+    /// Quitting never clears the conflict barrier. An in-flight conflict must
+    /// also be observed before considering one final write of a newer state.
+    pub(super) async fn finish(&mut self, app: &App) -> Result<(), String> {
+        self.finish_until(app, tokio::time::Instant::now() + Duration::from_secs(3))
+            .await
+    }
+
+    async fn finish_until(
+        &mut self,
+        app: &App,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
         let current = UiState::of(app);
         self.note(&current, Instant::now());
-        if self.changed_at.is_none() || current == self.stored {
-            return;
+        if let Some((written, mut handle)) = self.writing.take() {
+            let result = match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(result) => result
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result),
+                Err(_) => {
+                    // A started blocking write cannot be cancelled. Report an
+                    // unconfirmed outcome and never submit another write.
+                    handle.abort();
+                    return Err("Could not confirm the desk save before closing".into());
+                }
+            };
+            self.complete(written, result, Instant::now());
+        }
+        let Some(profile) = self.profile.clone() else {
+            return Ok(());
+        };
+        if self.conflict_blocked || self.needs_reload {
+            return Err(self.last_error.clone().unwrap_or_else(|| {
+                "Desk view changed elsewhere; local changes were not saved".into()
+            }));
+        }
+        if let Some(error) = &self.write_disabled {
+            return if self.changed_at.is_some() || self.last_error.is_some() {
+                Err(error.clone())
+            } else {
+                Ok(())
+            };
+        }
+        if self.restore.is_some()
+            || self.restored.is_some()
+            || self.changed_at.is_none()
+            || current == self.stored
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Desk save deadline expired; local changes were not saved".into());
         }
         let socket = self.socket.clone();
-        let encoded = current.encode();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::managed::save_client_ui(&socket, &profile, &encoded)
-        })
-        .await;
+        let revision = self.revision;
+        let written = current.clone();
+        let mut handle =
+            tokio::task::spawn_blocking(move || write_state(&socket, &profile, revision, &current));
+        let result = match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(result) => result
+                .map_err(|error| error.to_string())
+                .and_then(|result| result),
+            Err(_) => {
+                handle.abort();
+                return Err("Could not confirm the desk save before closing".into());
+            }
+        };
+        match self.complete(written, result, Instant::now()) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -399,11 +676,26 @@ impl ClientView {
 mod tests {
     use super::*;
 
+    #[test]
+    fn restored_scroll_waits_for_populated_viewport_measurement() {
+        let mut view = view();
+        view.restored = Some(state(Filter::Attention, Some("second"), 0));
+        let mut app = App::new(false, Language::English, super::super::model::Theme::Dark);
+        app.list_page = 1; // Empty frame before the first agent snapshot.
+        app.list_scroll = 1;
+        view.rows_shown(&mut app, true, true, true, false);
+        assert_eq!(app.list_scroll, 0);
+        assert_eq!(app.pending_scroll_restore, Some(0));
+        assert!(!app.selection_needs_reveal);
+    }
+
     fn state(filter: Filter, selected: Option<&str>, scroll: usize) -> UiState {
         UiState {
             filter,
             selected: selected.map(str::to_owned),
             scroll,
+            scroll_anchor: None,
+            density: Density::Auto,
         }
     }
 
@@ -412,6 +704,7 @@ mod tests {
             socket: PathBuf::new(),
             profile: Some("0123456789abcdef".into()),
             stored: UiState::default(),
+            revision: 0,
             restore: None,
             restored: None,
             notice: None,
@@ -421,6 +714,11 @@ mod tests {
             writing: None,
             retry_at: None,
             warned: false,
+            write_disabled: None,
+            conflict_blocked: false,
+            needs_reload: false,
+            reloading: None,
+            last_error: None,
         }
     }
 
@@ -442,15 +740,18 @@ mod tests {
     }
 
     #[test]
-    fn a_row_is_read_leniently_and_written_back_the_same() {
-        let kept = state(Filter::Working, Some("%3"), 7);
-        assert_eq!(UiState::parse(&kept.encode()), kept);
-        assert_eq!(UiState::parse("not json"), UiState::default());
-        assert_eq!(
-            UiState::parse(r#"{"filter":"later","selected":"a\nb","scroll":-1}"#),
-            UiState::default()
+    fn visual_state_roundtrips_density_and_anchor_without_revision_affecting_equality() {
+        let mut kept = state(Filter::Working, Some("%3"), 7);
+        kept.density = Density::Comfortable;
+        kept.scroll_anchor = Some("agent:%8".into());
+        let encoded = serde_json::json!({"desk_state": kept.persisted(4).encode()}).to_string();
+        let stored = DeskState::parse_ui(&encoded).unwrap();
+        assert_eq!(stored.revision, 4);
+        assert_eq!(UiState::from_stored(&stored), kept);
+        assert!(DeskState::parse_ui("not json").is_err());
+        assert!(
+            DeskState::parse_ui(r#"{"filter":"later","selected":"a\nb","scroll":-1}"#).is_err()
         );
-        assert_eq!(UiState::parse(r#"{"scroll":999999999}"#).scroll, MAX_SCROLL);
     }
 
     #[test]
@@ -575,7 +876,7 @@ mod tests {
         let written = state(Filter::Attention, None, 0);
         let handle = tokio::task::spawn_blocking(move || {
             held.recv().ok();
-            Ok(())
+            Ok(WriteOutcome::Saved(1))
         });
         view.writing = Some((written.clone(), handle));
         app.filter = Filter::Attention;
@@ -626,5 +927,264 @@ mod tests {
         let filtered = state(Filter::Working, None, 0);
         assert_eq!(view.turn(filtered.clone(), start), None);
         assert_eq!(view.turn(filtered.clone(), start + RETRY), Some(filtered));
+    }
+    #[test]
+    fn density_changes_save_immediately_and_corruption_disables_writes() {
+        let mut view = view();
+        let now = Instant::now();
+        let dense = UiState {
+            density: Density::Dense,
+            ..UiState::default()
+        };
+        view.touched = true;
+        assert_eq!(view.turn(dense.clone(), now), Some(dense.clone()));
+        view.complete(
+            dense.clone(),
+            Ok(WriteOutcome::Corrupt(
+                "desk_state_corrupt: future version".into(),
+            )),
+            now,
+        );
+        view.touched = true;
+        assert!(view.turn(dense, now + RETRY).is_none());
+        assert!(view.write_disabled.is_some());
+    }
+
+    #[test]
+    fn conflict_preserves_live_view_and_only_a_new_state_change_releases_the_barrier() {
+        let mut view = view();
+        let mut app = app();
+        app.selected_id = Some("local::chosen".into());
+        let now = Instant::now();
+        let current = UiState::of(&app);
+        view.seen = current.clone();
+        view.complete(
+            current,
+            Ok(WriteOutcome::Conflict(Ok(DeskState {
+                revision: 7,
+                filter: DeskFilter::Working,
+                ..DeskState::default()
+            }))),
+            now,
+        );
+        view.update_status(&mut app);
+        assert_eq!(app.selected_id.as_deref(), Some("local::chosen"));
+        assert_eq!(view.revision, 7);
+        assert!(view.conflict_blocked);
+        view.input(&app, &key('q'));
+        assert!(view.turn(UiState::of(&app), now + RETRY).is_none());
+        assert!(view.conflict_blocked);
+        view.input(&app, &key('2'));
+        app.filter = Filter::Attention;
+        assert!(view.turn(UiState::of(&app), now + RETRY).is_some());
+        assert!(!view.conflict_blocked);
+        assert_eq!(view.revision, 7);
+    }
+
+    #[tokio::test]
+    async fn shutdown_never_replays_a_conflict_even_if_the_write_finishes_during_exit() {
+        for in_flight in [false, true] {
+            let mut view = view();
+            // A regression must not create any real store while this test runs.
+            view.profile = Some("invalid-profile".into());
+            let mut app = app();
+            app.filter = Filter::Working;
+            let current = UiState::of(&app);
+            view.seen = current.clone();
+            if in_flight {
+                view.writing = Some((
+                    current,
+                    tokio::spawn(async {
+                        Ok(WriteOutcome::Conflict(Ok(DeskState {
+                            revision: 9,
+                            ..DeskState::default()
+                        })))
+                    }),
+                ));
+            } else {
+                view.complete(
+                    current,
+                    Ok(WriteOutcome::Conflict(Ok(DeskState {
+                        revision: 9,
+                        ..DeskState::default()
+                    }))),
+                    Instant::now(),
+                );
+            }
+            view.input(&app, &key('q'));
+            let error = view.finish(&app).await.unwrap_err();
+            assert!(error.contains("changed"), "{error}");
+            assert!(view.conflict_blocked);
+            assert_eq!(view.revision, 9);
+            assert_eq!(app.filter, Filter::Working);
+        }
+    }
+
+    #[test]
+    fn scroll_anchor_waits_for_groups_and_restores_independently_of_selection() {
+        use super::super::model::{Group, Observation};
+        let mut app = app();
+        app.rows = (0..10)
+            .map(|i| {
+                Observation::parse(&serde_json::json!({
+                    "id": format!("a{i}"), "native": {}, "core": {}, "attention": {}
+                }))
+                .unwrap()
+            })
+            .collect();
+        app.selected_id = Some("a0".into());
+        let mut view = view();
+        let mut saved = state(Filter::All, Some("a0"), 7);
+        saved.scroll_anchor = Some("agent:a7".into());
+        view.restored = Some(saved);
+        view.rows_shown(&mut app, true, false, false, false);
+        assert!(view.restored.is_some());
+        app.set_groups(Some(vec![Group {
+            key: "local/project/a".into(),
+            label: "A".into(),
+            detail: String::new(),
+            agent_ids: (0..10).map(|i| format!("a{i}")).collect(),
+            collapsed: false,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 0,
+        }]));
+        view.rows_shown(&mut app, true, true, true, false);
+        assert_eq!(app.list_scroll, 8);
+        assert_eq!(app.pending_scroll_restore, Some(8));
+        assert_eq!(app.selected_id.as_deref(), Some("a0"));
+        assert!(view.restored.is_none());
+    }
+
+    #[test]
+    fn missing_anchor_waits_for_catalog_recovery_but_user_input_cancels_it() {
+        let mut view = view();
+        let mut app = app();
+        let saved = UiState {
+            scroll_anchor: Some("group:local/project/a".into()),
+            ..UiState::default()
+        };
+        view.restored = Some(saved);
+        view.rows_shown(&mut app, true, true, false, false);
+        assert!(view.restored.is_some());
+        view.input(&app, &key('j'));
+        assert!(view.restored.is_none());
+    }
+    #[tokio::test]
+    async fn returning_to_the_pre_conflict_choice_is_not_mistaken_for_a_saved_view() {
+        for exiting in [false, true] {
+            let mut view = view();
+            view.profile = Some("invalid-profile".into()); // No real store mutation in this controller test.
+            let mut app = app();
+            app.filter = Filter::Attention;
+            let now = Instant::now();
+            view.complete(
+                UiState::of(&app),
+                Ok(WriteOutcome::Conflict(Ok(DeskState {
+                    revision: 3,
+                    filter: DeskFilter::Working,
+                    ..DeskState::default()
+                }))),
+                now,
+            );
+            assert_eq!(app.filter, Filter::Attention);
+            view.input(&app, &key('1'));
+            app.filter = Filter::All;
+            view.note(&UiState::of(&app), now);
+            assert!(!view.conflict_blocked);
+            if exiting {
+                // An eligible attempt reaches validation, rather than silently
+                // discarding the choice as equal to the obsolete All baseline.
+                assert!(view.finish(&app).await.unwrap_err().contains("profile"));
+            } else {
+                assert!(view.due(UiState::of(&app), now).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn transient_conflict_reload_recovers_without_replaying_the_failed_save() {
+        let mut view = view();
+        let now = Instant::now();
+        view.complete(
+            UiState::default(),
+            Ok(WriteOutcome::Conflict(Err("database is locked".into()))),
+            now,
+        );
+        assert!(view.needs_reload && view.conflict_blocked);
+        assert!(view.write_disabled.is_none());
+        assert_eq!(view.retry_at, Some(now + RETRY));
+        view.complete_reload(
+            Ok(DeskState {
+                revision: 4,
+                filter: DeskFilter::Working,
+                ..DeskState::default()
+            }),
+            now + RETRY,
+        );
+        assert!(!view.needs_reload);
+        assert!(view.conflict_blocked);
+        assert_eq!(view.stored.filter, Filter::Working);
+        assert!(view.due(UiState::default(), now + RETRY).is_none());
+        let mut app = app();
+        app.filter = Filter::Attention;
+        view.input(&app, &key('1'));
+        app.filter = Filter::All;
+        view.note(&UiState::of(&app), now + RETRY);
+        assert!(view.due(UiState::of(&app), now + RETRY).is_some());
+        assert_eq!(view.revision, 4);
+    }
+
+    #[test]
+    fn a_new_choice_waits_for_transient_reload_but_corruption_stops_it() {
+        let mut view = view();
+        let mut app = app();
+        let now = Instant::now();
+        view.complete(
+            UiState::default(),
+            Ok(WriteOutcome::Conflict(Err("read failed".into()))),
+            now,
+        );
+        view.input(&app, &key('2'));
+        app.filter = Filter::Attention;
+        view.note(&UiState::of(&app), now);
+        assert!(!view.conflict_blocked && view.needs_reload);
+        assert!(view.due(UiState::of(&app), now + RETRY).is_none());
+        view.complete_reload(
+            Err("desk_state_corrupt: unsupported version".into()),
+            now + RETRY,
+        );
+        assert!(view.write_disabled.is_some());
+        assert!(view.due(UiState::of(&app), now + RETRY).is_none());
+        assert_eq!(app.filter, Filter::Attention);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_an_unconfirmed_held_write_without_resubmitting() {
+        let mut view = view();
+        let app = app();
+        view.profile = Some("invalid-profile".into());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, start) = tokio::sync::oneshot::channel();
+        view.writing = Some((
+            UiState::default(),
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = held.recv();
+                Ok(WriteOutcome::Saved(1))
+            }),
+        ));
+        start.await.unwrap();
+        let result = view
+            .finish_until(
+                &app,
+                tokio::time::Instant::now() + Duration::from_millis(20),
+            )
+            .await;
+        let _ = release.send(());
+        assert!(result.unwrap_err().contains("confirm"));
+        assert!(view.writing.is_none());
+        assert_eq!(view.revision, 0);
     }
 }

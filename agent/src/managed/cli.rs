@@ -484,6 +484,29 @@ fn keyed_error(error: String, action: &str, key: Option<super::durable::ClientKe
     }
 }
 
+/// The words after `send-keys TARGET`: the keys, and the run the caller
+/// observed when it names one with a leading `--run RUN`.
+pub(super) fn keys_for_run(args: &[String]) -> Result<(Option<&str>, &[String]), String> {
+    match args {
+        [flag, run, keys @ ..] if flag == "--run" && !run.is_empty() && !keys.is_empty() => {
+            Ok((Some(run.as_str()), keys))
+        }
+        [flag, ..] if flag == "--run" => Err("usage: send-keys TARGET [--run RUN] KEY...".into()),
+        keys => Ok((None, keys)),
+    }
+}
+
+/// Keys for a run that has since ended would reach whatever now runs in
+/// its pane.
+pub(super) fn require_run(agent: &Agent, run: Option<&str>) -> Result<(), String> {
+    match run {
+        Some(run) if run != agent.run => {
+            Err("identity_mismatch: send-keys target run changed; the keys were not sent".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn capability_report(agent: &Agent) -> serde_json::Value {
     json!({"pane_id":agent.pane_id,"run":agent.run,"provider":agent.provider,"process":agent.process,"state":agent.state,"binding":agent.binding,"capabilities":agent.capabilities})
 }
@@ -723,7 +746,7 @@ pub(super) async fn queue_words(
     let agent = agent.clone();
     let value = match words[..] {
         [] => manager.queue_view(&agent).await?,
-        ["show", id] => manager.queue_show(number(id)?).await?,
+        ["show", id] => manager.queue_show(number(id)?, &agent.run).await?,
         ["add", "--from", id] => manager.queue_add_from(&agent, number(id)?).await?,
         ["add", ref rest @ ..] if !rest.is_empty() => {
             let mut body = None;
@@ -1228,6 +1251,7 @@ async fn execute(mut manager: Manager, command: &str, args: &[String]) -> Result
             return print_record(&manager, &outcome, false).await;
         }
         "find" => print(&manager.find(args).await?)?,
+        "locate" => print(&manager.locate(args).await?)?,
         "endpoints" | "endpoint" => print(&super::links::command(&manager, args).await?)?,
         "worktree" if !args.is_empty() => {
             let (verb, rest) = (args[0].clone(), args[1..].to_vec());
@@ -1643,10 +1667,12 @@ async fn execute(mut manager: Manager, command: &str, args: &[String]) -> Result
             )?;
         }
         "send-keys" if args.len() >= 2 => {
+            let (run, keys) = keys_for_run(&args[1..])?;
             let agent = manager.get(&args[0]).await?;
+            require_run(&agent, run)?;
             print(
                 &manager
-                    .keys(&agent, &args[1..], super::TrackedRetry::SameRun)
+                    .keys(&agent, keys, super::TrackedRetry::SameRun)
                     .await?,
             )?;
         }
@@ -2677,6 +2703,11 @@ async fn wait_closed_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_help_lists_locate() {
+        assert!(commands::help().contains("locate [QUERY] [--limit N]"));
+    }
 
     #[test]
     fn answer_once_rejects_a_message() {

@@ -10,17 +10,45 @@ import {
   ensureMicrophonePermission,
   uploadRecordedAudioToHost,
 } from "./host-stt-upload";
+import { deliverToDraft } from "../drafts/drafts";
+import type { DraftOwner } from "../drafts/model";
 import {
   OsSpeechSession,
   isOsSpeechAvailable,
   startOsSpeechRecognition,
 } from "./os-speech";
 
+/**
+ * Where spoken text goes. A composer names its run's draft, so a result
+ * that arrives after the user moved to another agent still reaches the run
+ * it was recorded for. A plain field takes text only while it is mounted.
+ */
+export type VoiceTarget =
+  | { draft: DraftOwner; lostMessage: string }
+  | { onText: (text: string) => void };
+
+/**
+ * Host transcripts still on their way, by channel. One listener outlives
+ * every composer, so a late transcript is not dropped with its composer.
+ */
+const pendingTranscripts = new Map<number, (text: string) => void>();
+let transcriptRouting: (() => void) | null = null;
+
+function routeTranscripts() {
+  if (transcriptRouting) return;
+  transcriptRouting = subscribeVoiceTranscriptions((ev) => {
+    const deliver = pendingTranscripts.get(ev.channelId);
+    if (!deliver) return;
+    pendingTranscripts.delete(ev.channelId);
+    if (ev.ok && ev.text) deliver(ev.text);
+  });
+}
+
 export function useVoiceDictation(
   hostId: string | null,
   targetAgent: string | undefined,
   lang: "ko" | "en",
-  onText: (text: string) => void
+  target: VoiceTarget
 ) {
   const voiceMode = useHostRuntimeStore((s) => s.voiceMode);
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
@@ -30,28 +58,56 @@ export function useVoiceDictation(
   const osSessionRef = useRef<OsSpeechSession | null>(null);
   const pendingChannelRef = useRef<number | null>(null);
 
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const mountedRef = useRef(true);
+
+  /** The delivery for a recording starting now. */
+  const deliveryNow = useCallback((): ((text: string) => void) => {
+    const now = targetRef.current;
+    if ("draft" in now) {
+      const { draft, lostMessage } = now;
+      return (text) => {
+        void deliverToDraft(draft, { text, join: "space" }).then((kept) => {
+          if (!kept && mountedRef.current) setError(lostMessage);
+        });
+      };
+    }
+    return (text) => {
+      const latest = targetRef.current;
+      if (mountedRef.current && "onText" in latest) latest.onText(text);
+    };
+  }, []);
+
   useEffect(() => {
-    return subscribeVoiceTranscriptions((ev) => {
+    mountedRef.current = true;
+    routeTranscripts();
+    // This hook's spinner and error; the text goes through the router.
+    const unsubscribe = subscribeVoiceTranscriptions((ev) => {
       if (pendingChannelRef.current !== ev.channelId) return;
       pendingChannelRef.current = null;
       setTranscribing(false);
-      if (ev.ok && ev.text) {
-        onText(ev.text);
-      } else if (ev.error) {
-        setError(ev.error);
-      }
+      if (!ev.ok && ev.error) setError(ev.error);
     });
-  }, [onText]);
+    return () => {
+      mountedRef.current = false;
+      unsubscribe();
+      // A final OS result after this still goes where it was started for.
+      osSessionRef.current?.stop();
+      osSessionRef.current = null;
+    };
+  }, []);
 
   const start = useCallback(async () => {
     setError(null);
     if (voiceMode === "os" && isOsSpeechAvailable()) {
+      const deliver = deliveryNow();
       const sess = startOsSpeechRecognition(
         lang,
         (text, isFinal) => {
           if (isFinal) {
             setRecording(false);
-            if (text.trim()) onText(text.trim());
+            if (text.trim()) deliver(text.trim());
           }
         },
         (msg) => {
@@ -75,7 +131,7 @@ export function useVoiceDictation(
     await recorder.prepareToRecordAsync();
     recorder.record();
     setRecording(true);
-  }, [lang, onText, recorder, voiceMode]);
+  }, [deliveryNow, lang, recorder, voiceMode]);
 
   const stop = useCallback(async () => {
     if (osSessionRef.current) {
@@ -96,17 +152,20 @@ export function useVoiceDictation(
         return;
       }
       setTranscribing(true);
-      pendingChannelRef.current = await uploadRecordedAudioToHost(
+      const deliver = deliveryNow();
+      const channel = await uploadRecordedAudioToHost(
         client,
         uri,
         targetAgent,
         "composer"
       );
+      pendingTranscripts.set(channel, deliver);
+      pendingChannelRef.current = channel;
     } catch (e) {
       setTranscribing(false);
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [hostId, recorder, recording, targetAgent]);
+  }, [deliveryNow, hostId, recorder, recording, targetAgent]);
 
   return { recording, transcribing, error, start, stop };
 }

@@ -7,7 +7,7 @@ use super::{
     view::{cell_width, ellipsize},
 };
 use crate::finder;
-use crate::managed::find::PaneTarget;
+use crate::managed::find::NavigationTarget;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
     Frame,
@@ -16,12 +16,15 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 const QUERY_GRAPHEMES: usize = 128;
 const QUERY_BYTES: usize = 1_024;
 const PRESS_EXPIRY: Duration = Duration::from_secs(2);
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
@@ -31,13 +34,44 @@ pub(super) enum Kind {
     Plugin,
     Theme,
     Pane,
+    Session,
+    Window,
+    Path,
+    Host,
+    Project,
+    Worktree,
+    Recent,
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Target {
-    Agent(String),
-    Pane(Box<PaneTarget>),
+    Agent {
+        id: String,
+        identity: String,
+        endpoint_key: String,
+    },
+    Host {
+        id: String,
+        key: String,
+    },
+    Navigation(Box<NavigationTarget>),
+    GroupingMode {
+        mode: crate::managed::workspace_groups::GroupMode,
+        revision: u64,
+    },
+    HistoryBack,
+    HistoryForward,
+    HistoryEntry {
+        revision: u64,
+        index: usize,
+        locator: crate::managed::navigation_history::Locator,
+    },
     Action(Action),
+    GroupAction {
+        key: String,
+        revision: u64,
+        action: Action,
+    },
     PluginPanel {
         plugin_id: String,
         panel_id: String,
@@ -57,6 +91,18 @@ pub(super) enum Target {
     },
     ReloadPlugins,
     CreatePluginWithAi,
+    /// Moves a held draft into the selected agent's run.
+    AdoptDraft {
+        id: String,
+        revision: u64,
+    },
+    /// Asks to discard a held or unreadable draft.
+    DiscardDraft {
+        id: String,
+        revision: u64,
+        /// The held draft's agent; None for a draft that cannot be read.
+        owner: Option<String>,
+    },
     FocusToggle {
         duration: Option<String>,
     },
@@ -74,8 +120,12 @@ pub(super) struct Item {
     pub hint: String,
     pub target: Target,
     pub enabled: bool,
-    /// The pane an agent entry already stands for.
-    pub pane: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostScope {
+    id: String,
+    key: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,9 +142,11 @@ pub(super) enum PaletteResult {
 }
 
 pub(super) struct Palette {
+    pub(super) request_id: u64,
     language: Language,
     /// The agent that agent actions apply to.
     context: Option<String>,
+    host_scope: Option<HostScope>,
     query: String,
     /// Grapheme distance from the end of `query` (0 = caret at end).
     cursor_from_end: usize,
@@ -104,7 +156,7 @@ pub(super) struct Palette {
     selected: usize,
     scroll: usize,
     page: usize,
-    panes: PaneState,
+    navigation: NavigationState,
     hits: Vec<(Rect, Hit)>,
     modal: Rect,
     pressed: Option<(Option<Hit>, Instant)>,
@@ -112,7 +164,7 @@ pub(super) struct Palette {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PaneState {
+enum NavigationState {
     Loading,
     Loaded { truncated: bool },
     Failed,
@@ -125,11 +177,178 @@ fn word(language: Language, english: &'static str, korean: &'static str) -> &'st
     }
 }
 
+#[derive(Clone, Copy)]
+enum RepresentativeKind {
+    Session,
+    Window,
+    Path,
+}
+
+fn better_representative(
+    candidate: &NavigationTarget,
+    current: &NavigationTarget,
+    kind: RepresentativeKind,
+) -> bool {
+    if candidate.pane.dead != current.pane.dead {
+        return !candidate.pane.dead;
+    }
+    let flags = |target: &NavigationTarget| match kind {
+        RepresentativeKind::Session => (target.active_window, target.active_pane),
+        RepresentativeKind::Window => (target.active_pane, false),
+        RepresentativeKind::Path => (target.active_window, target.active_pane),
+    };
+    if flags(candidate) != flags(current) {
+        return flags(candidate) > flags(current);
+    }
+    if candidate.pane.activity != current.pane.activity {
+        return candidate.pane.activity > current.pane.activity;
+    }
+    (
+        &candidate.session_id,
+        &candidate.window_link_id,
+        &candidate.pane.pane_id,
+        &candidate.pane.generation,
+    ) < (
+        &current.session_id,
+        &current.window_link_id,
+        &current.pane.pane_id,
+        &current.pane.generation,
+    )
+}
+
+fn keep_representative(
+    map: &mut BTreeMap<String, NavigationTarget>,
+    key: String,
+    candidate: &NavigationTarget,
+    kind: RepresentativeKind,
+) {
+    match map.get_mut(&key) {
+        Some(current) if better_representative(candidate, current, kind) => {
+            *current = candidate.clone();
+        }
+        None => {
+            map.insert(key, candidate.clone());
+        }
+        _ => {}
+    }
+}
+
+fn navigation_item(language: Language, kind: Kind, target: NavigationTarget) -> Item {
+    let pane = &target.pane;
+    let (label, detail, hint) = match kind {
+        Kind::Pane => (
+            pane.label(),
+            format!(
+                "{} · {}",
+                word(language, "Pane membership", "pane 소속"),
+                pane.detail()
+            ),
+            pane.pane_id.clone(),
+        ),
+        Kind::Session => (
+            pane.session.clone(),
+            format!(
+                "{} {} · {}",
+                word(language, "Session", "세션"),
+                target.session_id,
+                if target.active_window {
+                    word(language, "active window", "활성 창")
+                } else {
+                    word(language, "saved membership", "저장된 소속")
+                }
+            ),
+            target.session_id.clone(),
+        ),
+        Kind::Window => (
+            pane.label(),
+            format!(
+                "{} {} · {} {} · {}",
+                word(language, "Window", "창"),
+                target.window_id,
+                word(language, "link", "링크"),
+                target.window_link_id,
+                pane.pane_id
+            ),
+            target.window_link_id.clone(),
+        ),
+        Kind::Path => (
+            pane.path.clone(),
+            format!(
+                "{} · {} · {}",
+                word(language, "Working directory", "작업 경로"),
+                pane.label(),
+                pane.pane_id
+            ),
+            pane.pane_id.clone(),
+        ),
+        _ => unreachable!("navigation rows use navigation kinds"),
+    };
+    let enabled = !pane.dead;
+    Item {
+        kind,
+        label,
+        detail,
+        hint,
+        target: Target::Navigation(Box::new(target)),
+        enabled,
+    }
+}
+
+fn navigation_items(language: Language, navigation: Vec<NavigationTarget>) -> Vec<Item> {
+    let mut sessions = BTreeMap::new();
+    let mut windows = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+    for target in &navigation {
+        keep_representative(
+            &mut sessions,
+            target.session_id.clone(),
+            target,
+            RepresentativeKind::Session,
+        );
+        keep_representative(
+            &mut windows,
+            target.window_link_id.clone(),
+            target,
+            RepresentativeKind::Window,
+        );
+        if !target.pane.path.is_empty() {
+            keep_representative(
+                &mut paths,
+                target.pane.path.clone(),
+                target,
+                RepresentativeKind::Path,
+            );
+        }
+    }
+    let mut items = navigation
+        .into_iter()
+        .map(|target| navigation_item(language, Kind::Pane, target))
+        .collect::<Vec<_>>();
+    items.extend(
+        sessions
+            .into_values()
+            .map(|target| navigation_item(language, Kind::Session, target)),
+    );
+    items.extend(
+        windows
+            .into_values()
+            .map(|target| navigation_item(language, Kind::Window, target)),
+    );
+    items.extend(
+        paths
+            .into_values()
+            .map(|target| navigation_item(language, Kind::Path, target)),
+    );
+    items
+}
+
 impl Palette {
     pub(super) fn new(language: Language, items: Vec<Item>, context: Option<String>) -> Self {
         let mut palette = Self {
+            request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
             language,
             context,
+            host_scope: None,
             query: String::new(),
             cursor_from_end: 0,
             items,
@@ -137,7 +356,7 @@ impl Palette {
             selected: 0,
             scroll: 0,
             page: 1,
-            panes: PaneState::Loading,
+            navigation: NavigationState::Loading,
             hits: Vec::new(),
             modal: Rect::default(),
             pressed: None,
@@ -147,66 +366,125 @@ impl Palette {
         palette
     }
 
-    /// Add the server's panes once they arrive; panes that host a listed
-    /// agent are left to the agent entry.
-    pub(super) fn set_panes(&mut self, result: Result<(Vec<PaneTarget>, bool), String>) {
+    /// Add native navigation entries once the inventory arrives.
+    pub(super) fn set_navigation(&mut self, result: Result<(Vec<NavigationTarget>, bool), String>) {
         // A palette reopened before an earlier query returned gets two
         // answers; the first one fills it.
-        if self.panes != PaneState::Loading {
+        if self.navigation != NavigationState::Loading {
             return;
         }
-        let selected = self.shown.get(self.selected).copied();
         match result {
-            Ok((panes, truncated)) => {
-                let hosted: std::collections::HashSet<String> = self
-                    .items
-                    .iter()
-                    .filter_map(|item| item.pane.clone())
-                    .collect();
-                self.items.extend(
-                    panes
-                        .into_iter()
-                        .filter(|pane| !hosted.contains(&pane.pane_id))
-                        .map(|pane| Item {
-                            kind: Kind::Pane,
-                            label: pane.label(),
-                            detail: pane.detail(),
-                            hint: pane.pane_id.clone(),
-                            enabled: !pane.dead,
-                            pane: None,
-                            target: Target::Pane(Box::new(pane)),
-                        }),
-                );
-                self.panes = PaneState::Loaded { truncated };
+            Ok((navigation, truncated)) => {
+                let items = navigation_items(self.language, navigation);
+                self.append_async(items);
+                self.navigation = NavigationState::Loaded { truncated };
             }
-            Err(_) => self.panes = PaneState::Failed,
-        }
-        self.rank();
-        // Keep the highlighted entry when the list grows under it.
-        if let Some(position) = selected.and_then(|item| self.shown.iter().position(|&i| i == item))
-        {
-            self.selected = position;
+            Err(_) => self.navigation = NavigationState::Failed,
         }
     }
 
-    fn rank(&mut self) {
+    /// Merge a late fleet snapshot without changing the identity already
+    /// bound to any visible agent action.
+    pub(super) fn refresh_agents(&mut self, incoming: Vec<Item>) {
+        let mut known = self
+            .items
+            .iter()
+            .filter_map(|item| match &item.target {
+                Target::Agent { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let new = incoming
+            .into_iter()
+            .filter(|item| match &item.target {
+                Target::Agent { id, .. } => known.insert(id.clone()),
+                _ => false,
+            })
+            .collect();
+        self.append_items(new);
+    }
+
+    /// Append project, worktree, host or other root-built entries without
+    /// disturbing a query or its current selection.
+    pub(super) fn append_items(&mut self, items: Vec<Item>) {
+        self.append_async(items);
+    }
+
+    /// Async arrivals do not reshuffle current matches while the user is
+    /// typing. Matching newcomers append; the next explicit edit reranks all.
+    fn append_async(&mut self, new: Vec<Item>) {
+        if new.is_empty() {
+            return;
+        }
+        // A press belongs to the rendered row, not its numeric position in
+        // a list that can grow before release. Rebuild hit regions on draw.
+        self.pressed = None;
+        self.hover = None;
+        self.hits.clear();
+        let selected = self.shown.get(self.selected).copied();
+        let start = self.items.len();
+        self.items.extend(new);
+        if self.query.trim().is_empty() {
+            self.rank();
+            if let Some(position) =
+                selected.and_then(|item| self.shown.iter().position(|&index| index == item))
+            {
+                self.selected = position;
+                self.reveal();
+            }
+            return;
+        }
+        let incoming = self
+            .ranked_indices()
+            .into_iter()
+            .filter(|index| *index >= start);
+        self.shown.extend(incoming);
+    }
+
+    fn item_in_scope(&self, item: &Item) -> bool {
+        let Some(scope) = self.host_scope.as_ref() else {
+            return true;
+        };
+        match &item.target {
+            Target::Agent { endpoint_key, .. } => endpoint_key == &scope.key,
+            Target::Navigation(_) => scope.key == "local",
+            _ => false,
+        }
+    }
+
+    fn ranked_indices(&self) -> Vec<usize> {
         let query = self.query.trim();
-        let mut ranked: Vec<(u32, usize)> = self
+        let folded_query = finder::fold(query);
+        let mut ranked: Vec<(u32, bool, usize)> = self
             .items
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                finder::score(query, &[&item.label, &item.detail]).map(|score| (score, index))
+                if !self.item_in_scope(item) {
+                    return None;
+                }
+                finder::score(query, &[&item.label, &item.detail]).map(|score| {
+                    (
+                        score,
+                        !query.is_empty() && finder::fold(&item.label) == folded_query,
+                        index,
+                    )
+                })
             })
             .collect();
         ranked.sort_by(|a, b| {
-            let (left, right) = (&self.items[a.1], &self.items[b.1]);
+            let (left, right) = (&self.items[a.2], &self.items[b.2]);
             b.0.cmp(&a.0)
+                .then(b.1.cmp(&a.1))
                 .then(right.enabled.cmp(&left.enabled))
                 .then(left.kind.cmp(&right.kind))
-                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
         });
-        self.shown = ranked.into_iter().map(|(_, index)| index).collect();
+        ranked.into_iter().map(|(_, _, index)| index).collect()
+    }
+
+    fn rank(&mut self) {
+        self.shown = self.ranked_indices();
         self.selected = 0;
         self.scroll = 0;
     }
@@ -262,9 +540,21 @@ impl Palette {
         }
     }
 
-    fn activate(&self, position: usize) -> PaletteResult {
-        match self.shown.get(position).map(|&index| &self.items[index]) {
-            Some(item) if item.enabled => PaletteResult::Activate(item.target.clone()),
+    fn activate(&mut self, position: usize) -> PaletteResult {
+        match self
+            .shown
+            .get(position)
+            .and_then(|&index| self.items.get(index))
+            .map(|item| (item.enabled, item.target.clone()))
+        {
+            Some((true, Target::Host { id, key })) => {
+                self.host_scope = Some(HostScope { id, key });
+                self.query.clear();
+                self.cursor_from_end = 0;
+                self.rank();
+                PaletteResult::None
+            }
+            Some((true, target)) => PaletteResult::Activate(target),
             _ => PaletteResult::None,
         }
     }
@@ -335,6 +625,11 @@ impl Palette {
     fn key(&mut self, key: KeyEvent) -> PaletteResult {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            KeyCode::Esc if self.host_scope.is_some() => {
+                self.host_scope = None;
+                self.rank();
+                PaletteResult::None
+            }
             KeyCode::Esc => PaletteResult::Close,
             KeyCode::Enter => self.activate(self.selected),
             KeyCode::Up => {
@@ -398,6 +693,8 @@ impl Palette {
                     let start = self.grapheme_byte_offset(cursor - 1);
                     let end = self.grapheme_byte_offset(cursor);
                     self.query.replace_range(start..end, "");
+                    self.rank();
+                } else if self.query.is_empty() && self.host_scope.take().is_some() {
                     self.rank();
                 }
                 PaletteResult::None
@@ -463,6 +760,13 @@ impl Palette {
             Kind::Panel => word(self.language, "Panel", "패널"),
             Kind::Plugin => word(self.language, "Plugin", "플러그인"),
             Kind::Theme => word(self.language, "Theme", "테마"),
+            Kind::Session => word(self.language, "Session", "세션"),
+            Kind::Window => word(self.language, "Window", "창"),
+            Kind::Path => word(self.language, "Path", "경로"),
+            Kind::Host => word(self.language, "Host", "호스트"),
+            Kind::Project => word(self.language, "Project", "프로젝트"),
+            Kind::Worktree => word(self.language, "Worktree", "워크트리"),
+            Kind::Recent => word(self.language, "Recent", "최근"),
         }
     }
 
@@ -605,31 +909,39 @@ impl Palette {
             ),
         );
 
-        let panes = match self.panes {
-            PaneState::Loading => Some(word(
+        let navigation = match self.navigation {
+            NavigationState::Loading => Some(word(
                 self.language,
-                "Loading panes…",
-                "pane 목록 불러오는 중…",
+                "Loading navigation…",
+                "이동 대상 불러오는 중…",
             )),
-            PaneState::Failed => Some(word(
+            NavigationState::Failed => Some(word(
                 self.language,
-                "Pane list unavailable",
-                "pane 목록을 불러올 수 없음",
+                "Navigation unavailable",
+                "이동 대상을 불러올 수 없음",
             )),
-            PaneState::Loaded { truncated: true } => Some(word(
+            NavigationState::Loaded { truncated: true } => Some(word(
                 self.language,
                 "Only the first 2048 panes are listed",
                 "처음 2048개 pane만 표시",
             )),
-            PaneState::Loaded { .. } => None,
+            NavigationState::Loaded { .. } => None,
         };
         let target = self.context.as_ref().map(|name| match self.language {
             Language::English => format!("Actions apply to {name}"),
             Language::Korean => format!("작업 대상: {name}"),
         });
-        let status = match (panes, target) {
-            (Some(panes), Some(target)) => Some(format!("{target} · {panes}")),
-            (Some(panes), None) => Some(panes.to_owned()),
+        let scope = self.host_scope.as_ref().map(|scope| match self.language {
+            Language::English => format!("Host scope: {}", scope.id),
+            Language::Korean => format!("호스트 범위: {}", scope.id),
+        });
+        let context = match (target, scope) {
+            (Some(target), Some(scope)) => Some(format!("{target} · {scope}")),
+            (target, scope) => target.or(scope),
+        };
+        let status = match (navigation, context) {
+            (Some(navigation), Some(context)) => Some(format!("{context} · {navigation}")),
+            (Some(navigation), None) => Some(navigation.to_owned()),
             (None, target) => target,
         };
         let list_top = inner.y + 1;
@@ -657,6 +969,13 @@ impl Palette {
         let kind_width = [
             Kind::Agent,
             Kind::Pane,
+            Kind::Session,
+            Kind::Window,
+            Kind::Path,
+            Kind::Host,
+            Kind::Project,
+            Kind::Worktree,
+            Kind::Recent,
             Kind::Action,
             Kind::Panel,
             Kind::Plugin,
@@ -704,7 +1023,14 @@ impl Palette {
             } else {
                 " "
             };
-            let hint = if unavailable {
+            let current_choice = matches!(
+                item.target,
+                Target::GroupingMode { .. }
+                    | Target::Action(
+                        Action::DensityAuto | Action::DensityDense | Action::DensityComfortable
+                    )
+            ) && item.hint == word(self.language, "Current", "현재");
+            let hint = if unavailable && !current_choice {
                 word(self.language, "unavailable", "지금은 불가")
             } else {
                 item.hint.as_str()
@@ -842,6 +1168,7 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed::find::PaneTarget;
     use crossterm::event::{KeyEventKind, KeyEventState, MouseEvent};
 
     fn item(kind: Kind, label: &str, enabled: bool) -> Item {
@@ -852,7 +1179,69 @@ mod tests {
             hint: String::new(),
             target: Target::Action(Action::NewAgent),
             enabled,
-            pane: None,
+        }
+    }
+
+    fn agent(id: &str, identity: &str, endpoint_key: &str, label: &str) -> Item {
+        Item {
+            kind: Kind::Agent,
+            label: label.into(),
+            detail: endpoint_key.into(),
+            hint: String::new(),
+            target: Target::Agent {
+                id: id.into(),
+                identity: identity.into(),
+                endpoint_key: endpoint_key.into(),
+            },
+            enabled: true,
+        }
+    }
+
+    fn host(id: &str, key: &str) -> Item {
+        Item {
+            kind: Kind::Host,
+            label: id.into(),
+            detail: key.into(),
+            hint: String::new(),
+            target: Target::Host {
+                id: id.into(),
+                key: key.into(),
+            },
+            enabled: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn navigation(
+        pane_id: &str,
+        session_id: &str,
+        window_id: &str,
+        link_id: &str,
+        active_window: bool,
+        active_pane: bool,
+        path: &str,
+        activity: u64,
+        dead: bool,
+    ) -> NavigationTarget {
+        NavigationTarget {
+            pane: PaneTarget {
+                pane_id: pane_id.into(),
+                session: format!("session-{session_id}"),
+                window_index: "0".into(),
+                window_name: format!("window-{window_id}"),
+                title: String::new(),
+                command: "zsh".into(),
+                path: path.into(),
+                activity,
+                boot: "00000000-0000-0000-0000-000000000001".into(),
+                generation: "1".into(),
+                dead,
+            },
+            session_id: session_id.into(),
+            window_id: window_id.into(),
+            window_link_id: link_id.into(),
+            active_window,
+            active_pane,
         }
     }
 
@@ -943,6 +1332,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn late_agent_cannot_receive_a_click_pressed_on_an_existing_action() {
+        let mut palette = Palette::new(
+            Language::English,
+            vec![item(Kind::Action, "New agent", true)],
+            None,
+        );
+        palette.hits = vec![(Rect::new(1, 2, 38, 1), Hit::Item(0))];
+        let mouse = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let now = Instant::now();
+        palette.handle(mouse(MouseEventKind::Down(MouseButton::Left)), now);
+        palette.refresh_agents(vec![agent("late", "run-late", "remote", "Late agent")]);
+        assert!(matches!(
+            &palette.items[palette.shown[0]].target,
+            Target::Agent { .. }
+        ));
+        // Even after a redraw makes this position clickable again, the old
+        // mouse-down must not authorize the replacement entry.
+        palette.hits = vec![(Rect::new(1, 2, 38, 1), Hit::Item(0))];
+        assert!(matches!(
+            palette.handle(mouse(MouseEventKind::Up(MouseButton::Left)), now),
+            PaletteResult::None
+        ));
+    }
+
     fn drawn(palette: &mut Palette, width: u16, height: u16) -> (Vec<String>, (u16, u16)) {
         use ratatui::{Terminal, backend::TestBackend};
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -985,6 +1406,31 @@ mod tests {
         let mut palette = Palette::new(Language::English, vec![ready], None);
         let (rows, _) = drawn(&mut palette, 60, 12);
         assert!(!rows.iter().any(|row| row.contains("unavailable")));
+    }
+
+    #[test]
+    fn the_current_grouping_choice_keeps_its_status_when_selected() {
+        for language in [Language::English, Language::Korean] {
+            let mut current = item(Kind::Action, "Group by project", false);
+            current.target = Target::GroupingMode {
+                mode: crate::managed::workspace_groups::GroupMode::Project,
+                revision: 0,
+            };
+            current.hint = word(language, "Current", "현재").into();
+            let mut palette = Palette::new(language, vec![current], None);
+            palette.query = "Group by project".into();
+            palette.rank();
+            let (rows, _) = drawn(&mut palette, 80, 14);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("Group by project") && !row.contains('▏'))
+                .unwrap();
+            assert!(
+                row.replace(' ', "")
+                    .contains(word(language, "Current", "현재"))
+            );
+            assert!(!row.contains("unavailable"));
+        }
     }
 
     #[test]
@@ -1045,5 +1491,168 @@ mod tests {
         // Delete removes 'g'.
         palette.handle(key(KeyCode::Delete), now);
         assert_eq!(palette.query, "alpha amma");
+    }
+
+    #[test]
+    fn navigation_keeps_memberships_and_chooses_active_representatives() {
+        let first = navigation("%1", "$1", "@1", "l1", false, false, "/work", 30, false);
+        let active = navigation("%2", "$1", "@1", "l1", true, true, "/work", 20, false);
+        let alias = navigation("%3", "$2", "@1", "l2", true, true, "/work", 10, false);
+        let items = navigation_items(Language::English, vec![first, active, alias]);
+
+        assert_eq!(
+            items.iter().filter(|item| item.kind == Kind::Pane).count(),
+            3
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.kind == Kind::Window)
+                .count(),
+            2,
+            "linked-window memberships remain distinct"
+        );
+        let session = items
+            .iter()
+            .find(|item| item.kind == Kind::Session && item.hint == "$1")
+            .expect("session representative");
+        assert!(matches!(
+            &session.target,
+            Target::Navigation(target) if target.pane.pane_id == "%2"
+        ));
+    }
+
+    #[test]
+    fn live_navigation_beats_a_dead_active_pane() {
+        let dead = navigation("%1", "$1", "@1", "l1", true, true, "/work", 50, true);
+        let live = navigation("%2", "$1", "@1", "l1", false, false, "/work", 10, false);
+        let items = navigation_items(Language::English, vec![dead, live]);
+        for kind in [Kind::Session, Kind::Window, Kind::Path] {
+            let representative = items
+                .iter()
+                .find(|item| item.kind == kind)
+                .expect("representative");
+            assert!(representative.enabled);
+            assert!(matches!(
+                &representative.target,
+                Target::Navigation(target) if target.pane.pane_id == "%2"
+            ));
+        }
+    }
+
+    #[test]
+    fn palette_request_ids_are_unique() {
+        let first = Palette::new(Language::English, Vec::new(), None);
+        let second = Palette::new(Language::English, Vec::new(), None);
+        assert_ne!(first.request_id, second.request_id);
+    }
+
+    #[test]
+    fn query_before_inventory_arrives_ranks_new_matches_by_relevance() {
+        let mut palette = Palette::new(Language::English, Vec::new(), None);
+        let mut target = navigation("%1", "$1", "@1", "l1", true, true, "/work", 1, false);
+        target.pane.session = "chosen-workspace".into();
+        palette.insert("chosen-workspace");
+        palette.set_navigation(Ok((vec![target], false)));
+        assert_eq!(palette.items[palette.shown[0]].kind, Kind::Session);
+    }
+
+    #[test]
+    fn refreshing_agents_retains_identity_selection_and_active_query_order() {
+        let mut palette = Palette::new(
+            Language::English,
+            vec![
+                agent("a", "identity-old", "local", "agent alpha"),
+                agent("b", "identity-b", "remote", "agent beta"),
+            ],
+            None,
+        );
+        palette.insert("agent");
+        palette.selected = 1;
+        let selected = palette.shown[palette.selected];
+        let previous = palette.shown.clone();
+
+        palette.refresh_agents(vec![
+            agent("a", "identity-new", "local", "agent changed"),
+            agent("c", "identity-c", "local", "agent aardvark"),
+        ]);
+
+        assert_eq!(&palette.shown[..previous.len()], previous.as_slice());
+        assert_eq!(palette.shown[palette.selected], selected);
+        assert_eq!(palette.query, "agent");
+        let identities = palette
+            .items
+            .iter()
+            .filter_map(|item| match &item.target {
+                Target::Agent { id, identity, .. } => Some((id.as_str(), identity.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            identities,
+            vec![
+                ("a", "identity-old"),
+                ("b", "identity-b"),
+                ("c", "identity-c")
+            ]
+        );
+    }
+
+    #[test]
+    fn host_scope_filters_exact_endpoint_and_local_navigation_only() {
+        let local_navigation = navigation("%1", "$1", "@1", "l1", true, true, "/work", 1, false);
+        let mut palette = Palette::new(
+            Language::English,
+            vec![
+                host("This Mac", "local"),
+                host("Build box", "remote"),
+                agent("local-agent", "local-identity", "local", "builder"),
+                agent("remote-agent", "remote-identity", "remote", "builder"),
+                item(Kind::Action, "New agent", true),
+            ],
+            None,
+        );
+        palette.set_navigation(Ok((vec![local_navigation], false)));
+        let local_host = palette
+            .shown
+            .iter()
+            .position(|&index| matches!(&palette.items[index].target, Target::Host { key, .. } if key == "local"))
+            .expect("local host row");
+        assert!(matches!(palette.activate(local_host), PaletteResult::None));
+        assert_eq!(
+            palette.host_scope.as_ref().map(|scope| scope.id.as_str()),
+            Some("This Mac")
+        );
+        assert!(palette.query.is_empty());
+        assert!(palette.shown.iter().all(|&index| matches!(
+            &palette.items[index].target,
+            Target::Agent { endpoint_key, .. } if endpoint_key == "local"
+        ) || matches!(
+            &palette.items[index].target,
+            Target::Navigation(_)
+        )));
+        assert!(
+            palette
+                .shown
+                .iter()
+                .any(|&index| matches!(&palette.items[index].target, Target::Navigation(_)))
+        );
+        assert!(
+            !palette
+                .shown
+                .iter()
+                .any(|&index| matches!(&palette.items[index].target, Target::Action(_)))
+        );
+
+        palette.handle(key(KeyCode::Esc), Instant::now());
+        assert!(palette.host_scope.is_none());
+        assert!(palette.shown.len() > 2);
+        palette.host_scope = Some(HostScope {
+            id: "Build box".into(),
+            key: "remote".into(),
+        });
+        palette.rank();
+        palette.handle(key(KeyCode::Backspace), Instant::now());
+        assert!(palette.host_scope.is_none());
     }
 }

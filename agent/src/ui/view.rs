@@ -4,8 +4,10 @@ use super::i18n::{
     language_name, process_label, theme_name, tr,
 };
 use super::model::{
-    Action, App, Filter, Focus, HitRegion, HitTarget, Language, Observation, Overlay, Theme,
+    Action, App, Filter, Focus, HitRegion, HitTarget, Language, ListRow, Observation, Overlay,
+    Theme,
 };
+use crate::managed::desk_state::Density;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -251,6 +253,7 @@ struct InspectorCacheKey {
     rows_version: u64,
     details_version: u64,
     selected_id: Option<String>,
+    selected_group: Option<(String, u64)>,
 }
 
 pub(crate) struct InspectorCache {
@@ -262,6 +265,7 @@ pub(crate) struct InspectorCache {
 /// One logical inspector entry before wrapping to the current width.
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {
+    Location(crate::managed::location::DisplayContext),
     Banner(String),
     Title(String),
     Heading(String),
@@ -288,7 +292,7 @@ impl App {
             return;
         }
 
-        let dense = area.height < 18;
+        let dense = self.density == Density::Dense || area.height < 18;
         let compact_narrow = (self.compact && area.width < 60) || area.width < 52;
         // Chrome text lines up with the text inside bordered regions.
         let gutter = u16::from(!compact_narrow || area.width >= 36);
@@ -364,7 +368,7 @@ impl App {
                 body.right().saturating_sub(divider.right()),
                 body.height,
             );
-            self.draw_list(frame, list, palette, false);
+            self.draw_list(frame, list, palette, self.density == Density::Comfortable);
             if divider.width > 0 && inspector.width > 0 {
                 self.draw_divider(frame, divider, palette);
             }
@@ -372,7 +376,12 @@ impl App {
         } else if self.details_open {
             self.draw_inspector(frame, body, palette);
         } else {
-            self.draw_list(frame, body, palette, self.compact || area.width < 60);
+            let two_line = match self.density {
+                Density::Auto => self.compact || area.width < 60,
+                Density::Dense => false,
+                Density::Comfortable => true,
+            };
+            self.draw_list(frame, body, palette, two_line);
         }
 
         self.draw_actions(frame, actions, palette, dense, wide, gutter);
@@ -1001,7 +1010,21 @@ impl App {
             self.list_page = 1;
             return;
         }
-        let indices = self.filtered_indices();
+        let visual_rows = self.visual_rows();
+        let passive_scroll = (!visual_rows.is_empty())
+            .then_some(self.pending_scroll_restore)
+            .flatten();
+        if let Some(scroll) = passive_scroll {
+            self.list_scroll = scroll.min(visual_rows.len().saturating_sub(1));
+            self.selection_needs_reveal = false;
+        }
+        let indices = visual_rows
+            .iter()
+            .filter_map(|row| match row {
+                ListRow::Agent(index) => Some(*index),
+                ListRow::Group(_) => None,
+            })
+            .collect::<Vec<_>>();
         // Columns are sized from every filtered row, not just the visible
         // page, so they stay put while the list scrolls.
         let state_column = |brief: bool| {
@@ -1026,7 +1049,7 @@ impl App {
         let (short_attention, long_attention) = (attention_width(false), attention_width(true));
         // One line keeps the whole attention column and at least a short
         // identity prefix; otherwise attention moves to a second line.
-        let one_line_scroll = indices.len() > inner.height as usize;
+        let one_line_scroll = visual_rows.len() > inner.height as usize;
         let one_line_width = inner.width.saturating_sub(u16::from(one_line_scroll)) as usize;
         let fits = |state_width: usize| {
             2 + id_width.min(MIN_ID_COLUMN) + 2 + state_width + 2 + short_attention
@@ -1034,21 +1057,23 @@ impl App {
         };
         // The long label of an agent that waits for input is kept only
         // where a one-line row has room for it beside the identity.
+        let comfortable_rows = self.density == Density::Comfortable && inner.height >= 2;
         let brief = two_line || !fits(state_column(false));
         let state_width = state_column(brief);
         let two_line = two_line || !fits(state_width);
-        let row_heights: Vec<u16> = indices
+        let row_heights: Vec<u16> = visual_rows
             .iter()
-            .map(|&idx| {
-                if two_line && self.rows[idx].pending {
-                    2
-                } else {
-                    1
-                }
+            .map(|row| match row {
+                ListRow::Agent(_) if comfortable_rows => 2,
+                ListRow::Agent(idx) if two_line && self.rows[*idx].pending => 2,
+                _ => 1,
             })
             .collect();
         let total_visual_rows: usize = row_heights.iter().map(|&h| h as usize).sum();
         let has_scroll = total_visual_rows > inner.height as usize;
+        if !has_scroll {
+            self.list_scroll = 0;
+        }
         let previous_page = self.list_page;
         let visible_from = |start: usize| -> usize {
             let mut used = 0u16;
@@ -1062,14 +1087,39 @@ impl App {
             }
             count.max(1)
         };
-        self.list_page = visible_from(self.list_scroll.min(indices.len().saturating_sub(1)));
-        if self.list_page == previous_page {
+        self.list_page = visible_from(self.list_scroll.min(visual_rows.len().saturating_sub(1)));
+        if passive_scroll.is_some() {
+            self.clamp_selection_and_scroll();
+            self.pending_scroll_restore = None;
+        } else if self.list_page == previous_page || (self.groups.is_some() && previous_page > 0) {
             self.clamp_selection_and_scroll();
         } else {
             self.reveal_selection();
         }
-        self.list_page = visible_from(self.list_scroll.min(indices.len().saturating_sub(1)));
-        if indices.is_empty() {
+        if self.selection_needs_reveal {
+            if let Some(selected) = visual_rows.iter().position(|row| match row {
+                ListRow::Group(index) => {
+                    self.selected_group.as_deref()
+                        == Some(self.groups.as_ref().unwrap()[*index].key.as_str())
+                }
+                ListRow::Agent(index) => {
+                    self.selected_id.as_deref() == Some(self.rows[*index].id.as_str())
+                }
+            }) {
+                self.list_scroll = self.list_scroll.min(selected);
+                let mut height: usize = row_heights[self.list_scroll..=selected]
+                    .iter()
+                    .map(|height| *height as usize)
+                    .sum();
+                while height > inner.height as usize && self.list_scroll < selected {
+                    height -= row_heights[self.list_scroll] as usize;
+                    self.list_scroll += 1;
+                }
+            }
+            self.selection_needs_reveal = false;
+        }
+        self.list_page = visible_from(self.list_scroll.min(visual_rows.len().saturating_sub(1)));
+        if visual_rows.is_empty() {
             let (message, hint) = self.empty_list_text();
             let width = inner.width.saturating_sub(2) as usize;
             let height = inner.height as usize;
@@ -1114,7 +1164,7 @@ impl App {
             short_attention
         };
         let mut cursor_y = inner.y;
-        for (&row_idx, &wanted_h) in indices
+        for (visual_row, &wanted_h) in visual_rows
             .iter()
             .zip(row_heights.iter())
             .skip(self.list_scroll)
@@ -1126,7 +1176,79 @@ impl App {
             }
             let rect = Rect::new(inner.x, cursor_y, content_width as u16, height);
             cursor_y += height;
-            let observation = &self.rows[row_idx];
+            if let ListRow::Group(group_index) = visual_row {
+                let group = self.groups.as_ref().unwrap()[*group_index].clone();
+                let selected = self.selected_group.as_deref() == Some(group.key.as_str());
+                let target = HitTarget::Group {
+                    key: group.key.clone(),
+                    revision: group.revision,
+                };
+                let hovered = self.hover.as_ref() == Some(&target);
+                let matching = group
+                    .agent_ids
+                    .iter()
+                    .filter(|id| self.is_filtered_id(id))
+                    .count();
+                frame.render_widget(
+                    Block::default().style(Style::default().bg(if selected {
+                        palette.raised_fill()
+                    } else {
+                        palette.panel
+                    })),
+                    rect,
+                );
+                let marker = if selected || hovered { "›" } else { " " };
+                let disclosure = if self.group_is_collapsed(&group) {
+                    "▸"
+                } else {
+                    "▾"
+                };
+                let pin = if group.pinned { " ★" } else { "" };
+                let status = if group.unresolved {
+                    " ?"
+                } else if group.orphan {
+                    " ×"
+                } else {
+                    ""
+                };
+                let count = format!(" {matching}");
+                let reserved = cell_width(marker)
+                    + 1
+                    + cell_width(disclosure)
+                    + 1
+                    + cell_width(pin)
+                    + cell_width(status)
+                    + cell_width(&count);
+                let label = ellipsize(&group.label, content_width.saturating_sub(reserved));
+                let line = vec![
+                    Span::styled(
+                        format!("{marker} {disclosure} "),
+                        Style::default().fg(palette.accent),
+                    ),
+                    Span::styled(
+                        label,
+                        Style::default()
+                            .fg(palette.text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(pin, Style::default().fg(palette.warning)),
+                    Span::styled(status, palette.muted_style()),
+                    Span::styled(count, palette.muted_style()),
+                ];
+                frame.render_widget(
+                    Paragraph::new(clip_line(line, content_width)),
+                    Rect::new(rect.x, rect.y, rect.width, 1),
+                );
+                if selected {
+                    palette.raise(frame, rect);
+                }
+                self.push_hit(rect, target, 1);
+                continue;
+            }
+            let ListRow::Agent(row_idx) = visual_row else {
+                unreachable!()
+            };
+            let observation = &self.rows[*row_idx];
             let selected = self.selected_id.as_deref() == Some(observation.id.as_str());
             let target = HitTarget::Row {
                 id: observation.id.clone(),
@@ -1256,7 +1378,7 @@ impl App {
                 Rect::new(inner.right() - 1, inner.y, 1, inner.height),
                 self.list_scroll,
                 self.list_page,
-                indices.len(),
+                visual_rows.len(),
                 HitTarget::ListTrack,
                 HitTarget::ListThumb,
                 palette,
@@ -1364,6 +1486,9 @@ impl App {
             rows_version: self.rows_version,
             details_version: self.details_version,
             selected_id: self.selected_id.clone(),
+            selected_group: self
+                .selected_group()
+                .map(|group| (group.key.clone(), group.revision)),
         };
         let cache_hit = self
             .inspector_cache
@@ -1438,6 +1563,51 @@ impl App {
 
     fn inspector_entries(&self) -> Vec<Entry> {
         let language = self.language;
+        if let Some(group) = self.selected_group() {
+            let mut status = Vec::new();
+            if group.pinned {
+                status.push(tr(language, Text::GroupPinned));
+            }
+            if self.group_is_collapsed(group) {
+                status.push(tr(language, Text::GroupCollapsed));
+            }
+            if group.unresolved {
+                status.push(tr(language, Text::GroupUnresolved));
+            } else if group.orphan {
+                status.push(tr(language, Text::GroupOrphan));
+            }
+            let matching = group
+                .agent_ids
+                .iter()
+                .filter(|id| self.is_filtered_id(id))
+                .count();
+            let mut entries = vec![
+                Entry::Title(group.label.clone()),
+                Entry::Field(
+                    tr(language, Text::GroupAgents),
+                    matching.to_string(),
+                    Tone::Normal,
+                ),
+                Entry::Field(
+                    tr(language, Text::GroupStatus),
+                    if status.is_empty() {
+                        "--".to_owned()
+                    } else {
+                        status.join(", ")
+                    },
+                    if group.unresolved || group.orphan {
+                        Tone::Warn
+                    } else {
+                        Tone::Normal
+                    },
+                ),
+            ];
+            if !group.detail.is_empty() {
+                entries.push(Entry::Gap);
+                entries.push(Entry::Raw(group.detail.clone()));
+            }
+            return entries;
+        }
         let Some(row) = self.selected() else {
             return vec![Entry::Placeholder(
                 tr(language, Text::NoSelection).to_owned(),
@@ -1449,6 +1619,9 @@ impl App {
             entries.push(Entry::Gap);
         }
         entries.push(Entry::Title(row.id.clone()));
+        if let Some(location) = self.locations.get(&row.id) {
+            entries.push(Entry::Location(location.clone()));
+        }
         let activity_tone = if !self.connected || row.is_unavailable() {
             Tone::Muted
         } else {
@@ -1669,6 +1842,9 @@ impl App {
                             .add_modifier(Modifier::BOLD),
                     )
                 })),
+                Entry::Location(location) => {
+                    lines.push(Line::styled(location.render(width), muted))
+                }
                 Entry::Title(text) => lines.extend(wrap(text, width).into_iter().map(|line| {
                     Line::styled(
                         line,
@@ -1873,9 +2049,17 @@ impl App {
         } else {
             Style::default().fg(palette.warning)
         };
-        // A message may take every footer row except the server status
-        // line's; a hint shortens to one row.
-        let rows = area.height - u16::from(area.height > 1 && self.endpoint_line.is_some());
+        let status = match (&self.persistence_status, &self.endpoint_line) {
+            (Some((persistence, warning)), Some((endpoint, offline))) => {
+                Some((format!("{persistence} · {endpoint}"), *warning || *offline))
+            }
+            (Some((persistence, warning)), None) => Some((persistence.clone(), *warning)),
+            (None, Some((endpoint, offline))) => Some((endpoint.clone(), *offline)),
+            (None, None) => None,
+        };
+        // A message keeps priority. With room, persistence/server status owns
+        // the final row; in a one-row footer it replaces a disposable hint.
+        let rows = area.height - u16::from(area.height > 1 && status.is_some());
         let formatted_toast = self.toast.as_deref().map(|msg| {
             if msg.contains("MASIL_CLIENT_KEY") && width < 56 {
                 match self.language {
@@ -1888,11 +2072,12 @@ impl App {
                 msg.to_owned()
             }
         });
-        let lines = match formatted_toast
+        let primary = formatted_toast
             .as_deref()
-            .or(self.connection_message.as_deref())
-        {
+            .or(self.connection_message.as_deref());
+        let lines = match primary {
             Some(message) => wrap_rows(message, width, rows as usize),
+            None if status.is_some() && area.height == 1 => Vec::new(),
             None => {
                 let hints = self.current_hint();
                 let first = usize::from(
@@ -1915,8 +2100,8 @@ impl App {
             return;
         }
         let y = area.bottom() - 1;
-        if let Some((note, offline)) = &self.endpoint_line {
-            let bar_style = if *offline {
+        if let Some((note, warning)) = status {
+            let bar_style = if warning {
                 Style::default().fg(palette.warning)
             } else {
                 palette.muted_style()
@@ -1927,7 +2112,7 @@ impl App {
                 Rect::new(area.x, y, area.width, 1),
             );
             frame.render_widget(
-                Paragraph::new(ellipsize(note, width)).style(bar_style),
+                Paragraph::new(ellipsize(&note, width)).style(bar_style),
                 Rect::new(line.x, y, line.width, 1),
             );
         } else if self.compact {
@@ -2025,12 +2210,20 @@ impl App {
             Some(HitTarget::Search | HitTarget::ClearSearch) => {
                 return hint(Text::SearchHint, Text::SearchHintShort);
             }
-            Some(HitTarget::Row { .. }) => return hint(Text::ListHint, Text::ListHintShort),
+            Some(HitTarget::Group { .. }) => {
+                return hint(Text::GroupListHint, Text::GroupListHintShort);
+            }
+            Some(HitTarget::Row { .. }) => {
+                return hint(Text::ListHint, Text::ListHintShort);
+            }
             _ => {}
         }
         match self.focus {
             Focus::Filters => hint(Text::FilterHint, Text::FilterHintShort),
             Focus::Search => hint(Text::SearchHint, Text::SearchHintShort),
+            Focus::List if self.selected_group().is_some() => {
+                hint(Text::GroupListHint, Text::GroupListHintShort)
+            }
             Focus::List => hint(Text::ListHint, Text::ListHintShort),
             Focus::Inspector => hint(Text::InspectorHint, Text::InspectorHintShort),
             Focus::Actions => hint(Text::ActionHint, Text::ActionHintShort),
@@ -2214,7 +2407,17 @@ impl App {
                 control
             })
             .collect::<Vec<_>>();
-        let title = format!(" {} ", tr(self.language, Text::ContextMenu));
+        let title = format!(
+            " {} ",
+            tr(
+                self.language,
+                if self.selected_group().is_some() {
+                    Text::GroupMenu
+                } else {
+                    Text::ContextMenu
+                }
+            )
+        );
         let width = items
             .iter()
             .map(|control| control.width() + 3)
@@ -2615,6 +2818,16 @@ pub(super) fn action_shortcut(action: Action) -> &'static str {
         Action::Dictate => "m",
         Action::Inbox => "i",
         Action::NextUnseen => "u",
+        Action::Attention => "",
+        Action::PreviousAttention => "U",
+        Action::AttentionPagePrevious => "[",
+        Action::AttentionPageNext => "]",
+        Action::CollapseGroup | Action::ExpandGroup => "Enter",
+        Action::PinGroup | Action::UnpinGroup => "",
+        Action::RenameGroup => "",
+        Action::MoveGroupUp | Action::MoveGroupDown => "",
+        Action::ForgetGroup => "",
+        Action::DensityAuto | Action::DensityDense | Action::DensityComfortable => "",
     }
 }
 
@@ -2622,7 +2835,17 @@ pub(super) fn action_shortcut(action: Action) -> &'static str {
 /// the highlighted entry there, so Details shows no key of its own.
 pub(super) fn menu_shortcut(action: Action) -> &'static str {
     match action {
-        Action::Details => "",
+        Action::Details
+        | Action::Attention
+        | Action::PinGroup
+        | Action::UnpinGroup
+        | Action::RenameGroup
+        | Action::MoveGroupUp
+        | Action::MoveGroupDown
+        | Action::ForgetGroup
+        | Action::DensityAuto
+        | Action::DensityDense
+        | Action::DensityComfortable => "",
         other => action_shortcut(other),
     }
 }
@@ -2789,6 +3012,7 @@ fn intersection(left: Rect, right: Rect) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::model::Group;
     use crate::ui::{App, Language, Theme};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2822,6 +3046,48 @@ mod tests {
     }
 
     #[test]
+    fn location_context_stays_cell_bounded_without_replacing_state_or_actions() {
+        for width in [34u16, 80, 120] {
+            let mut app = App::new(false, Language::English, Theme::Dark);
+            app.managed = true;
+            app.apply_snapshot(snapshot());
+            app.set_connection(true, None);
+            app.set_native_available(true);
+            let id = app.rows[0].id.clone();
+            app.select_id(&id);
+            app.locations.insert(
+                id.clone(),
+                crate::managed::location::DisplayContext {
+                    agent: "builder".into(),
+                    host: "edge".into(),
+                    project: Some("한글프로젝트".repeat(8)),
+                    branch: Some("feature/작업".into()),
+                    cwd: "/remote/긴경로/".repeat(20),
+                },
+            );
+            let entries = app.inspector_entries();
+            let lines = App::format_inspector_entries(
+                &entries,
+                width as usize,
+                Palette::for_theme(Theme::Dark),
+            );
+            let text = lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(text.iter().any(|line| line.starts_with("edge/builder")));
+            assert!(text.iter().any(|line| line.contains("Activity")));
+            assert!(text.iter().all(|line| cell_width(line) <= width as usize));
+            assert_eq!(app.selected_id.as_deref(), Some(id.as_str()));
+        }
+    }
+
+    #[test]
     fn the_inbox_view_replaces_the_agent_controls() {
         use crate::managed::inbox::{InboxItem, InboxView};
         let width = 110;
@@ -2835,7 +3101,9 @@ mod tests {
         app.set_native_available(true);
         app.inbox.apply(InboxView {
             enabled: true,
+            instance: Some(1),
             unseen: 1,
+            attention_total: 1,
             events: vec![InboxItem {
                 id: 7,
                 seq: 40,
@@ -2877,7 +3145,8 @@ mod tests {
         assert!(
             app.hits
                 .iter()
-                .any(|hit| hit.target == HitTarget::InboxRow(7))
+                .any(|hit| matches!(&hit.target, HitTarget::InboxRow(selection)
+                    if selection.target.id == 7 && selection.target.seq == 40))
         );
         assert!(
             !app.hits
@@ -3442,6 +3711,291 @@ mod tests {
             "BENCH_WIDE_50_DRAW: total_ms={:.2} us_per_frame={:.2}",
             elapsed.as_secs_f64() * 1000.0,
             elapsed.as_secs_f64() * 1_000_000.0 / frames as f64
+        );
+    }
+
+    #[test]
+    fn a_new_group_header_is_visible_when_the_entire_list_fits() {
+        let mut app = draw_at(120, 40, false, Language::English);
+        app.set_groups(Some(vec![Group {
+            key: "project/a".into(),
+            label: "Project".into(),
+            detail: String::new(),
+            agent_ids: vec!["build_agent".into()],
+            collapsed: false,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        }]));
+        let (lines, _) = rendered(&mut app, 120, 40);
+        assert_eq!(app.list_scroll, 0);
+        assert!(lines.iter().any(|line| line.contains("Project")));
+    }
+
+    #[test]
+    fn explicit_group_navigation_reveals_a_two_line_row_after_short_rows() {
+        let mut data = snapshot();
+        let base = data["observations"][0].clone();
+        data["observations"] = serde_json::Value::Array(
+            (0..8)
+                .map(|i| {
+                    let mut row = base.clone();
+                    row["id"] = json!(format!("agent-{i}"));
+                    row["attention"]["pending"] = json!(i >= 4);
+                    row
+                })
+                .collect(),
+        );
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.managed = true;
+        app.apply_snapshot(data);
+        app.set_groups(Some(vec![Group {
+            key: "project/a".into(),
+            label: "Project".into(),
+            detail: String::new(),
+            agent_ids: (0..8).map(|i| format!("agent-{i}")).collect(),
+            collapsed: false,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        }]));
+        app.select_id("agent-3");
+        let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
+        let draw = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            app.last_area = Rect::new(0, 0, 40, 7);
+            app.hits.clear();
+            terminal
+                .draw(|frame| {
+                    app.draw_list(
+                        frame,
+                        Rect::new(0, 0, 40, 7),
+                        Palette::for_theme(Theme::Dark),
+                        true,
+                    )
+                })
+                .unwrap();
+        };
+        draw(&mut app, &mut terminal);
+        app.handle(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Down,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            std::time::Instant::now(),
+        );
+        draw(&mut app, &mut terminal);
+        assert_eq!(app.active_agent_id(), Some("agent-4"));
+        let hit = app
+            .hits
+            .iter()
+            .find(|hit| matches!(&hit.target, HitTarget::Row {id, ..} if id == "agent-4"))
+            .expect("selected row must be visible");
+        assert_eq!(hit.rect.height, 2);
+        assert!(hit.rect.bottom() <= 6);
+    }
+
+    #[test]
+    fn passive_group_refresh_preserves_scrolled_anchor_through_narrow_draw() {
+        for width in [28, 120] {
+            let mut data = snapshot();
+            let base = data["observations"][0].clone();
+            data["observations"] = serde_json::Value::Array(
+                (0..20)
+                    .map(|i| {
+                        let mut row = base.clone();
+                        row["id"] = json!(format!("agent-{i:02}"));
+                        row
+                    })
+                    .collect(),
+            );
+            let mut app = App::new(false, Language::English, Theme::Dark);
+            app.apply_snapshot(data.clone());
+            let groups = vec![Group {
+                key: "project/a".into(),
+                label: "Project".into(),
+                detail: String::new(),
+                agent_ids: (0..20).map(|i| format!("agent-{i:02}")).collect(),
+                collapsed: false,
+                pinned: false,
+                orphan: false,
+                unresolved: false,
+                revision: 1,
+            }];
+            app.set_groups(Some(groups.clone()));
+            rendered(&mut app, width, 14);
+            app.list_scroll = 8;
+            rendered(&mut app, width, 14);
+            let anchor = app.list_row_key(&app.visual_rows()[app.list_scroll]);
+            data["revision"] = json!("2");
+            app.apply_snapshot(data);
+            app.set_groups(Some(groups));
+            rendered(&mut app, width, 14);
+            assert_eq!(
+                app.list_row_key(&app.visual_rows()[app.list_scroll]),
+                anchor,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_group_header_and_inspector_stay_bounded() {
+        let backend = TestBackend::new(28, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(true, Language::Korean, Theme::Dark);
+        app.apply_snapshot(snapshot());
+        app.set_groups(Some(vec![Group {
+            key: "local/project/very-long-stable-key".into(),
+            label: "매우 긴 프로젝트 표시 이름".into(),
+            detail: "/a/very/long/project/path/that/must/wrap".into(),
+            agent_ids: vec!["build_agent".into()],
+            collapsed: true,
+            pinned: true,
+            orphan: false,
+            unresolved: true,
+            revision: 9,
+        }]));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(
+            app.hits
+                .iter()
+                .all(|hit| { hit.rect.right() <= 28 && hit.rect.bottom() <= 12 })
+        );
+        assert!(app.hits.iter().any(|hit| matches!(
+            &hit.target,
+            HitTarget::Group { key, revision }
+                if key == "local/project/very-long-stable-key" && *revision == 9
+        )));
+    }
+
+    fn many_rows(count: usize) -> serde_json::Value {
+        let mut data = snapshot();
+        let base = data["observations"][0].clone();
+        data["observations"] = serde_json::Value::Array(
+            (0..count)
+                .map(|index| {
+                    let mut row = base.clone();
+                    row["id"] = json!(format!("agent-{index:02}"));
+                    row
+                })
+                .collect(),
+        );
+        data
+    }
+
+    #[test]
+    fn density_changes_agent_height_but_never_group_header_height() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(many_rows(12));
+        app.set_groups(Some(vec![Group {
+            key: "project/a".into(),
+            label: "Project".into(),
+            detail: String::new(),
+            agent_ids: (0..12).map(|index| format!("agent-{index:02}")).collect(),
+            collapsed: false,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        }]));
+        // M09 preserves the pre-group top agent at index 1. This geometry
+        // test intentionally starts at the header to measure both row kinds.
+        app.list_scroll = 0;
+
+        app.set_density(Density::Comfortable);
+        rendered(&mut app, 80, 24);
+        let comfortable_page = app.list_page;
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Group { .. }) && hit.rect.height == 1
+            })
+        );
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Row { .. }) && hit.rect.height == 2
+            })
+        );
+
+        app.set_density(Density::Dense);
+        rendered(&mut app, 80, 24);
+        assert!(app.list_page > comfortable_page);
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Group { .. }) && hit.rect.height == 1
+            })
+        );
+        assert!(
+            app.hits.iter().any(|hit| {
+                matches!(&hit.target, HitTarget::Row { .. }) && hit.rect.height == 1
+            })
+        );
+    }
+
+    #[test]
+    fn passive_scroll_keeps_an_offscreen_selection_until_explicit_navigation() {
+        let mut app = App::new(false, Language::English, Theme::Dark);
+        app.apply_snapshot(many_rows(12));
+        app.set_groups(Some(vec![Group {
+            key: "project/a".into(),
+            label: "Project".into(),
+            detail: String::new(),
+            agent_ids: (0..12).map(|index| format!("agent-{index:02}")).collect(),
+            collapsed: false,
+            pinned: false,
+            orphan: false,
+            unresolved: false,
+            revision: 1,
+        }]));
+        app.set_density(Density::Comfortable);
+        app.list_page = 0;
+        app.restore_scroll(6);
+        rendered(&mut app, 80, 18);
+        assert_eq!(app.list_scroll, 6);
+        assert_eq!(app.active_agent_id(), Some("agent-00"));
+        assert!(app.pending_scroll_restore.is_none());
+        assert!(
+            !app.hits
+                .iter()
+                .any(|hit| matches!(&hit.target, HitTarget::Row { id, .. } if id == "agent-00"))
+        );
+
+        assert!(app.select_id("agent-00"));
+        rendered(&mut app, 80, 18);
+        assert_eq!(app.list_scroll, 1);
+        let selected = app
+            .hits
+            .iter()
+            .find(|hit| matches!(&hit.target, HitTarget::Row { id, .. } if id == "agent-00"))
+            .expect("explicit selection is visible");
+        assert_eq!(selected.rect.height, 2);
+    }
+
+    #[test]
+    fn persistence_status_is_stable_in_normal_and_narrow_footers() {
+        let mut english = ready(false, Language::English, Theme::Dark);
+        english.persistence_status = Some(("View: terminal abcdef".into(), false));
+        let (rows, _) = rendered(&mut english, 80, 24);
+        assert!(rows.iter().any(|row| row.contains("View: terminal abcdef")));
+
+        let mut korean = ready(true, Language::Korean, Theme::Dark);
+        korean.persistence_status = Some(("보기: 이 데스크에만".into(), true));
+        korean.endpoint_line = Some(("서버 온라인".into(), false));
+        let (rows, _) = rendered(&mut korean, 32, 12);
+        let status = rows
+            .iter()
+            .map(|row| row.replace(' ', ""))
+            .find(|row| row.contains("보기:이데스크에만"))
+            .expect("narrow footer prioritizes persistence status");
+        assert!(status.find("보기").unwrap() < status.find("서버").unwrap_or(usize::MAX));
+
+        korean.toast = Some("작업을 저장했습니다".into());
+        let (rows, _) = rendered(&mut korean, 32, 12);
+        assert!(
+            rows.iter()
+                .map(|row| row.replace(' ', ""))
+                .any(|row| row.contains("작업을저장했습니다"))
         );
     }
 }
