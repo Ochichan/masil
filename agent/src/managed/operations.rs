@@ -1211,6 +1211,19 @@ fn open_connection(path: &Path, mode: OpenFlags, busy: Duration) -> Result<Conne
     Ok(conn)
 }
 
+/// Run a query expected to return at most one row.
+fn query_opt<T, P>(
+    conn: &Connection,
+    query: &str,
+    params: P,
+    map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>, String>
+where
+    P: rusqlite::Params,
+{
+    conn.query_row(query, params, map).optional().map_err(sql)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1672,13 +1685,12 @@ impl Store {
     }
 
     fn min_reader_in(conn: &Connection) -> Result<Option<i64>, String> {
-        conn.query_row(
+        query_opt(
+            &conn,
             "SELECT value FROM meta WHERE name = 'min_reader'",
             [],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(sql)
     }
 
     fn next_seq(tx: &Connection) -> Result<i64, String> {
@@ -1736,14 +1748,12 @@ impl Store {
             [now.saturating_sub(RESTORE_KEEP_MS) as i64],
         )
         .map_err(sql)?;
-        let found: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM restore_plans WHERE snapshot_sha256 = ?1",
-                [sha256],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+        let found: Option<i64> = query_opt(
+            &tx,
+            "SELECT id FROM restore_plans WHERE snapshot_sha256 = ?1",
+            [sha256],
+            |row| row.get(0),
+        )?;
         let plan = match found {
             Some(id) => {
                 tx.execute(
@@ -2151,11 +2161,12 @@ impl Store {
             Option<String>,
             Option<String>,
         );
-        let previous: Option<PlacementRow> = tx.query_row(
+        let previous: Option<PlacementRow> = query_opt(
+            &tx,
             "SELECT boot, pane_id, start_key, detail FROM restore_targets WHERE plan_id=?1 AND target=?2",
             params![plan, target.index as i64],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).optional().map_err(sql)?;
+        )?;
         if let Some((boot, pane, key, detail)) = previous {
             if boot == target.boot {
                 let previous: Value = serde_json::from_str(detail.as_deref().unwrap_or(""))
@@ -2194,14 +2205,12 @@ impl Store {
         now: u64,
     ) -> Result<(), String> {
         let tx = self.begin_write()?;
-        let previous: Option<Option<String>> = tx
-            .query_row(
-                "SELECT boot FROM restore_targets WHERE plan_id=?1 AND target=?2",
-                params![plan, target.index as i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+        let previous: Option<Option<String>> = query_opt(
+            &tx,
+            "SELECT boot FROM restore_targets WHERE plan_id=?1 AND target=?2",
+            params![plan, target.index as i64],
+            |row| row.get(0),
+        )?;
         if previous.is_none_or(|boot| boot != target.boot) {
             Self::restore_set_in(&tx, plan, name, target, now)?;
         }
@@ -2338,14 +2347,12 @@ impl Store {
     }
 
     fn prompt_next_in(conn: &Connection, run: &str) -> Result<u64, String> {
-        let stored: Option<i64> = conn
-            .query_row(
-                "SELECT sequence FROM prompt_sequences WHERE run = ?1",
-                [run],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+        let stored: Option<i64> = query_opt(
+            &conn,
+            "SELECT sequence FROM prompt_sequences WHERE run = ?1",
+            [run],
+            |row| row.get(0),
+        )?;
         let stored = u64::try_from(stored.unwrap_or_default())
             .map_err(|_| "prompt operation counter is invalid")?;
         let recovered = Self::prompt_records_in(conn, run)?
@@ -2683,14 +2690,12 @@ impl Store {
         now: u64,
     ) -> Result<Record, String> {
         let tx = self.begin_immediate()?;
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT state FROM operations WHERE id = ?1 AND ticket = ?2",
-                params![ticket.op, ticket.ticket],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+        let current: Option<String> = query_opt(
+            &tx,
+            "SELECT state FROM operations WHERE id = ?1 AND ticket = ?2",
+            params![ticket.op, ticket.ticket],
+            |row| row.get(0),
+        )?;
         if current.as_deref() != Some(DISPATCHING) {
             return Err("operation receipt changed concurrently; query it again".into());
         }
@@ -2719,14 +2724,12 @@ impl Store {
         now: u64,
     ) -> Result<Record, String> {
         let tx = self.begin_immediate()?;
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT state FROM operations WHERE id = ?1 AND ticket = ?2",
-                params![record.op, record.ticket],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+        let current: Option<String> = query_opt(
+            &tx,
+            "SELECT state FROM operations WHERE id = ?1 AND ticket = ?2",
+            params![record.op, record.ticket],
+            |row| row.get(0),
+        )?;
         if current.as_deref() != Some(UNKNOWN) {
             return Err("operation receipt changed concurrently; query it again".into());
         }
@@ -2871,13 +2874,9 @@ impl Store {
     }
 
     fn record_in(conn: &Connection, key: &str) -> Result<Option<Record>, String> {
-        let record = conn
-            .query_row(
-                "SELECT id, key, action, client_id, explicit, target, run, boot, digest, payload_bytes,
+        let record = query_opt(&conn, "SELECT id, key, action, client_id, explicit, target, run, boot, digest, payload_bytes,
                         state, ticket, attempts, lease_until_ms, created_ms, updated_ms, compacted_ms
-                 FROM operations WHERE key = ?1",
-                [key],
-                |row| {
+                 FROM operations WHERE key = ?1", [key], |row| {
                     Ok(Record {
                         op: row.get(0)?,
                         operation_key: row.get(1)?,
@@ -2898,10 +2897,7 @@ impl Store {
                         compacted_ms: row.get::<_, Option<i64>>(16)?.map(|at| at as u64),
                         receipts: Vec::new(),
                     })
-                },
-            )
-            .optional()
-            .map_err(sql)?;
+                })?;
         let Some(mut record) = record else {
             return Ok(None);
         };
@@ -3204,19 +3200,17 @@ impl Store {
     }
 
     pub fn view_preference(&self, profile: &str) -> Result<Option<ViewPreference>, String> {
-        self.conn
-            .query_row(
-                "SELECT view, ui FROM view_preferences WHERE profile = ?1",
-                [profile],
-                |row| {
-                    Ok(ViewPreference {
-                        view: row.get(0)?,
-                        ui: row.get(1)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql)
+        query_opt(
+            &self.conn,
+            "SELECT view, ui FROM view_preferences WHERE profile = ?1",
+            [profile],
+            |row| {
+                Ok(ViewPreference {
+                    view: row.get(0)?,
+                    ui: row.get(1)?,
+                })
+            },
+        )
     }
 
     /// Writes one column of a client's row and, in the same transaction,
@@ -3260,14 +3254,12 @@ impl Store {
         F: FnOnce(&mut serde_json::Map<String, Value>) -> Result<(), String>,
     {
         let tx = self.begin_write()?;
-        let stored: Option<String> = tx
-            .query_row(
-                "SELECT ui FROM view_preferences WHERE profile = ?1",
-                [profile],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+        let stored: Option<String> = query_opt(
+            &tx,
+            "SELECT ui FROM view_preferences WHERE profile = ?1",
+            [profile],
+            |row| row.get(0),
+        )?;
         let mut ui = match stored {
             Some(stored) => serde_json::from_str::<Value>(&stored)
                 .map_err(|error| format!("invalid client UI state: {error}"))?
@@ -3379,14 +3371,12 @@ impl Store {
         let tx = self.begin_write()?;
         let saved = match base {
             None => {
-                let taken: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM composer_drafts WHERE profile = ?1 AND endpoint_key = ?2 AND run = ?3",
-                        params![profile, owner.endpoint_key, owner.run],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql)?;
+                let taken: Option<String> = query_opt(
+                    &tx,
+                    "SELECT id FROM composer_drafts WHERE profile = ?1 AND endpoint_key = ?2 AND run = ?3",
+                    params![profile, owner.endpoint_key, owner.run],
+                    |row| row.get(0),
+                )?;
                 if taken.is_some() {
                     return Err(DRAFT_TAKEN.into());
                 }
@@ -3471,16 +3461,12 @@ impl Store {
         base: super::composer_drafts::Base<'_>,
     ) -> Result<(), String> {
         let tx = self.begin_write()?;
-        let stored = tx
-            .query_row(
-                &format!(
-                    "SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE id = ?1 AND profile = ?2"
-                ),
-                params![base.id, profile],
-                stored_draft,
-            )
-            .optional()
-            .map_err(sql)?;
+        let stored = query_opt(
+            &tx,
+            &format!("SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE id = ?1 AND profile = ?2"),
+            params![base.id, profile],
+            stored_draft,
+        )?;
         match stored {
             None => return Ok(()),
             Some(stored) if stored.revision == base.revision => {
@@ -3530,15 +3516,13 @@ impl Store {
                 revision: stored.revision,
             });
         }
-        let taken: Option<String> = tx
-            .query_row(
-                "SELECT id FROM composer_drafts
+        let taken: Option<String> = query_opt(
+            &tx,
+            "SELECT id FROM composer_drafts
                  WHERE profile = ?1 AND endpoint_key = ?2 AND run = ?3 AND id != ?4",
-                params![profile, owner.endpoint_key, owner.run, base.id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+            params![profile, owner.endpoint_key, owner.run, base.id],
+            |row| row.get(0),
+        )?;
         if taken.is_some() {
             return Err("draft_conflict: this agent already has a draft; send or discard it before adopting another".into());
         }
@@ -3576,16 +3560,12 @@ impl Store {
         profile: &str,
         base: super::composer_drafts::Base<'_>,
     ) -> Result<Option<super::composer_drafts::Draft>, String> {
-        let stored = tx
-            .query_row(
-                &format!(
-                    "SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE id = ?1 AND profile = ?2"
-                ),
-                params![base.id, profile],
-                stored_draft,
-            )
-            .optional()
-            .map_err(sql)?;
+        let stored = query_opt(
+            &tx,
+            &format!("SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE id = ?1 AND profile = ?2"),
+            params![base.id, profile],
+            stored_draft,
+        )?;
         let Some(stored) = stored else {
             return Ok(None);
         };
@@ -3879,14 +3859,12 @@ impl Store {
         now: u64,
     ) -> Result<Option<usize>, String> {
         let tx = self.begin_write()?;
-        let link: Option<(String, i64, Option<i64>, Option<i64>)> = tx
-            .query_row(
-                "SELECT desired, revision, instance, cursor FROM remote_links WHERE endpoint = ?1",
-                [endpoint],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()
-            .map_err(sql)?;
+        let link: Option<(String, i64, Option<i64>, Option<i64>)> = query_opt(
+            &tx,
+            "SELECT desired, revision, instance, cursor FROM remote_links WHERE endpoint = ?1",
+            [endpoint],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
         let Some((desired, current, known, at)) = link else {
             return Ok(None);
         };
@@ -4053,11 +4031,12 @@ impl Store {
             return Ok(None);
         }
         let meta = |name: &str| -> Result<i64, String> {
-            tx.query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(sql)
+            query_opt(
+                &tx,
+                "SELECT value FROM meta WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
             .map(|value| value.unwrap_or(0))
         };
         let (instance, seq, fence) = (meta("instance")?, meta("store_seq")?, meta("inbox_fence")?);
@@ -4425,13 +4404,12 @@ impl Store {
     }
 
     fn meta_flag_in(conn: &Connection, name: &str) -> Result<bool, String> {
-        Ok(conn
-            .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()
-            .map_err(sql)?
-            == Some(1))
+        Ok(query_opt(
+            &conn,
+            "SELECT value FROM meta WHERE name = ?1",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )? == Some(1))
     }
 
     fn inbox_enabled_in(conn: &Connection) -> Result<bool, String> {
@@ -4751,16 +4729,15 @@ impl Store {
     }
 
     fn schedule_named_in(tx: &Connection, name: &str) -> Result<ScheduleRow, String> {
-        tx.query_row(
+        query_opt(
+            &tx,
             &format!(
                 "SELECT {} FROM schedules s WHERE s.name = ?1",
                 Self::SCHEDULE_COLUMNS
             ),
             [name],
             Self::schedule_row,
-        )
-        .optional()
-        .map_err(sql)?
+        )?
         .ok_or_else(|| format!("schedule_absent: no schedule named {name}"))
     }
 
@@ -4859,14 +4836,12 @@ impl Store {
         now: u64,
     ) -> Result<ScheduleClaim, String> {
         let tx = self.begin_write()?;
-        let current: Option<(String, bool, i64)> = tx
-            .query_row(
-                "SELECT name, enabled, changed_ms FROM schedules WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql)?;
+        let current: Option<(String, bool, i64)> = query_opt(
+            &tx,
+            "SELECT name, enabled, changed_ms FROM schedules WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         let mut claim = ScheduleClaim::default();
         let Some((name, true, current_changed)) = current else {
             return Ok(claim);
@@ -5074,14 +5049,12 @@ impl Store {
         }
         let seq = Self::next_seq(tx)?;
         // A resolution seen first makes a late request arrive resolved.
-        let resolution: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT resolved_ms, resolution FROM inbox_resolutions WHERE source = ?1 AND source_ref = ?2",
-                params![event.source, event.source_ref],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql)?;
+        let resolution: Option<(i64, String)> = query_opt(
+            &tx,
+            "SELECT resolved_ms, resolution FROM inbox_resolutions WHERE source = ?1 AND source_ref = ?2",
+            params![event.source, event.source_ref],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let summary = event
             .summary
             .as_ref()
@@ -5116,23 +5089,16 @@ impl Store {
             // on, and the first end was resolved by the work in between or
             // already read: this end is new to the person. Hooks are not
             // redelivered, so a repeat is a real second end.
-            id = tx
-                .query_row(
-                    "UPDATE inbox_events SET store_seq = ?3, observed_ms = ?4, acked_ms = NULL,
+            id = query_opt(&tx, "UPDATE inbox_events SET store_seq = ?3, observed_ms = ?4, acked_ms = NULL,
                        resolved_ms = NULL, resolution = NULL
                      WHERE source = ?1 AND source_ref = ?2
                        AND (resolution = 'next_turn' OR (resolved_ms IS NULL AND acked_ms IS NOT NULL))
-                     RETURNING id",
-                    params![
+                     RETURNING id", params![
                         event.source,
                         event.source_ref,
                         seq,
                         event.observed_ms as i64
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql)?;
+                    ], |row| row.get(0))?;
         }
         // Also for a repeated callback: a turn can end twice with one ID
         // when another Stop hook made it continue.
@@ -5338,13 +5304,12 @@ impl Store {
     }
 
     fn queue_item_in(tx: &Connection, id: i64, now: u64) -> Result<Option<QueueItem>, String> {
-        tx.query_row(
+        query_opt(
+            &tx,
             &format!("SELECT {QUEUE_COLUMNS} FROM prompt_queue WHERE id = ?1"),
             [id],
             QueueItem::from_row,
         )
-        .optional()
-        .map_err(sql)
         .map(|item| item.map(|item| item.hidden_after(now)))
     }
 
@@ -5752,14 +5717,12 @@ impl Store {
 
     /// The secret `run`'s provider started with, if any.
     pub fn secret(&self, run: &str, provider: &str) -> Result<Option<String>, String> {
-        self.conn
-            .query_row(
-                "SELECT secret FROM provider_secrets WHERE run = ?1 AND provider = ?2",
-                params![run, provider],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)
+        query_opt(
+            &self.conn,
+            "SELECT secret FROM provider_secrets WHERE run = ?1 AND provider = ?2",
+            params![run, provider],
+            |row| row.get(0),
+        )
     }
 
     /// Forgets secrets of runs that are no longer live, after a grace for a
@@ -5824,12 +5787,12 @@ impl Store {
         let tx = self.begin_write()?;
         let mut missing = Vec::new();
         for id in ids {
-            let found: Option<i64> = tx
-                .query_row("SELECT id FROM inbox_events WHERE id = ?1", [id], |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(sql)?;
+            let found: Option<i64> = query_opt(
+                &tx,
+                "SELECT id FROM inbox_events WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
             if found.is_none() {
                 missing.push(*id);
                 continue;
@@ -5860,23 +5823,21 @@ impl Store {
         if !Self::inbox_enabled_in(&tx)? {
             return Err("inbox_off: the inbox is off".into());
         }
-        let matched: Option<i64> = tx
-            .query_row(
-                "UPDATE inbox_events SET acked_ms = COALESCE(acked_ms, ?6)
+        let matched: Option<i64> = query_opt(
+            &tx,
+            "UPDATE inbox_events SET acked_ms = COALESCE(acked_ms, ?6)
                  WHERE id = ?1 AND store_seq = ?2 AND source = ?3 AND pane = ?4 AND run = ?5
                  RETURNING id",
-                params![
-                    target.id,
-                    target.seq,
-                    &target.source,
-                    &target.pane,
-                    &target.run,
-                    now as i64
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
+            params![
+                target.id,
+                target.seq,
+                &target.source,
+                &target.pane,
+                &target.run,
+                now as i64
+            ],
+            |row| row.get(0),
+        )?;
         if matched.is_none() {
             return Err("identity_mismatch: inbox incident changed or disappeared".into());
         }
@@ -5962,26 +5923,20 @@ impl Store {
 
     /// Events newest last; unread and unresolved ones only unless `all`.
     pub fn inbox(&self, all: bool, limit: usize) -> Result<Value, String> {
-        let fence: i64 = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'inbox_fence'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?
-            .unwrap_or(0);
-        let dropped: i64 = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'inbox_dropped'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql)?
-            .unwrap_or(0);
+        let fence: i64 = query_opt(
+            &self.conn,
+            "SELECT value FROM meta WHERE name = 'inbox_fence'",
+            [],
+            |row| row.get(0),
+        )?
+        .unwrap_or(0);
+        let dropped: i64 = query_opt(
+            &self.conn,
+            "SELECT value FROM meta WHERE name = 'inbox_dropped'",
+            [],
+            |row| row.get(0),
+        )?
+        .unwrap_or(0);
         let events = query_vec(&self.conn, "SELECT id, store_seq, source, provider, pane, run, revision, kind, native_ref, summary,
                         observed_ms, acked_ms, resolved_ms, resolution
                  FROM (SELECT * FROM inbox_events
@@ -6112,16 +6067,14 @@ impl Store {
     }
 
     pub fn turn_audit_by_id(&self, id: i64) -> Result<Option<TurnAuditRecord>, String> {
-        self.conn
-            .query_row(
-                "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
+        query_opt(
+            &self.conn,
+            "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
                         risk_score, claim_verified, findings_json, hunks_json, created_ms
                  FROM turn_audits WHERE id = ?1",
-                params![id],
-                row_to_turn_audit,
-            )
-            .optional()
-            .map_err(sql)
+            params![id],
+            row_to_turn_audit,
+        )
     }
 
     pub fn latest_turn_audit(
@@ -6130,34 +6083,28 @@ impl Store {
         pane_id: Option<&str>,
     ) -> Result<Option<TurnAuditRecord>, String> {
         if let Some(run) = run_id.filter(|s| !s.is_empty())
-            && let Some(found) = self
-                .conn
-                .query_row(
-                    "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
+            && let Some(found) = query_opt(
+                &self.conn,
+                "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
                             risk_score, claim_verified, findings_json, hunks_json, created_ms
                      FROM turn_audits WHERE run_id = ?1
                      ORDER BY created_ms DESC, id DESC LIMIT 1",
-                    params![run],
-                    row_to_turn_audit,
-                )
-                .optional()
-                .map_err(sql)?
+                params![run],
+                row_to_turn_audit,
+            )?
         {
             return Ok(Some(found));
         }
         if let Some(pane) = pane_id.filter(|s| !s.is_empty()) {
-            return self
-                .conn
-                .query_row(
-                    "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
+            return query_opt(
+                &self.conn,
+                "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
                             risk_score, claim_verified, findings_json, hunks_json, created_ms
                      FROM turn_audits WHERE pane_id = ?1
                      ORDER BY created_ms DESC, id DESC LIMIT 1",
-                    params![pane],
-                    row_to_turn_audit,
-                )
-                .optional()
-                .map_err(sql);
+                params![pane],
+                row_to_turn_audit,
+            );
         }
         Ok(None)
     }
@@ -6314,16 +6261,9 @@ impl Store {
         &self,
         run_id: &str,
     ) -> Result<Option<CircuitBreakerRecord>, String> {
-        self.conn
-            .query_row(
-                "SELECT run_id, pane_id, recent_trees_json, last_error_hash, same_error_streak,
+        query_opt(&self.conn, "SELECT run_id, pane_id, recent_trees_json, last_error_hash, same_error_streak,
                         no_progress_streak, tripped_reason, tripped_at_ms, bypass_until_turn, updated_ms
-                 FROM circuit_breakers WHERE run_id = ?1",
-                params![run_id],
-                row_to_circuit_breaker,
-            )
-            .optional()
-            .map_err(sql)
+                 FROM circuit_breakers WHERE run_id = ?1", params![run_id], row_to_circuit_breaker)
     }
 
     pub fn upsert_circuit_breaker(&mut self, record: &CircuitBreakerRecord) -> Result<(), String> {
@@ -6367,15 +6307,8 @@ impl Store {
     }
 
     pub fn get_cache_warmth(&self, run_id: &str) -> Result<Option<CacheWarmthRecord>, String> {
-        self.conn
-            .query_row(
-                "SELECT run_id, pane_id, provider, ttl_secs, last_turn_at_ms, est_context_tokens, updated_ms
-                 FROM cache_warmth WHERE run_id = ?1",
-                params![run_id],
-                row_to_cache_warmth,
-            )
-            .optional()
-            .map_err(sql)
+        query_opt(&self.conn, "SELECT run_id, pane_id, provider, ttl_secs, last_turn_at_ms, est_context_tokens, updated_ms
+                 FROM cache_warmth WHERE run_id = ?1", params![run_id], row_to_cache_warmth)
     }
 
     pub fn upsert_cache_warmth(&mut self, record: &CacheWarmthRecord) -> Result<(), String> {
@@ -6415,16 +6348,14 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub fn get_focus_shield(&self) -> Result<FocusShieldRecord, String> {
-        self.conn
-            .query_row(
-                "SELECT active, started_ms, until_ms, reason, updated_ms
+        query_opt(
+            &self.conn,
+            "SELECT active, started_ms, until_ms, reason, updated_ms
                  FROM focus_shield WHERE id = 1",
-                [],
-                row_to_focus_shield,
-            )
-            .optional()
-            .map_err(sql)
-            .map(|opt| opt.unwrap_or_default())
+            [],
+            row_to_focus_shield,
+        )
+        .map(|opt| opt.unwrap_or_default())
     }
 
     pub fn set_focus_shield(&mut self, record: &FocusShieldRecord) -> Result<(), String> {
@@ -6695,16 +6626,14 @@ impl Store {
     }
 
     pub fn get_arena(&self, id: &str) -> Result<Option<ArenaRecord>, String> {
-        self.conn
-            .query_row(
-                "SELECT id, repo_key, base_commit, base_tree_oid, prompt, verify_cmd, status,
+        query_opt(
+            &self.conn,
+            "SELECT id, repo_key, base_commit, base_tree_oid, prompt, verify_cmd, status,
                         winner_racer, created_ms, updated_ms
                  FROM arenas WHERE id = ?1",
-                params![id],
-                row_to_arena,
-            )
-            .optional()
-            .map_err(sql)
+            params![id],
+            row_to_arena,
+        )
     }
 
     pub fn list_arenas(&self, limit: usize) -> Result<Vec<ArenaRecord>, String> {
@@ -6830,18 +6759,16 @@ impl Store {
         run_id: &str,
         turn_seq: u64,
     ) -> Result<Option<DvrTurnRecord>, String> {
-        self.conn
-            .query_row(
-                "SELECT id, run_id, pane_id, turn_seq, provider, prompt_preview, checkpoint_id,
+        query_opt(
+            &self.conn,
+            "SELECT id, run_id, pane_id, turn_seq, provider, prompt_preview, checkpoint_id,
                         tree_oid, audit_verdict, files_changed, terminal_excerpt, pinned,
                         pin_note, created_ms
                  FROM dvr_turns
                  WHERE run_id = ?1 AND turn_seq = ?2",
-                params![run_id, turn_seq as i64],
-                row_to_dvr_turn,
-            )
-            .optional()
-            .map_err(sql)
+            params![run_id, turn_seq as i64],
+            row_to_dvr_turn,
+        )
     }
 
     pub fn set_dvr_turn_pin(
