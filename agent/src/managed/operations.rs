@@ -1211,6 +1211,11 @@ fn open_connection(path: &Path, mode: OpenFlags, busy: Duration) -> Result<Conne
     Ok(conn)
 }
 
+/// Run a statement and return the number of rows it changed.
+fn exec<P: rusqlite::Params>(conn: &Connection, query: &str, params: P) -> Result<usize, String> {
+    conn.execute(query, params).map_err(sql)
+}
+
 /// Run a query that must return exactly one row.
 fn query_one<T, P>(
     conn: &Connection,
@@ -1295,15 +1300,12 @@ fn take_backup(store: &Path) -> Result<PathBuf, String> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
         Duration::from_secs(2),
     )?;
-    let copied = reader
-        .execute("VACUUM INTO ?1", [&target])
-        .map_err(sql)
-        .and_then(|_| {
-            // The directory is owner-only, so the moment before this is not
-            // visible to other users.
-            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("store backup: {error}"))
-        });
+    let copied = exec(&reader, "VACUUM INTO ?1", [&target]).and_then(|_| {
+        // The directory is owner-only, so the moment before this is not
+        // visible to other users.
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("store backup: {error}"))
+    });
     if let Err(error) = copied {
         let _ = fs::remove_file(&backup);
         return Err(error);
@@ -1357,11 +1359,11 @@ fn apply_features(
             .map_err(sql)?;
         if !applied(&tx, name)? {
             tx.execute_batch(schema).map_err(sql)?;
-            tx.execute(
+            exec(
+                &tx,
                 "INSERT INTO schema_features VALUES (?1, ?2)",
                 params![name, now as i64],
-            )
-            .map_err(sql)?;
+            )?;
         }
         tx.commit().map_err(sql)?;
     }
@@ -1628,8 +1630,7 @@ impl Store {
                     tx.execute_batch(V2_SCHEMA).map_err(sql)?;
                     let instance = i64::from_str_radix(&super::nonce()?[..15], 16)
                         .map_err(|error| error.to_string())?;
-                    tx.execute("INSERT INTO meta VALUES ('instance', ?1)", [instance])
-                        .map_err(sql)?;
+                    exec(&tx, "INSERT INTO meta VALUES ('instance', ?1)", [instance])?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                         .map_err(sql)?;
                     tx.commit().map_err(sql)?;
@@ -1725,13 +1726,9 @@ impl Store {
         let evidence = evidence
             .map(Value::to_string)
             .filter(|text| text.len() <= MAX_EVIDENCE);
-        tx.execute(
-            "INSERT INTO receipts (operation_id, ordinal, stage, source, evidence, at_ms, store_seq)
+        exec(&tx, "INSERT INTO receipts (operation_id, ordinal, stage, source, evidence, at_ms, store_seq)
              VALUES (?1, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM receipts WHERE operation_id = ?1),
-                     ?2, ?3, ?4, ?5, ?6)",
-            params![op, stage, source, evidence, now as i64, seq],
-        )
-        .map_err(sql)?;
+                     ?2, ?3, ?4, ?5, ?6)", params![op, stage, source, evidence, now as i64, seq])?;
         Ok(())
     }
 
@@ -1749,15 +1746,15 @@ impl Store {
         now: u64,
     ) -> Result<(i64, bool), String> {
         let tx = self.begin_write()?;
-        tx.execute(
+        exec(
+            &tx,
             "DELETE FROM restore_plans WHERE updated_ms < ?1
              AND (snapshot_sha256 NOT LIKE 'workspace:%' OR NOT EXISTS (
                SELECT 1 FROM restore_targets t WHERE t.plan_id = restore_plans.id
                AND t.stage NOT IN ('ready', 'dismissed')
              ))",
             [now.saturating_sub(RESTORE_KEEP_MS) as i64],
-        )
-        .map_err(sql)?;
+        )?;
         let found: Option<i64> = query_opt(
             &tx,
             "SELECT id FROM restore_plans WHERE snapshot_sha256 = ?1",
@@ -1766,20 +1763,16 @@ impl Store {
         )?;
         let plan = match found {
             Some(id) => {
-                tx.execute(
+                exec(
+                    &tx,
                     "UPDATE restore_plans SET updated_ms = ?2, snapshot_path = ?3 WHERE id = ?1",
                     params![id, now as i64, path],
-                )
-                .map_err(sql)?;
+                )?;
                 (id, false)
             }
             None => {
-                tx.execute(
-                    "INSERT INTO restore_plans (snapshot_sha256, snapshot_path, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?3)",
-                    params![sha256, path, now as i64],
-                )
-                .map_err(sql)?;
+                exec(&tx, "INSERT INTO restore_plans (snapshot_sha256, snapshot_path, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?3)", params![sha256, path, now as i64])?;
                 let id = tx.last_insert_rowid();
                 for (name, target) in legacy {
                     Self::restore_set_in(&tx, id, name, target, now)?;
@@ -1832,12 +1825,12 @@ impl Store {
             .map_err(sql)?;
         let tx = self.begin_write()?;
         for (kind, target, seq) in targets {
-            tx.execute(
+            exec(
+                &tx,
                 "INSERT INTO workspace_closures VALUES (?1,?2,?3,?4,?5,'explicit_delete',?6)
                 ON CONFLICT(source,boot,kind,target,seq) DO NOTHING",
                 params![source, boot, kind, target, *seq as i64, now as i64],
-            )
-            .map_err(sql)?;
+            )?;
         }
         tx.commit().map_err(sql)
     }
@@ -1908,7 +1901,8 @@ impl Store {
             if *slot >= 4096 || *index < 0 {
                 return Err("invalid workspace binding index".into());
             }
-            tx.execute(
+            exec(
+                &tx,
                 "INSERT INTO workspace_bindings VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
                 ON CONFLICT(source,snapshot,slot,boot,pane_id) DO NOTHING",
                 params![
@@ -1922,8 +1916,7 @@ impl Store {
                     pane,
                     link
                 ],
-            )
-            .map_err(sql)?;
+            )?;
         }
         tx.commit().map_err(sql)
     }
@@ -2270,7 +2263,8 @@ impl Store {
         target: &RestoreTarget,
         now: u64,
     ) -> Result<(), String> {
-        tx.execute(
+        exec(
+            &tx,
             "INSERT INTO restore_targets (plan_id, target, name, stage, boot, attempt, start_key,
                pane_id, run, detail, updated_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -2291,13 +2285,12 @@ impl Store {
                 target.detail,
                 now as i64
             ],
-        )
-        .map_err(sql)?;
-        tx.execute(
+        )?;
+        exec(
+            &tx,
             "UPDATE restore_plans SET updated_ms = ?2 WHERE id = ?1",
             params![plan, now as i64],
-        )
-        .map_err(sql)?;
+        )?;
         Ok(())
     }
 
@@ -2384,12 +2377,12 @@ impl Store {
     ) -> Result<(), String> {
         let slot = i64::try_from(slot).map_err(|_| "prompt operation counter exhausted")?;
         Self::check_reader_in(tx)?;
-        tx.execute(
+        exec(
+            &tx,
             "INSERT INTO prompt_sequences (run, sequence) VALUES (?1, ?2)
              ON CONFLICT (run) DO UPDATE SET sequence = MAX(sequence, excluded.sequence)",
             params![run, slot],
-        )
-        .map_err(sql)?;
+        )?;
         Ok(())
     }
 
@@ -2451,14 +2444,14 @@ impl Store {
             // Repair sequence rows written by an earlier C2b binary when an
             // unknown prompt is later proven not to have reached the pane.
             // Do not lower a later terminal sequence.
-            tx.execute(
+            exec(
+                &tx,
                 "DELETE FROM prompt_sequences WHERE run = ?1 AND sequence = ?2",
                 params![
                     run,
                     i64::try_from(slot).map_err(|_| "prompt operation counter exhausted")?
                 ],
-            )
-            .map_err(sql)?;
+            )?;
         }
         tx.commit().map_err(sql)
     }
@@ -2557,12 +2550,10 @@ impl Store {
                     return Err("store_full: the operation store holds 224 MiB of data; resolve or wait for older operations to expire".into());
                 }
                 let seq = Self::next_seq(tx)?;
-                tx.execute(
-                    "INSERT INTO operations (key, namespace, action, client_id, explicit, target, run, boot,
+                exec(&tx, "INSERT INTO operations (key, namespace, action, client_id, explicit, target, run, boot,
                        digest, payload_bytes, state, ticket, attempts, lease_until_ms, owner_pid,
                        created_ms, updated_ms, store_seq)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15, ?15, ?16)",
-                    params![
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15, ?15, ?16)", params![
                         key,
                         new.namespace,
                         new.action,
@@ -2579,9 +2570,7 @@ impl Store {
                         std::process::id() as i64,
                         now as i64,
                         seq
-                    ],
-                )
-                .map_err(sql)?;
+                    ])?;
                 tx.last_insert_rowid()
             }
             Some(record) => {
@@ -2611,11 +2600,9 @@ impl Store {
                     Self::check_capacity_in(tx)?;
                 }
                 let seq = Self::next_seq(tx)?;
-                tx.execute(
-                    "UPDATE operations SET state = ?2, digest = ?3, payload_bytes = ?4, target = ?5,
+                exec(&tx, "UPDATE operations SET state = ?2, digest = ?3, payload_bytes = ?4, target = ?5,
                        ticket = ?6, attempts = attempts + 1, lease_until_ms = ?7, owner_pid = ?8,
-                       updated_ms = ?9, store_seq = ?10, compacted_ms = NULL WHERE id = ?1",
-                    params![
+                       updated_ms = ?9, store_seq = ?10, compacted_ms = NULL WHERE id = ?1", params![
                         record.op,
                         DISPATCHING,
                         new.digest,
@@ -2626,9 +2613,7 @@ impl Store {
                         std::process::id() as i64,
                         now as i64,
                         seq
-                    ],
-                )
-                .map_err(sql)?;
+                    ])?;
                 record.op
             }
         };
@@ -2640,21 +2625,20 @@ impl Store {
         Self::append(tx, op, "accepted_durable", "masil", None, now)?;
         Self::append(tx, op, "dispatch_intent", "masil", Some(&intent), now)?;
         if let Some(queued) = queued {
-            let marked = tx
-                .execute(
-                    "UPDATE prompt_queue SET operation_key = ?1, op_state = ?2, op_updated_ms = ?3,
+            let marked = exec(
+                &tx,
+                "UPDATE prompt_queue SET operation_key = ?1, op_state = ?2, op_updated_ms = ?3,
                        revision = revision + 1, note = NULL, updated_ms = ?3
                      WHERE id = ?4 AND revision = ?5 AND run = ?6",
-                    params![
-                        key,
-                        DISPATCHING,
-                        now as i64,
-                        queued.item,
-                        queued.revision,
-                        queued.run
-                    ],
-                )
-                .map_err(sql)?;
+                params![
+                    key,
+                    DISPATCHING,
+                    now as i64,
+                    queued.item,
+                    queued.revision,
+                    queued.run
+                ],
+            )?;
             // Dropping the transaction undoes the admission.
             if marked != 1 {
                 return Err(
@@ -2764,13 +2748,12 @@ impl Store {
         }
         let mut tx = self.begin_immediate()?;
         let seq = Self::next_seq(&tx)?;
-        let changed = tx
-            .execute(
-                "UPDATE operations SET state = ?3, updated_ms = ?4, store_seq = ?5
+        let changed = exec(
+            &tx,
+            "UPDATE operations SET state = ?3, updated_ms = ?4, store_seq = ?5
                  WHERE id = ?1 AND ticket = ?2 AND state = ?6",
-                params![record.op, record.ticket, state, now as i64, seq, UNKNOWN],
-            )
-            .map_err(sql)?;
+            params![record.op, record.ticket, state, now as i64, seq, UNKNOWN],
+        )?;
         if changed != 1 {
             return Err("operation receipt changed concurrently; query it again".into());
         }
@@ -2827,22 +2810,21 @@ impl Store {
         }
         let mut tx = self.begin_immediate()?;
         let seq = Self::next_seq(&tx)?;
-        let changed = tx
-            .execute(
-                "UPDATE operations SET state = ?3, updated_ms = ?4, store_seq = ?5
+        let changed = exec(
+            &tx,
+            "UPDATE operations SET state = ?3, updated_ms = ?4, store_seq = ?5
                  WHERE id = ?1 AND ticket = ?2 AND state = ?6
                    AND (?7 IS NULL OR lease_until_ms <= ?7)",
-                params![
-                    op,
-                    ticket,
-                    state,
-                    now as i64,
-                    seq,
-                    DISPATCHING,
-                    expired_at.map(|at| at as i64)
-                ],
-            )
-            .map_err(sql)?;
+            params![
+                op,
+                ticket,
+                state,
+                now as i64,
+                seq,
+                DISPATCHING,
+                expired_at.map(|at| at as i64)
+            ],
+        )?;
         if changed != 1 {
             return Err("operation receipt changed concurrently; query it again".into());
         }
@@ -3071,27 +3053,25 @@ impl Store {
             let deletable = (!active && (old || ((over || oversize) && state != UNKNOWN)))
                 || (active && old && automatic && state != UNKNOWN);
             if deletable {
-                tx.execute("DELETE FROM operations WHERE id = ?1", [id])
-                    .map_err(sql)?;
+                exec(&tx, "DELETE FROM operations WHERE id = ?1", [id])?;
                 removed += 1;
                 whole -= i64::from(!compacted);
             } else if active && old && !compacted && state != UNKNOWN {
-                tx.execute("DELETE FROM receipts WHERE operation_id = ?1", [id])
-                    .map_err(sql)?;
-                tx.execute(
+                exec(&tx, "DELETE FROM receipts WHERE operation_id = ?1", [id])?;
+                exec(
+                    &tx,
                     "UPDATE operations SET compacted_ms = ?2 WHERE id = ?1",
                     params![id, now as i64],
-                )
-                .map_err(sql)?;
+                )?;
                 whole -= 1;
             }
         }
-        tx.execute(
+        exec(
+            &tx,
             "INSERT INTO meta VALUES ('pruned_ms', ?1)
              ON CONFLICT (name) DO UPDATE SET value = excluded.value",
             [now as i64],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)?;
         Ok(removed)
     }
@@ -3275,28 +3255,24 @@ impl Store {
         if encoded.len() > VIEW_UI_MAX {
             return Err(format!("agent UI state exceeds {VIEW_UI_MAX} bytes"));
         }
-        tx.execute(
-            "INSERT INTO view_preferences (profile, view, ui, updated_ms) VALUES (?1, NULL, ?2, ?3)
-             ON CONFLICT (profile) DO UPDATE SET ui = excluded.ui, updated_ms = excluded.updated_ms",
-            params![profile, encoded, now as i64],
-        )
-        .map_err(sql)?;
+        exec(&tx, "INSERT INTO view_preferences (profile, view, ui, updated_ms) VALUES (?1, NULL, ?2, ?3)
+             ON CONFLICT (profile) DO UPDATE SET ui = excluded.ui, updated_ms = excluded.updated_ms", params![profile, encoded, now as i64])?;
         Self::retain_view_preferences(&tx, now)?;
         tx.commit().map_err(sql)
     }
 
     fn retain_view_preferences(tx: &rusqlite::Transaction<'_>, now: u64) -> Result<(), String> {
-        tx.execute(
+        exec(
+            &tx,
             "DELETE FROM view_preferences WHERE updated_ms < ?1",
             [now.saturating_sub(VIEW_PREFERENCES_KEEP_MS) as i64],
-        )
-        .map_err(sql)?;
-        tx.execute(
+        )?;
+        exec(
+            &tx,
             "DELETE FROM view_preferences WHERE profile NOT IN (
                SELECT profile FROM view_preferences ORDER BY updated_ms DESC, profile LIMIT ?1)",
             [VIEW_PREFERENCES_MAX],
-        )
-        .map_err(sql)?;
+        )?;
         Ok(())
     }
 
@@ -3386,11 +3362,9 @@ impl Store {
                 }
                 Self::draft_quota_in(&tx, profile, None, bytes)?;
                 let id = super::nonce()?;
-                tx.execute(
-                    "INSERT INTO composer_drafts (id, profile, endpoint_key, pane, boot, generation,
+                exec(&tx, "INSERT INTO composer_drafts (id, profile, endpoint_key, pane, boot, generation,
                        run, provider, label, body, attachments, revision, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)",
-                    params![
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)", params![
                         id,
                         profile,
                         owner.endpoint_key,
@@ -3403,9 +3377,7 @@ impl Store {
                         body,
                         encoded,
                         now as i64
-                    ],
-                )
-                .map_err(sql)?;
+                    ])?;
                 Saved::Kept { id, revision: 1 }
             }
             Some(base) => {
@@ -3423,12 +3395,12 @@ impl Store {
                 }
                 let revision = stored.revision + 1;
                 if empty {
-                    tx.execute("DELETE FROM composer_drafts WHERE id = ?1", [base.id])
-                        .map_err(sql)?;
+                    exec(&tx, "DELETE FROM composer_drafts WHERE id = ?1", [base.id])?;
                     Saved::Cleared
                 } else {
                     Self::draft_quota_in(&tx, profile, Some(base.id), bytes)?;
-                    tx.execute(
+                    exec(
+                        &tx,
                         "UPDATE composer_drafts SET body = ?2, attachments = ?3, provider = ?4,
                            label = ?5, revision = ?6, updated_ms = ?7
                          WHERE id = ?1",
@@ -3441,8 +3413,7 @@ impl Store {
                             revision as i64,
                             now as i64
                         ],
-                    )
-                    .map_err(sql)?;
+                    )?;
                     Saved::Kept {
                         id: base.id.to_owned(),
                         revision,
@@ -3471,8 +3442,7 @@ impl Store {
         match stored {
             None => return Ok(()),
             Some(stored) if stored.revision == base.revision => {
-                tx.execute("DELETE FROM composer_drafts WHERE id = ?1", [base.id])
-                    .map_err(sql)?;
+                exec(&tx, "DELETE FROM composer_drafts WHERE id = ?1", [base.id])?;
             }
             Some(_) => return Err(DRAFT_CHANGED.into()),
         }
@@ -3491,11 +3461,11 @@ impl Store {
         unknown: Option<&str>,
     ) -> Result<(), String> {
         let tx = self.begin_write()?;
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE composer_drafts SET send_unknown = ?3 WHERE id = ?1 AND profile = ?2",
             params![id, profile, unknown],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)
     }
 
@@ -3528,7 +3498,8 @@ impl Store {
             return Err("draft_conflict: this agent already has a draft; send or discard it before adopting another".into());
         }
         let revision = stored.revision + 1;
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE composer_drafts SET endpoint_key = ?2, pane = ?3, boot = ?4, generation = ?5,
                run = ?6, provider = ?7, label = ?8, revision = ?9, updated_ms = ?10
              WHERE id = ?1",
@@ -3544,8 +3515,7 @@ impl Store {
                 revision as i64,
                 now as i64
             ],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)?;
         Ok(Saved::Kept {
             id: base.id.to_owned(),
@@ -3666,14 +3636,10 @@ impl Store {
                 ));
             }
         }
-        tx.execute(
-            "INSERT INTO extensions (name, enabled, state, restarts, window_ms, failed_ms, changed_ms)
+        exec(&tx, "INSERT INTO extensions (name, enabled, state, restarts, window_ms, failed_ms, changed_ms)
              VALUES (?1, ?2, ?3, 0, 0, NULL, ?4)
              ON CONFLICT (name) DO UPDATE SET enabled = ?2, state = ?3, restarts = 0,
-               window_ms = 0, failed_ms = NULL, changed_ms = ?4",
-            params![name, enabled, if enabled { "starting" } else { "disabled" }, now as i64],
-        )
-        .map_err(sql)?;
+               window_ms = 0, failed_ms = NULL, changed_ms = ?4", params![name, enabled, if enabled { "starting" } else { "disabled" }, now as i64])?;
         tx.commit().map_err(sql)
     }
 
@@ -3756,16 +3722,12 @@ impl Store {
     ) -> Result<LinkRow, String> {
         let tx = self.begin_write()?;
         let desired = if connected { "connected" } else { "stopped" };
-        tx.execute(
-            "INSERT INTO remote_links (endpoint, desired, revision, ssh_auth_sock, config_root, changed_ms)
+        exec(&tx, "INSERT INTO remote_links (endpoint, desired, revision, ssh_auth_sock, config_root, changed_ms)
              VALUES (?1, ?2, 1, ?3, ?4, ?5)
              ON CONFLICT (endpoint) DO UPDATE SET desired = ?2, revision = revision + 1,
                ssh_auth_sock = CASE WHEN ?6 THEN ?3 ELSE ssh_auth_sock END,
                config_root = CASE WHEN ?6 THEN ?4 ELSE config_root END,
-               changed_ms = ?5",
-            params![endpoint, desired, ssh_auth_sock, config_root, now as i64, connected],
-        )
-        .map_err(sql)?;
+               changed_ms = ?5", params![endpoint, desired, ssh_auth_sock, config_root, now as i64, connected])?;
         if !connected {
             Self::link_settle_in(&tx, endpoint, "remote_disconnected", now)?;
         }
@@ -3791,12 +3753,12 @@ impl Store {
         if !Self::inbox_table_in(tx)? {
             return Ok(0);
         }
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE inbox_events SET resolved_ms = ?2, resolution = ?3
              WHERE source = ?1 AND resolved_ms IS NULL",
             params![format!("endpoint:{endpoint}"), now as i64, resolution],
         )
-        .map_err(sql)
     }
 
     fn exists_in(conn: &Connection, query: &str) -> Result<bool, String> {
@@ -3914,44 +3876,40 @@ impl Store {
                 // Known already: an event settled while the link was down
                 // and still open there is open again (it was notified once).
                 if seed {
-                    tx.execute(
-                        "UPDATE inbox_events SET resolved_ms = NULL, resolution = NULL
-                         WHERE source = ?1 AND source_ref = ?2 AND resolution = 'remote_disconnected'",
-                        params![source, source_ref],
-                    )
-                    .map_err(sql)?;
+                    exec(&tx, "UPDATE inbox_events SET resolved_ms = NULL, resolution = NULL
+                         WHERE source = ?1 AND source_ref = ?2 AND resolution = 'remote_disconnected'", params![source, source_ref])?;
                 }
                 continue;
             };
             added += 1;
             // What was read or settled there arrives so here.
             if item["read"] == true {
-                tx.execute(
+                exec(
+                    &tx,
                     "UPDATE inbox_events SET acked_ms = ?2 WHERE id = ?1",
                     params![local, now as i64],
-                )
-                .map_err(sql)?;
+                )?;
             }
             if let Some(resolution) = item["resolution"].as_str() {
-                tx.execute(
+                exec(
+                    &tx,
                     "UPDATE inbox_events SET resolved_ms = ?2, resolution = ?3 WHERE id = ?1",
                     params![local, now as i64, resolution],
-                )
-                .map_err(sql)?;
+                )?;
             }
             // A re-armed event: its earlier copy is done.
-            tx.execute(
+            exec(
+                &tx,
                 "UPDATE inbox_events SET resolved_ms = ?3, resolution = 'superseded'
                  WHERE source = ?1 AND source_ref LIKE ?2 AND id != ?4 AND resolved_ms IS NULL",
                 params![source, format!("{instance}:{id}:%"), now as i64, local],
-            )
-            .map_err(sql)?;
+            )?;
         }
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE remote_links SET instance = ?2, cursor = ?3 WHERE endpoint = ?1",
             params![endpoint, instance, cursor],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)?;
         Ok(Some(added))
     }
@@ -3990,13 +3948,12 @@ impl Store {
                 continue;
             };
             if seq <= as_of && !open.contains(&id) {
-                settled += tx
-                    .execute(
-                        "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'remote_resolved'
+                settled += exec(
+                    &tx,
+                    "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'remote_resolved'
                          WHERE id = ?1 AND resolved_ms IS NULL",
-                        params![local, now as i64],
-                    )
-                    .map_err(sql)?;
+                    params![local, now as i64],
+                )?;
             }
         }
         tx.commit().map_err(sql)?;
@@ -4429,11 +4386,11 @@ impl Store {
         if !enabled && Self::notify_enabled_in(&tx)? {
             return Err("inbox_in_use: notifications read the inbox; run `masil-agent agent notify disable` first".into());
         }
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE meta SET value = ?1 WHERE name = 'inbox_enabled'",
             [i64::from(enabled)],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)
     }
 
@@ -4441,12 +4398,11 @@ impl Store {
     /// `audit`, `collision`, `guard`). Returns true if the feature was newly added.
     pub fn enable_coordinator_feature(&mut self, name: &str, now: u64) -> Result<bool, String> {
         let tx = self.begin_write()?;
-        let changed = tx
-            .execute(
-                "INSERT OR IGNORE INTO coordinator_features (name, enabled_ms) VALUES (?1, ?2)",
-                params![name, now as i64],
-            )
-            .map_err(sql)?;
+        let changed = exec(
+            &tx,
+            "INSERT OR IGNORE INTO coordinator_features (name, enabled_ms) VALUES (?1, ?2)",
+            params![name, now as i64],
+        )?;
         tx.commit().map_err(sql)?;
         Ok(changed > 0)
     }
@@ -4454,9 +4410,11 @@ impl Store {
     /// Removes a coordinator feature registration. Returns true if it was present.
     pub fn disable_coordinator_feature(&mut self, name: &str) -> Result<bool, String> {
         let tx = self.begin_write()?;
-        let changed = tx
-            .execute("DELETE FROM coordinator_features WHERE name = ?1", [name])
-            .map_err(sql)?;
+        let changed = exec(
+            &tx,
+            "DELETE FROM coordinator_features WHERE name = ?1",
+            [name],
+        )?;
         tx.commit().map_err(sql)?;
         Ok(changed > 0)
     }
@@ -4481,28 +4439,28 @@ impl Store {
             return Err("inbox_in_use: the inbox was switched off meanwhile; run `masil-agent agent notify enable` again".into());
         }
         if enabled && !Self::notify_enabled_in(&tx)? {
-            tx.execute(
+            exec(
+                &tx,
                 "UPDATE meta SET value = (SELECT value FROM meta WHERE name = 'store_seq')
                  WHERE name = 'notify_seq'",
                 [],
-            )
-            .map_err(sql)?;
+            )?;
         }
         if enabled {
-            tx.execute("DELETE FROM notify_env", []).map_err(sql)?;
+            exec(&tx, "DELETE FROM notify_env", [])?;
             for (name, value) in env {
-                tx.execute(
+                exec(
+                    &tx,
                     "INSERT INTO notify_env (name, value) VALUES (?1, ?2)",
                     params![name, value],
-                )
-                .map_err(sql)?;
+                )?;
             }
         }
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE meta SET value = ?1 WHERE name = 'notify_enabled'",
             [i64::from(enabled)],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)
     }
 
@@ -4615,12 +4573,8 @@ impl Store {
             let outcome = if stale { "skipped_stale" } else { "sending" };
             let mut logged = Vec::new();
             for route in routes {
-                tx.execute(
-                    "INSERT OR IGNORE INTO notify_log (event_id, store_seq, route, created_ms, outcome)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![row.id, row.seq, route, now as i64, outcome],
-                )
-                .map_err(sql)?;
+                exec(&tx, "INSERT OR IGNORE INTO notify_log (event_id, store_seq, route, created_ms, outcome)
+                     VALUES (?1, ?2, ?3, ?4, ?5)", params![row.id, row.seq, route, now as i64, outcome])?;
                 if tx.changes() == 1 {
                     logged.push((route.clone(), tx.last_insert_rowid()));
                 }
@@ -4651,19 +4605,19 @@ impl Store {
         } else {
             latest
         };
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE meta SET value = ?1 WHERE name = 'notify_seq'",
             [cursor],
-        )
-        .map_err(sql)?;
+        )?;
         if !more {
             // Keep the log bounded while here.
-            tx.execute(
+            exec(
+                &tx,
                 "DELETE FROM notify_log WHERE created_ms < ?1
                    OR id <= (SELECT id FROM notify_log ORDER BY id DESC LIMIT 1 OFFSET ?2)",
                 params![now.saturating_sub(NOTIFY_RETENTION_MS) as i64, NOTIFY_KEEP],
-            )
-            .map_err(sql)?;
+            )?;
         }
         tx.commit().map_err(sql)?;
         Ok(more)
@@ -4673,11 +4627,11 @@ impl Store {
     pub fn notify_outcome(&mut self, rows: &[i64], outcome: &str) -> Result<(), String> {
         let tx = self.begin_write()?;
         for row in rows {
-            tx.execute(
+            exec(
+                &tx,
                 "UPDATE notify_log SET outcome = ?2 WHERE id = ?1",
                 params![row, outcome],
-            )
-            .map_err(sql)?;
+            )?;
         }
         tx.commit().map_err(sql)
     }
@@ -4743,13 +4697,12 @@ impl Store {
                 crate::schedule::MAX_SCHEDULES
             ));
         }
-        let inserted = tx
-            .execute(
-                "INSERT INTO schedules (name, spec, action, enabled, created_ms, changed_ms)
+        let inserted = exec(
+            &tx,
+            "INSERT INTO schedules (name, spec, action, enabled, created_ms, changed_ms)
                  VALUES (?1, ?2, ?3, 1, ?4, ?4) ON CONFLICT (name) DO NOTHING",
-                params![name, spec, action.to_string(), now as i64],
-            )
-            .map_err(sql)?;
+            params![name, spec, action.to_string(), now as i64],
+        )?;
         if inserted == 0 {
             return Err(format!("schedule_exists: a schedule named {name} exists"));
         }
@@ -4768,21 +4721,23 @@ impl Store {
     ) -> Result<(), String> {
         let tx = self.begin_write()?;
         Self::schedule_named_in(&tx, name)?;
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE schedules SET enabled = ?2, changed_ms = ?3 WHERE name = ?1",
             params![name, enabled, now as i64],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)
     }
 
     pub fn schedule_remove(&mut self, name: &str) -> Result<(), String> {
         let tx = self.begin_write()?;
         let row = Self::schedule_named_in(&tx, name)?;
-        tx.execute("DELETE FROM schedule_runs WHERE schedule_id = ?1", [row.id])
-            .map_err(sql)?;
-        tx.execute("DELETE FROM schedules WHERE id = ?1", [row.id])
-            .map_err(sql)?;
+        exec(
+            &tx,
+            "DELETE FROM schedule_runs WHERE schedule_id = ?1",
+            [row.id],
+        )?;
+        exec(&tx, "DELETE FROM schedules WHERE id = ?1", [row.id])?;
         tx.commit().map_err(sql)
     }
 
@@ -4849,13 +4804,12 @@ impl Store {
         };
         if let Some(missed) = missed {
             let result = json!({"missed": missed.count, "at_least": missed.at_least});
-            let inserted = tx
-                .execute(
-                    "INSERT INTO schedule_runs (schedule_id, due_ms, state, ended_ms, result)
+            let inserted = exec(
+                &tx,
+                "INSERT INTO schedule_runs (schedule_id, due_ms, state, ended_ms, result)
                      VALUES (?1, ?2, 'missed', ?3, ?4) ON CONFLICT DO NOTHING",
-                    params![id, missed.due_ms, now, result.to_string()],
-                )
-                .map_err(sql)?;
+                params![id, missed.due_ms, now, result.to_string()],
+            )?;
             if inserted == 1 {
                 let source_ref = format!("{id}:{}", missed.due_ms);
                 // The event is a courtesy: a full store keeps the run rows.
@@ -4883,23 +4837,18 @@ impl Store {
             }
         }
         if let Some(due) = run {
-            let inserted = tx
-                .execute(
-                    "INSERT INTO schedule_runs (schedule_id, due_ms, state, started_ms)
+            let inserted = exec(
+                &tx,
+                "INSERT INTO schedule_runs (schedule_id, due_ms, state, started_ms)
                      VALUES (?1, ?2, 'running', ?3) ON CONFLICT DO NOTHING",
-                    params![id, due, now],
-                )
-                .map_err(sql)?;
+                params![id, due, now],
+            )?;
             if inserted == 1 {
                 claim.run = Some(due);
             }
         }
-        tx.execute(
-            "DELETE FROM schedule_runs WHERE schedule_id = ?1 AND id <=
-               (SELECT id FROM schedule_runs WHERE schedule_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
-            params![id, SCHEDULE_RUNS_KEPT],
-        )
-        .map_err(sql)?;
+        exec(&tx, "DELETE FROM schedule_runs WHERE schedule_id = ?1 AND id <=
+               (SELECT id FROM schedule_runs WHERE schedule_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)", params![id, SCHEDULE_RUNS_KEPT])?;
         tx.commit().map_err(sql)?;
         Ok(claim)
     }
@@ -4915,12 +4864,12 @@ impl Store {
         now: u64,
     ) -> Result<(), String> {
         let tx = self.begin_write()?;
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE schedule_runs SET state = ?3, ended_ms = ?4, result = ?5
              WHERE schedule_id = ?1 AND due_ms = ?2 AND state = 'running'",
             params![id, due_ms, state, now as i64, result.to_string()],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)
     }
 
@@ -4928,13 +4877,12 @@ impl Store {
     /// `before_ms`, their outcome is unknown. They are never run again.
     pub fn schedule_settle(&mut self, before_ms: u64, now: u64) -> Result<usize, String> {
         let tx = self.begin_write()?;
-        let settled = tx
-            .execute(
-                "UPDATE schedule_runs SET state = 'unknown', ended_ms = ?2
+        let settled = exec(
+            &tx,
+            "UPDATE schedule_runs SET state = 'unknown', ended_ms = ?2
                  WHERE state = 'running' AND started_ms < ?1",
-                params![before_ms as i64, now as i64],
-            )
-            .map_err(sql)?;
+            params![before_ms as i64, now as i64],
+        )?;
         tx.commit().map_err(sql)?;
         Ok(settled)
     }
@@ -5035,13 +4983,10 @@ impl Store {
             .as_ref()
             .map(Value::to_string)
             .filter(|text| text.len() <= INBOX_SUMMARY_BYTES);
-        let inserted = tx
-            .execute(
-                "INSERT INTO inbox_events (store_seq, source, source_ref, provider, pane, run, revision,
+        let inserted = exec(&tx, "INSERT INTO inbox_events (store_seq, source, source_ref, provider, pane, run, revision,
                    kind, native_ref, summary, observed_ms, resolved_ms, resolution)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT (source, source_ref) DO NOTHING",
-                params![
+                 ON CONFLICT (source, source_ref) DO NOTHING", params![
                     seq,
                     event.source,
                     event.source_ref,
@@ -5055,9 +5000,7 @@ impl Store {
                     event.observed_ms as i64,
                     resolution.as_ref().map(|(at, _)| *at),
                     resolution.as_ref().map(|(_, why)| why.as_str()),
-                ],
-            )
-            .map_err(sql)?;
+                ])?;
         let mut id = (inserted != 0).then(|| tx.last_insert_rowid());
         if id.is_none() && event.source.starts_with("hook:") && event.kind == "turn_completed" {
             // The same turn ends again after another Stop hook made it go
@@ -5081,31 +5024,31 @@ impl Store {
             match event.kind {
                 "blocked" | "approval_requested" | "question_asked" => {
                     // The callback describes the screen's `blocked` more precisely.
-                    tx.execute(
+                    exec(
+                        &tx,
                         "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'covered'
                          WHERE run = ?1 AND source = 'screen' AND kind = 'blocked'
                            AND resolved_ms IS NULL",
                         params![event.run, event.observed_ms as i64],
-                    )
-                    .map_err(sql)?;
+                    )?;
                 }
                 "turn_completed" => {
                     // Nothing in the run waits for the person once its turn
                     // ended, and a screen return to idle is this turn end.
-                    tx.execute(
+                    exec(
+                        &tx,
                         "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'turn_completed'
                          WHERE run = ?1 AND resolved_ms IS NULL
                            AND kind IN ('blocked', 'approval_requested', 'question_asked')",
                         params![event.run, event.observed_ms as i64],
-                    )
-                    .map_err(sql)?;
-                    tx.execute(
+                    )?;
+                    exec(
+                        &tx,
                         "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'covered'
                          WHERE run = ?1 AND source = 'screen' AND kind = 'returned_idle'
                            AND resolved_ms IS NULL",
                         params![event.run, event.observed_ms as i64],
-                    )
-                    .map_err(sql)?;
+                    )?;
                 }
                 _ => {}
             }
@@ -5114,13 +5057,13 @@ impl Store {
         // screen return to idle. Requests of other sessions still wait, and
         // a read again after a restart is not a new turn end.
         if event.source.starts_with("api:") && event.kind == "turn_completed" {
-            tx.execute(
+            exec(
+                &tx,
                 "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'covered'
                  WHERE run = ?1 AND source = 'screen' AND kind = 'returned_idle'
                    AND resolved_ms IS NULL",
                 params![event.run, event.observed_ms as i64],
-            )
-            .map_err(sql)?;
+            )?;
         }
         if id.is_some() {
             Self::inbox_prune_in(tx, event.observed_ms)?;
@@ -5132,23 +5075,23 @@ impl Store {
     /// or resolved events first; unread ones removed over the cap are counted.
     fn inbox_prune_in(tx: &Connection, now: u64) -> Result<(), String> {
         // A resolution waits only for a request that has not arrived yet.
-        tx.execute(
+        exec(
+            &tx,
             "DELETE FROM inbox_resolutions WHERE resolved_ms < ?1",
             [now.saturating_sub(INBOX_RETENTION_MS) as i64],
-        )
-        .map_err(sql)?;
-        tx.execute(
+        )?;
+        exec(
+            &tx,
             "DELETE FROM inbox_resolutions WHERE rowid IN (
                SELECT rowid FROM inbox_resolutions ORDER BY resolved_ms DESC LIMIT -1 OFFSET ?1)",
             [INBOX_KEEP],
-        )
-        .map_err(sql)?;
+        )?;
         let fence = Self::meta_i64(&tx, "inbox_fence")?;
-        tx.execute(
+        exec(
+            &tx,
             "DELETE FROM inbox_events WHERE observed_ms < ?1",
             [now.saturating_sub(INBOX_RETENTION_MS) as i64],
-        )
-        .map_err(sql)?;
+        )?;
         let count: i64 = query_one(&tx, "SELECT COUNT(*) FROM inbox_events", [], |row| {
             row.get(0)
         })?;
@@ -5156,28 +5099,27 @@ impl Store {
             return Ok(());
         }
         let over = count - INBOX_KEEP;
-        let removed_read = tx
-            .execute(
-                "DELETE FROM inbox_events WHERE id IN (
+        let removed_read = exec(
+            &tx,
+            "DELETE FROM inbox_events WHERE id IN (
                    SELECT id FROM inbox_events
                    WHERE acked_ms IS NOT NULL OR resolved_ms IS NOT NULL OR store_seq <= ?1
                    ORDER BY store_seq LIMIT ?2)",
-                params![fence, over],
-            )
-            .map_err(sql)? as i64;
+            params![fence, over],
+        )? as i64;
         let unread = over - removed_read;
         if unread > 0 {
-            tx.execute(
+            exec(
+                &tx,
                 "DELETE FROM inbox_events WHERE id IN (
                    SELECT id FROM inbox_events ORDER BY store_seq LIMIT ?1)",
                 [unread],
-            )
-            .map_err(sql)?;
-            tx.execute(
+            )?;
+            exec(
+                &tx,
                 "UPDATE meta SET value = value + ?1 WHERE name = 'inbox_dropped'",
                 [unread],
-            )
-            .map_err(sql)?;
+            )?;
         }
         Ok(())
     }
@@ -5202,19 +5144,19 @@ impl Store {
             |row| row.get(0),
         )?;
         if known {
-            tx.execute(
+            exec(
+                &tx,
                 "UPDATE inbox_events SET resolved_ms = ?3, resolution = ?4
                  WHERE source = ?1 AND source_ref = ?2 AND resolved_ms IS NULL",
                 params![source, source_ref, now as i64, resolution],
-            )
-            .map_err(sql)?;
+            )?;
         } else {
-            tx.execute(
+            exec(
+                &tx,
                 "INSERT INTO inbox_resolutions VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (source, source_ref) DO NOTHING",
                 params![source, source_ref, now as i64, resolution],
-            )
-            .map_err(sql)?;
+            )?;
             Self::inbox_prune_in(&tx, now)?;
         }
         tx.commit().map_err(sql)
@@ -5233,16 +5175,16 @@ impl Store {
             |row| row.get(0),
         )?;
         if due {
-            tx.execute(
+            exec(
+                &tx,
                 "DELETE FROM prompt_queue WHERE sent_ms IS NOT NULL AND sent_ms <= ?1",
                 [row_before],
-            )
-            .map_err(sql)?;
-            tx.execute(
+            )?;
+            exec(
+                &tx,
                 "UPDATE prompt_queue SET body = NULL WHERE body IS NOT NULL AND sent_ms <= ?1",
                 [body_before],
-            )
-            .map_err(sql)?;
+            )?;
         }
         Ok(())
     }
@@ -5305,12 +5247,12 @@ impl Store {
             [run],
             |row| row.get(0),
         )?;
-        tx.execute(
+        exec(
+            &tx,
             "INSERT INTO prompt_queue (run, pane, provider, position, body, attachments, revision,
                created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
             params![run, pane, provider, position, body, attachments, now as i64],
-        )
-        .map_err(sql)?;
+        )?;
         let id = tx.last_insert_rowid();
         let item = Self::queue_item_in(&tx, id, now)?.ok_or("queue item disappeared")?;
         tx.commit().map_err(sql)?;
@@ -5360,12 +5302,8 @@ impl Store {
         )?;
         for draft in &fresh {
             position += 1;
-            tx.execute(
-                "INSERT INTO prompt_queue (run, pane, provider, position, body, attachments, revision,
-                   created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
-                params![run, pane, provider, position, draft, attachments, now as i64],
-            )
-            .map_err(sql)?;
+            exec(&tx, "INSERT INTO prompt_queue (run, pane, provider, position, body, attachments, revision,
+                   created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)", params![run, pane, provider, position, draft, attachments, now as i64])?;
         }
         tx.commit().map_err(sql)?;
         Ok(fresh.len())
@@ -5411,23 +5349,19 @@ impl Store {
             QueueChange::Body(body) => {
                 let grown = body.len() as i64 - item.body.as_deref().map_or(0, str::len) as i64;
                 Self::queue_quota_in(&tx, &item.run, 0, grown.max(0))?;
-                tx.execute(
+                exec(
+                    &tx,
                     "UPDATE prompt_queue SET body = ?2, revision = revision + 1, updated_ms = ?3
                      WHERE id = ?1",
                     params![id, body, now as i64],
-                )
-                .map_err(sql)?;
+                )?;
             }
             QueueChange::Attachments(attachments) => {
                 let attachments = attachments.to_string();
                 let grown = attachments.len() as i64 - item.attachments.to_string().len() as i64;
                 Self::queue_quota_in(&tx, &item.run, 0, grown.max(0))?;
-                tx.execute(
-                    "UPDATE prompt_queue SET attachments = ?2, revision = revision + 1, updated_ms = ?3
-                     WHERE id = ?1",
-                    params![id, attachments, now as i64],
-                )
-                .map_err(sql)?;
+                exec(&tx, "UPDATE prompt_queue SET attachments = ?2, revision = revision + 1, updated_ms = ?3
+                     WHERE id = ?1", params![id, attachments, now as i64])?;
             }
             QueueChange::Position(position) => {
                 let ids: Vec<i64> = {
@@ -5442,17 +5376,17 @@ impl Store {
                 let mut order = ids;
                 order.insert(at, id);
                 for (index, other) in order.iter().enumerate() {
-                    tx.execute(
+                    exec(
+                        &tx,
                         "UPDATE prompt_queue SET position = ?2 WHERE id = ?1",
                         params![other, index as i64 + 1],
-                    )
-                    .map_err(sql)?;
+                    )?;
                 }
-                tx.execute(
+                exec(
+                    &tx,
                     "UPDATE prompt_queue SET revision = revision + 1, updated_ms = ?2 WHERE id = ?1",
                     params![id, now as i64],
-                )
-                .map_err(sql)?;
+                )?;
             }
         }
         let item = Self::queue_item_in(&tx, id, now)?.ok_or("queue item disappeared")?;
@@ -5479,8 +5413,7 @@ impl Store {
         } else if revision.is_some_and(|revision| revision != item.revision) {
             return Err(QueueItem::stale());
         }
-        tx.execute("DELETE FROM prompt_queue WHERE id = ?1", [id])
-            .map_err(sql)?;
+        exec(&tx, "DELETE FROM prompt_queue WHERE id = ?1", [id])?;
         tx.commit().map_err(sql)
     }
 
@@ -5488,11 +5421,11 @@ impl Store {
     /// its content, so the revision stays.
     pub fn queue_note(&mut self, id: i64, note: &str, now: u64) -> Result<(), String> {
         let tx = self.begin_write()?;
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE prompt_queue SET note = ?2, updated_ms = ?3 WHERE id = ?1",
             params![id, note.chars().take(512).collect::<String>(), now as i64],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)
     }
 
@@ -5543,13 +5476,12 @@ impl Store {
     ) -> Result<bool, String> {
         let tx = self.begin_write()?;
         let seq = Self::next_seq(&tx)?;
-        let changed = tx
-            .execute(
-                "UPDATE operations SET state = ?3, updated_ms = ?4, store_seq = ?5
+        let changed = exec(
+            &tx,
+            "UPDATE operations SET state = ?3, updated_ms = ?4, store_seq = ?5
                  WHERE id = ?1 AND ticket = ?2 AND state = 'interrupt_key_delivered'",
-                params![record.op, record.ticket, stage, now as i64, seq],
-            )
-            .map_err(sql)?;
+            params![record.op, record.ticket, stage, now as i64, seq],
+        )?;
         if changed == 1 {
             Self::append(&tx, record.op, stage, "observation", Some(evidence), now)?;
         }
@@ -5583,13 +5515,12 @@ impl Store {
     ) -> Result<bool, String> {
         let tx = self.begin_write()?;
         let seq = Self::next_seq(&tx)?;
-        let changed = tx
-            .execute(
-                "UPDATE operations SET state = 'native_accepted', updated_ms = ?3, store_seq = ?4
+        let changed = exec(
+            &tx,
+            "UPDATE operations SET state = 'native_accepted', updated_ms = ?3, store_seq = ?4
                  WHERE id = ?1 AND ticket = ?2 AND state = 'delivered'",
-                params![record.op, record.ticket, now as i64, seq],
-            )
-            .map_err(sql)?;
+            params![record.op, record.ticket, now as i64, seq],
+        )?;
         if changed == 1 {
             Self::append(
                 &tx,
@@ -5631,12 +5562,11 @@ impl Store {
             if native.is_some_and(|native| present.contains(&native)) {
                 continue;
             }
-            changed += tx
-                .execute(
-                    "UPDATE inbox_events SET resolved_ms = ?2, resolution = ?3 WHERE id = ?1",
-                    params![id, now as i64, resolution],
-                )
-                .map_err(sql)?;
+            changed += exec(
+                &tx,
+                "UPDATE inbox_events SET resolved_ms = ?2, resolution = ?3 WHERE id = ?1",
+                params![id, now as i64, resolution],
+            )?;
         }
         tx.commit().map_err(sql)?;
         Ok(changed)
@@ -5653,13 +5583,12 @@ impl Store {
         let tx = self.begin_write()?;
         let mut changed = 0;
         for kind in kinds {
-            changed += tx
-                .execute(
-                    "UPDATE inbox_events SET resolved_ms = ?3, resolution = ?4
+            changed += exec(
+                &tx,
+                "UPDATE inbox_events SET resolved_ms = ?3, resolution = ?4
                      WHERE run = ?1 AND kind = ?2 AND resolved_ms IS NULL",
-                    params![run, kind, now as i64, resolution],
-                )
-                .map_err(sql)?;
+                params![run, kind, now as i64, resolution],
+            )?;
         }
         tx.commit().map_err(sql)?;
         Ok(changed)
@@ -5674,12 +5603,12 @@ impl Store {
         now: u64,
     ) -> Result<(), String> {
         let tx = self.begin_write()?;
-        tx.execute(
+        exec(
+            &tx,
             "INSERT INTO provider_secrets VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (run) DO UPDATE SET provider = ?2, secret = ?3, created_ms = ?4",
             params![run, provider, secret, now as i64],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)
     }
 
@@ -5709,9 +5638,7 @@ impl Store {
         for (run, created) in rows {
             let age = now.saturating_sub(created.max(0) as u64);
             if age >= SECRET_RETENTION_MS || (!live.contains(&run) && age >= SECRET_GRACE_MS) {
-                removed += tx
-                    .execute("DELETE FROM provider_secrets WHERE run = ?1", [&run])
-                    .map_err(sql)?;
+                removed += exec(&tx, "DELETE FROM provider_secrets WHERE run = ?1", [&run])?;
             }
         }
         tx.commit().map_err(sql)?;
@@ -5738,14 +5665,13 @@ impl Store {
         if !Self::inbox_enabled_in(&tx)? {
             return Ok(0);
         }
-        let changed = tx
-            .execute(
-                "UPDATE inbox_events SET resolved_ms = ?3, resolution = 'run_ended'
+        let changed = exec(
+            &tx,
+            "UPDATE inbox_events SET resolved_ms = ?3, resolution = 'run_ended'
                  WHERE run = ?1 AND resolved_ms IS NULL AND source != 'operation'
                    AND observed_ms < ?2",
-                params![run, before as i64, now as i64],
-            )
-            .map_err(sql)?;
+            params![run, before as i64, now as i64],
+        )?;
         tx.commit().map_err(sql)?;
         Ok(changed)
     }
@@ -5765,11 +5691,11 @@ impl Store {
                 missing.push(*id);
                 continue;
             }
-            tx.execute(
+            exec(
+                &tx,
                 "UPDATE inbox_events SET acked_ms = ?2 WHERE id = ?1 AND acked_ms IS NULL",
                 params![id, now as i64],
-            )
-            .map_err(sql)?;
+            )?;
         }
         tx.commit().map_err(sql)?;
         Ok(missing)
@@ -5821,14 +5747,13 @@ impl Store {
             Through::Seq(seq) => (seq, i64::MAX),
             Through::Before(at) => (i64::MAX, at as i64),
         };
-        let changed = tx
-            .execute(
-                "UPDATE inbox_events SET acked_ms = ?4
+        let changed = exec(
+            &tx,
+            "UPDATE inbox_events SET acked_ms = ?4
                  WHERE run = ?1 AND source != 'operation' AND acked_ms IS NULL
                    AND store_seq <= ?2 AND observed_ms <= ?3",
-                params![run, seq, before, now as i64],
-            )
-            .map_err(sql)?;
+            params![run, seq, before, now as i64],
+        )?;
         tx.commit().map_err(sql)?;
         Ok(changed)
     }
@@ -5851,11 +5776,11 @@ impl Store {
         let tx = self.begin_write()?;
         let latest = Self::meta_i64(&tx, "store_seq")?;
         let through = through.unwrap_or(latest).min(latest);
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE meta SET value = MAX(value, ?1) WHERE name = 'inbox_fence'",
             [through],
-        )
-        .map_err(sql)?;
+        )?;
         let fence = Self::meta_i64(&tx, "inbox_fence")?;
         tx.commit().map_err(sql)?;
         Ok(fence)
@@ -5878,11 +5803,11 @@ impl Store {
             return Err("inbox_off: the inbox is off".into());
         }
         let latest = Self::meta_i64(&tx, "store_seq")?;
-        tx.execute(
+        exec(
+            &tx,
             "UPDATE meta SET value = MAX(value, ?1) WHERE name = 'inbox_fence'",
             [through.min(latest)],
-        )
-        .map_err(sql)?;
+        )?;
         let fence = Self::meta_i64(&tx, "inbox_fence")?;
         tx.commit().map_err(sql)?;
         Ok(fence)
@@ -5999,7 +5924,8 @@ impl Store {
     pub fn record_turn_audit(&mut self, record: &TurnAuditRecord) -> Result<i64, String> {
         let tx = self.begin_immediate()?;
         let claim_val: Option<i64> = record.claim_verified.map(i64::from);
-        tx.execute(
+        exec(
+            &tx,
             "INSERT INTO turn_audits
              (pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict, risk_score,
               claim_verified, findings_json, hunks_json, created_ms)
@@ -6016,17 +5942,16 @@ impl Store {
                 record.hunks_json,
                 record.created_ms as i64,
             ],
-        )
-        .map_err(sql)?;
+        )?;
         let id = tx.last_insert_rowid();
         // Keep bounded history (newest 500 audits per server store).
-        tx.execute(
+        exec(
+            &tx,
             "DELETE FROM turn_audits WHERE id NOT IN (
                  SELECT id FROM turn_audits ORDER BY id DESC LIMIT 500
              )",
             [],
-        )
-        .map_err(sql)?;
+        )?;
         tx.commit().map_err(sql)?;
         Ok(id)
     }
@@ -6123,9 +6048,7 @@ impl Store {
         record: &CollisionSnapshotRecord,
     ) -> Result<(), String> {
         let (a, b) = canonical_pair(&record.agent_a, &record.agent_b);
-        self.conn
-            .execute(
-                "INSERT INTO collision_snapshots
+        exec(&self.conn, "INSERT INTO collision_snapshots
                  (repo_key, agent_a, agent_b, severity, files_json, details_json, last_warned_ms, computed_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(repo_key, agent_a, agent_b) DO UPDATE SET
@@ -6133,8 +6056,7 @@ impl Store {
                    files_json = excluded.files_json,
                    details_json = excluded.details_json,
                    last_warned_ms = COALESCE(excluded.last_warned_ms, collision_snapshots.last_warned_ms),
-                   computed_ms = excluded.computed_ms",
-                params![
+                   computed_ms = excluded.computed_ms", params![
                     record.repo_key,
                     a,
                     b,
@@ -6143,9 +6065,7 @@ impl Store {
                     record.details_json,
                     record.last_warned_ms.map(|v| v as i64),
                     record.computed_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+                ])?;
         Ok(())
     }
 
@@ -6183,13 +6103,12 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), String> {
         let (a, b) = canonical_pair(agent_a, agent_b);
-        self.conn
-            .execute(
-                "UPDATE collision_snapshots SET last_warned_ms = ?1
+        exec(
+            &self.conn,
+            "UPDATE collision_snapshots SET last_warned_ms = ?1
                  WHERE repo_key = ?2 AND agent_a = ?3 AND agent_b = ?4",
-                params![now_ms as i64, repo_key, a, b],
-            )
-            .map_err(sql)?;
+            params![now_ms as i64, repo_key, a, b],
+        )?;
         Ok(())
     }
 
@@ -6208,13 +6127,12 @@ impl Store {
             .collect();
         for row in existing {
             if !keep.contains(&(row.agent_a.clone(), row.agent_b.clone())) {
-                self.conn
-                    .execute(
-                        "DELETE FROM collision_snapshots
+                exec(
+                    &self.conn,
+                    "DELETE FROM collision_snapshots
                          WHERE repo_key = ?1 AND agent_a = ?2 AND agent_b = ?3",
-                        params![repo_key, row.agent_a, row.agent_b],
-                    )
-                    .map_err(sql)?;
+                    params![repo_key, row.agent_a, row.agent_b],
+                )?;
             }
         }
         Ok(())
@@ -6232,9 +6150,9 @@ impl Store {
     }
 
     pub fn upsert_circuit_breaker(&mut self, record: &CircuitBreakerRecord) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO circuit_breakers
+        exec(
+            &self.conn,
+            "INSERT INTO circuit_breakers
                  (run_id, pane_id, recent_trees_json, last_error_hash, same_error_streak,
                   no_progress_streak, tripped_reason, tripped_at_ms, bypass_until_turn, updated_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -6248,20 +6166,19 @@ impl Store {
                    tripped_at_ms = excluded.tripped_at_ms,
                    bypass_until_turn = excluded.bypass_until_turn,
                    updated_ms = excluded.updated_ms",
-                params![
-                    record.run_id,
-                    record.pane_id,
-                    record.recent_trees_json,
-                    record.last_error_hash,
-                    record.same_error_streak as i64,
-                    record.no_progress_streak as i64,
-                    record.tripped_reason,
-                    record.tripped_at_ms.map(|v| v as i64),
-                    record.bypass_until_turn as i64,
-                    record.updated_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+            params![
+                record.run_id,
+                record.pane_id,
+                record.recent_trees_json,
+                record.last_error_hash,
+                record.same_error_streak as i64,
+                record.no_progress_streak as i64,
+                record.tripped_reason,
+                record.tripped_at_ms.map(|v| v as i64),
+                record.bypass_until_turn as i64,
+                record.updated_ms as i64,
+            ],
+        )?;
         Ok(())
     }
 
@@ -6277,9 +6194,7 @@ impl Store {
     }
 
     pub fn upsert_cache_warmth(&mut self, record: &CacheWarmthRecord) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO cache_warmth
+        exec(&self.conn, "INSERT INTO cache_warmth
                  (run_id, pane_id, provider, ttl_secs, last_turn_at_ms, est_context_tokens, updated_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(run_id) DO UPDATE SET
@@ -6288,8 +6203,7 @@ impl Store {
                    ttl_secs = excluded.ttl_secs,
                    last_turn_at_ms = excluded.last_turn_at_ms,
                    est_context_tokens = excluded.est_context_tokens,
-                   updated_ms = excluded.updated_ms",
-                params![
+                   updated_ms = excluded.updated_ms", params![
                     record.run_id,
                     record.pane_id,
                     record.provider,
@@ -6297,9 +6211,7 @@ impl Store {
                     record.last_turn_at_ms as i64,
                     record.est_context_tokens as i64,
                     record.updated_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+                ])?;
         Ok(())
     }
 
@@ -6324,9 +6236,9 @@ impl Store {
     }
 
     pub fn set_focus_shield(&mut self, record: &FocusShieldRecord) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO focus_shield (id, active, started_ms, until_ms, reason, updated_ms)
+        exec(
+            &self.conn,
+            "INSERT INTO focus_shield (id, active, started_ms, until_ms, reason, updated_ms)
                  VALUES (1, ?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(id) DO UPDATE SET
                    active = excluded.active,
@@ -6334,15 +6246,14 @@ impl Store {
                    until_ms = excluded.until_ms,
                    reason = excluded.reason,
                    updated_ms = excluded.updated_ms",
-                params![
-                    i64::from(record.active),
-                    record.started_ms.map(|v| v as i64),
-                    record.until_ms.map(|v| v as i64),
-                    record.reason,
-                    record.updated_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+            params![
+                i64::from(record.active),
+                record.started_ms.map(|v| v as i64),
+                record.until_ms.map(|v| v as i64),
+                record.reason,
+                record.updated_ms as i64,
+            ],
+        )?;
         Ok(())
     }
 
@@ -6354,13 +6265,12 @@ impl Store {
         summary_json: Option<&str>,
         created_ms: u64,
     ) -> Result<i64, String> {
-        self.conn
-            .execute(
-                "INSERT INTO focus_held_events (pane_id, run_id, kind, summary_json, created_ms)
+        exec(
+            &self.conn,
+            "INSERT INTO focus_held_events (pane_id, run_id, kind, summary_json, created_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![pane_id, run_id, kind, summary_json, created_ms as i64],
-            )
-            .map_err(sql)?;
+            params![pane_id, run_id, kind, summary_json, created_ms as i64],
+        )?;
         let id = self.conn.last_insert_rowid();
         let _ = self.conn.execute(
             "DELETE FROM focus_held_events WHERE id NOT IN (
@@ -6419,9 +6329,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn clear_focus_held_events(&mut self) -> Result<usize, String> {
-        self.conn
-            .execute("DELETE FROM focus_held_events", [])
-            .map_err(sql)
+        exec(&self.conn, "DELETE FROM focus_held_events", [])
     }
 
     // ------------------------------------------------------------------
@@ -6429,9 +6337,9 @@ impl Store {
     // ------------------------------------------------------------------
 
     pub fn upsert_permission_policy(&mut self, rec: &PermissionPolicyRecord) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO permission_policies
+        exec(
+            &self.conn,
+            "INSERT INTO permission_policies
                  (id, scope, match_json, max_risk, action, enabled, source, created_ms, updated_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
@@ -6442,19 +6350,18 @@ impl Store {
                    enabled = excluded.enabled,
                    source = excluded.source,
                    updated_ms = excluded.updated_ms",
-                params![
-                    rec.id,
-                    rec.scope,
-                    rec.match_json,
-                    rec.max_risk,
-                    rec.action,
-                    i64::from(rec.enabled),
-                    rec.source,
-                    rec.created_ms as i64,
-                    rec.updated_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+            params![
+                rec.id,
+                rec.scope,
+                rec.match_json,
+                rec.max_risk,
+                rec.action,
+                i64::from(rec.enabled),
+                rec.source,
+                rec.created_ms as i64,
+                rec.updated_ms as i64,
+            ],
+        )?;
         Ok(())
     }
 
@@ -6464,10 +6371,11 @@ impl Store {
     }
 
     pub fn remove_permission_policy(&mut self, id: &str) -> Result<bool, String> {
-        let n = self
-            .conn
-            .execute("DELETE FROM permission_policies WHERE id = ?1", params![id])
-            .map_err(sql)?;
+        let n = exec(
+            &self.conn,
+            "DELETE FROM permission_policies WHERE id = ?1",
+            params![id],
+        )?;
         Ok(n > 0)
     }
 
@@ -6477,38 +6385,35 @@ impl Store {
         enabled: bool,
         now_ms: u64,
     ) -> Result<bool, String> {
-        let n = self
-            .conn
-            .execute(
-                "UPDATE permission_policies SET enabled = ?2, updated_ms = ?3 WHERE id = ?1",
-                params![id, i64::from(enabled), now_ms as i64],
-            )
-            .map_err(sql)?;
+        let n = exec(
+            &self.conn,
+            "UPDATE permission_policies SET enabled = ?2, updated_ms = ?3 WHERE id = ?1",
+            params![id, i64::from(enabled), now_ms as i64],
+        )?;
         Ok(n > 0)
     }
 
     pub fn record_permission_audit(&mut self, rec: &PermissionAuditRecord) -> Result<i64, String> {
-        self.conn
-            .execute(
-                "INSERT INTO permission_audit_log
+        exec(
+            &self.conn,
+            "INSERT INTO permission_audit_log
                  (run_id, pane_id, rule_id, provider, command, risk_tier, decision,
                   prompt_digest, screen_excerpt, revoked_ms, created_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    rec.run_id,
-                    rec.pane_id,
-                    rec.rule_id,
-                    rec.provider,
-                    rec.command,
-                    rec.risk_tier,
-                    rec.decision,
-                    rec.prompt_digest,
-                    rec.screen_excerpt,
-                    rec.revoked_ms.map(|v| v as i64),
-                    rec.created_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+            params![
+                rec.run_id,
+                rec.pane_id,
+                rec.rule_id,
+                rec.provider,
+                rec.command,
+                rec.risk_tier,
+                rec.decision,
+                rec.prompt_digest,
+                rec.screen_excerpt,
+                rec.revoked_ms.map(|v| v as i64),
+                rec.created_ms as i64,
+            ],
+        )?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -6547,13 +6452,12 @@ impl Store {
         rule_id: &str,
         now_ms: u64,
     ) -> Result<usize, String> {
-        self.conn
-            .execute(
-                "UPDATE permission_audit_log SET revoked_ms = ?2
+        exec(
+            &self.conn,
+            "UPDATE permission_audit_log SET revoked_ms = ?2
                  WHERE rule_id = ?1 AND revoked_ms IS NULL",
-                params![rule_id, now_ms as i64],
-            )
-            .map_err(sql)
+            params![rule_id, now_ms as i64],
+        )
     }
 
     // ------------------------------------------------------------------
@@ -6561,9 +6465,9 @@ impl Store {
     // ------------------------------------------------------------------
 
     pub fn upsert_arena(&mut self, rec: &ArenaRecord) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO arenas
+        exec(
+            &self.conn,
+            "INSERT INTO arenas
                  (id, repo_key, base_commit, base_tree_oid, prompt, verify_cmd, status,
                   winner_racer, created_ms, updated_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -6573,20 +6477,19 @@ impl Store {
                    status = excluded.status,
                    winner_racer = excluded.winner_racer,
                    updated_ms = excluded.updated_ms",
-                params![
-                    rec.id,
-                    rec.repo_key,
-                    rec.base_commit,
-                    rec.base_tree_oid,
-                    rec.prompt,
-                    rec.verify_cmd,
-                    rec.status,
-                    rec.winner_racer,
-                    rec.created_ms as i64,
-                    rec.updated_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+            params![
+                rec.id,
+                rec.repo_key,
+                rec.base_commit,
+                rec.base_tree_oid,
+                rec.prompt,
+                rec.verify_cmd,
+                rec.status,
+                rec.winner_racer,
+                rec.created_ms as i64,
+                rec.updated_ms as i64,
+            ],
+        )?;
         Ok(())
     }
 
@@ -6614,9 +6517,9 @@ impl Store {
     }
 
     pub fn upsert_arena_racer(&mut self, rec: &ArenaRacerRecord) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO arena_racers
+        exec(
+            &self.conn,
+            "INSERT INTO arena_racers
                  (arena_id, racer_name, provider, model, worktree_id, pane_id, run_id, status,
                   elapsed_ms, verify_exit_code, audit_verdict, files_changed, insertions, deletions)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
@@ -6632,24 +6535,23 @@ impl Store {
                    files_changed = excluded.files_changed,
                    insertions = excluded.insertions,
                    deletions = excluded.deletions",
-                params![
-                    rec.arena_id,
-                    rec.racer_name,
-                    rec.provider,
-                    rec.model,
-                    rec.worktree_id,
-                    rec.pane_id,
-                    rec.run_id,
-                    rec.status,
-                    rec.elapsed_ms.map(|v| v as i64),
-                    rec.verify_exit_code,
-                    rec.audit_verdict,
-                    rec.files_changed,
-                    rec.insertions,
-                    rec.deletions,
-                ],
-            )
-            .map_err(sql)?;
+            params![
+                rec.arena_id,
+                rec.racer_name,
+                rec.provider,
+                rec.model,
+                rec.worktree_id,
+                rec.pane_id,
+                rec.run_id,
+                rec.status,
+                rec.elapsed_ms.map(|v| v as i64),
+                rec.verify_exit_code,
+                rec.audit_verdict,
+                rec.files_changed,
+                rec.insertions,
+                rec.deletions,
+            ],
+        )?;
         Ok(())
     }
 
@@ -6670,9 +6572,7 @@ impl Store {
     // ------------------------------------------------------------------
 
     pub fn upsert_dvr_turn(&mut self, rec: &DvrTurnRecord) -> Result<i64, String> {
-        self.conn
-            .execute(
-                "INSERT INTO dvr_turns
+        exec(&self.conn, "INSERT INTO dvr_turns
                  (run_id, pane_id, turn_seq, provider, prompt_preview, checkpoint_id, tree_oid,
                   audit_verdict, files_changed, terminal_excerpt, pinned, pin_note, created_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -6683,8 +6583,7 @@ impl Store {
                    tree_oid = excluded.tree_oid,
                    audit_verdict = COALESCE(excluded.audit_verdict, dvr_turns.audit_verdict),
                    files_changed = excluded.files_changed,
-                   terminal_excerpt = COALESCE(excluded.terminal_excerpt, dvr_turns.terminal_excerpt)",
-                params![
+                   terminal_excerpt = COALESCE(excluded.terminal_excerpt, dvr_turns.terminal_excerpt)", params![
                     rec.run_id,
                     rec.pane_id,
                     rec.turn_seq as i64,
@@ -6698,9 +6597,7 @@ impl Store {
                     i64::from(rec.pinned),
                     rec.pin_note,
                     rec.created_ms as i64,
-                ],
-            )
-            .map_err(sql)?;
+                ])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -6743,14 +6640,12 @@ impl Store {
         pinned: bool,
         pin_note: Option<&str>,
     ) -> Result<bool, String> {
-        let n = self
-            .conn
-            .execute(
-                "UPDATE dvr_turns SET pinned = ?3, pin_note = ?4
+        let n = exec(
+            &self.conn,
+            "UPDATE dvr_turns SET pinned = ?3, pin_note = ?4
                  WHERE run_id = ?1 AND turn_seq = ?2",
-                params![run_id, turn_seq as i64, i64::from(pinned), pin_note],
-            )
-            .map_err(sql)?;
+            params![run_id, turn_seq as i64, i64::from(pinned), pin_note],
+        )?;
         Ok(n > 0)
     }
 
@@ -6761,10 +6656,9 @@ impl Store {
         run_id: &str,
         keep_unpinned: usize,
     ) -> Result<usize, String> {
-        let n = self
-            .conn
-            .execute(
-                "DELETE FROM dvr_turns
+        let n = exec(
+            &self.conn,
+            "DELETE FROM dvr_turns
                  WHERE run_id = ?1
                    AND pinned = 0
                    AND id NOT IN (
@@ -6773,9 +6667,8 @@ impl Store {
                      ORDER BY turn_seq DESC
                      LIMIT ?2
                    )",
-                params![run_id, keep_unpinned as i64],
-            )
-            .map_err(sql)?;
+            params![run_id, keep_unpinned as i64],
+        )?;
         Ok(n)
     }
 
