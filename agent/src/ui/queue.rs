@@ -1083,9 +1083,14 @@ fn edit(text: &mut String, cursor: &mut usize, key: KeyEvent, limit: usize, line
 /// A refusal because the item changed, was sent or settled, is being sent,
 /// or belongs to an earlier run since the window showed it.
 fn moved_on(error: &str) -> bool {
-    ["queue_stale", "queue_held", "queue_not_staged", "queue_sending"]
-        .iter()
-        .any(|code| error.starts_with(code))
+    [
+        "queue_stale",
+        "queue_held",
+        "queue_not_staged",
+        "queue_sending",
+    ]
+    .iter()
+    .any(|code| error.starts_with(code))
 }
 
 /// Adds typed or pasted text at `cursor`: line breaks (CRLF and CR as LF)
@@ -1190,7 +1195,10 @@ mod tests {
                 QueueOutcome::None
             ));
             let notice = window.notice.clone().expect("a reason");
-            assert!(notice.contains("operation resolve run:r1/prompt/q1"), "{notice}");
+            assert!(
+                notice.contains("operation resolve run:r1/prompt/q1"),
+                "{notice}"
+            );
         }
         // A sent item whose body was cleared cannot be copied.
         key(&mut window, KeyCode::Down, KeyModifiers::NONE);
@@ -1228,12 +1236,22 @@ mod tests {
         key(&mut window, KeyCode::Char('a'), KeyModifiers::NONE);
         window.handle(Event::Paste("/no/such".into()));
         key(&mut window, KeyCode::Enter, KeyModifiers::NONE);
-        window.finished("attached", Err("attachment_missing: /no/such: gone"), "gone".into());
+        window.finished(
+            "attached",
+            Err("attachment_missing: /no/such: gone"),
+            "gone".into(),
+        );
         assert!(matches!(&window.mode, Mode::Attach { text, .. } if text == "/no/such"));
         key(&mut window, KeyCode::Enter, KeyModifiers::NONE);
         window.finished("attached", Err("queue_stale: changed"), "changed".into());
         assert!(matches!(window.mode, Mode::List));
-        assert!(window.notice.clone().unwrap().contains("press the key again"));
+        assert!(
+            window
+                .notice
+                .clone()
+                .unwrap()
+                .contains("press the key again")
+        );
     }
 
     #[test]

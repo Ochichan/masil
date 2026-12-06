@@ -738,6 +738,24 @@ impl Client {
         Err(Error::Protocol("invalid retire response".into()))
     }
 
+    /// Retires a receipt after its outcome is durable. A failure only marks
+    /// the connection broken so the next coordinator reconciles; it returns
+    /// whether the core retired the receipt.
+    async fn retire_or_break(
+        &mut self,
+        operation_key: &OperationKey,
+        ticket: DispatchTicket,
+        result_digest: &str,
+        store_revision: u64,
+    ) -> bool {
+        let retired = self
+            .retire_receipt(operation_key, ticket, result_digest, store_revision)
+            .await
+            .is_ok();
+        self.broken |= !retired;
+        retired
+    }
+
     /// Publishes one status summary value, or clears the key when `value` is
     /// None. Revisions rise with every request on this connection, so a
     /// later value always wins at the core. Returns whether the core's
@@ -3220,13 +3238,11 @@ impl CoordinatorActions {
                         ));
                     }
                 };
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
+                if !core
+                    .retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
                     .await
-                    .is_err()
                 {
                     // Do not send the Enter on a connection that failed.
-                    core.broken = true;
                     return Err(Self::finish_paste_only(
                         &mut store,
                         core,
@@ -3269,13 +3285,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the prompt input_commit applied, but its durable receipt could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 if super::observe::observable(&current) {
                     crate::coordinator::poke(&self.socket);
                 }
@@ -4175,13 +4186,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the launch result could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 Ok(outcome)
             }
             Err(LaunchFinish::CwdRejected { reason, stage }) => {
@@ -4197,13 +4203,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the cwd rejection could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 match removal {
                     Ok(()) => Err(format!("cwd_rejected: the agent was not started: {reason}")),
                     Err(error) => Err(format!(
@@ -4414,43 +4415,9 @@ impl CoordinatorActions {
                 Some(ticket),
                 Some(result_digest),
             ),
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before launch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::IdempotencyConflict => (
-                UNKNOWN,
-                "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                None,
-                None,
-            ),
-            LedgerResult::ReceiptNotRetained => (
-                UNKNOWN,
-                "outcome_unknown: receipt_not_retained: the core ledger cannot prove this launch result".into(),
-                None,
-                None,
-            ),
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid launch ledger result".into()),
+            other => ledger_without_receipt(&other, "launch", "launch")
+                .map(|(state, message)| (state, message, None, None))
+                .ok_or("invalid launch ledger result")?,
         };
         let evidence = json!({"path": "core_ledger", "result": message});
         let record = Self::finish_admitted(
@@ -4461,13 +4428,9 @@ impl CoordinatorActions {
             &evidence,
             "the core returned a launch result, but its receipt could not be committed",
         )?;
-        if let (Some(core_ticket), Some(digest)) = (core_ticket, digest)
-            && core
-                .retire_receipt(key, core_ticket, &digest, record.updated_ms)
-                .await
-                .is_err()
-        {
-            core.broken = true;
+        if let (Some(core_ticket), Some(digest)) = (core_ticket, digest) {
+            core.retire_or_break(key, core_ticket, &digest, record.updated_ms)
+                .await;
         }
         Err(message)
     }
@@ -4605,49 +4568,13 @@ impl CoordinatorActions {
                     evidence,
                 )
             }
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before prompt input_commit".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "ledger_full"}),
-            ),
-            LedgerResult::IdempotencyConflict => (
-                UNKNOWN,
-                "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "idempotency_conflict"}),
-            ),
-            LedgerResult::ReceiptNotRetained => (
-                UNKNOWN,
-                "outcome_unknown: receipt_not_retained: the core ledger cannot prove this prompt result".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "receipt_not_retained"}),
-            ),
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "ticket_gap"}),
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "epoch_closed"}),
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "epoch_unknown"}),
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid prompt ledger result".into()),
+            other => {
+                let (state, message) =
+                    ledger_without_receipt(&other, "prompt input_commit", "prompt")
+                        .ok_or("invalid prompt ledger result")?;
+                let evidence = json!({"path": "core_ledger", "result": other.result_text()});
+                (state, message, None, None, evidence)
+            }
         };
         let record = Self::finish_prompt_admitted(
             store,
@@ -4826,13 +4753,8 @@ impl CoordinatorActions {
                         &evidence,
                         "an interrupt key applied, but its durable receipt could not be committed",
                     )?;
-                    if core
-                        .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                        .await
-                        .is_err()
-                    {
-                        core.broken = true;
-                    }
+                    core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                        .await;
                     return Ok(receipt(&record));
                 }
                 Ok(LedgerResult::Applied {
@@ -4867,13 +4789,8 @@ impl CoordinatorActions {
                             );
                         }
                     };
-                    if core
-                        .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                        .await
-                        .is_err()
-                    {
-                        core.broken = true;
-                    }
+                    core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                        .await;
                 }
                 Ok(result) => {
                     return self
@@ -5023,13 +4940,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the pane closed, but its durable receipt could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 Ok(receipt(&record))
             }
             Ok(result) => {
@@ -5172,47 +5084,9 @@ impl CoordinatorActions {
                 Some(ticket),
                 Some(result_digest),
             ),
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before the action".into(),
-                None,
-                None,
-            ),
-            LedgerResult::IdempotencyConflict => {
-                (
-                    UNKNOWN,
-                    "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                    None,
-                    None,
-                )
-            }
-            LedgerResult::ReceiptNotRetained => {
-                (
-                    UNKNOWN,
-                    "outcome_unknown: receipt_not_retained: the core ledger cannot prove this action result".into(),
-                    None,
-                    None,
-                )
-            }
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid durable result".into()),
+            other => ledger_without_receipt(&other, "the action", "action")
+                .map(|(state, message)| (state, message, None, None))
+                .ok_or("invalid durable result")?,
         };
         let state = if partial {
             "interrupt_partial"
@@ -7005,6 +6879,45 @@ fn prompt_core_state(record: &Record, result: &LedgerResult) -> Option<&'static 
         | LedgerResult::EpochClosed
         | LedgerResult::EpochUnknown => None,
     }
+}
+
+/// State and message for a ledger answer that names no ticket result.
+/// `before` completes "the core ledger is full before ..."; `proves` names
+/// the result the core cannot prove. `None` for the answers that carry one.
+fn ledger_without_receipt(
+    result: &LedgerResult,
+    before: &str,
+    proves: &str,
+) -> Option<(&'static str, String)> {
+    Some(match result {
+        LedgerResult::LedgerFull => (
+            "not_applied",
+            format!("ledger_full: the core ledger is full before {before}"),
+        ),
+        LedgerResult::IdempotencyConflict => (
+            UNKNOWN,
+            "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
+        ),
+        LedgerResult::ReceiptNotRetained => (
+            UNKNOWN,
+            format!("outcome_unknown: receipt_not_retained: the core ledger cannot prove this {proves} result"),
+        ),
+        LedgerResult::TicketGap => (
+            UNKNOWN,
+            "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
+        ),
+        LedgerResult::EpochClosed => (
+            UNKNOWN,
+            "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
+        ),
+        LedgerResult::EpochUnknown => (
+            UNKNOWN,
+            "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
+        ),
+        LedgerResult::Applied { .. }
+        | LedgerResult::RejectedBeforeEffect { .. }
+        | LedgerResult::NotApplied { .. } => return None,
+    })
 }
 
 fn ledger_result_evidence(entry: &LedgerEntry) -> Value {
