@@ -158,6 +158,29 @@ pub(crate) struct Preconditions {
 }
 
 impl Preconditions {
+    /// Preconditions that name only the pane identity; every native-state
+    /// guard is left open.
+    fn pane_only(
+        core_boot_id: String,
+        pane_id: String,
+        pty_generation: String,
+        focus_membership: Option<FocusMembership>,
+    ) -> Self {
+        Self {
+            core_boot_id,
+            pane_id,
+            pty_generation,
+            foreground_pgid: String::new(),
+            current_command: String::new(),
+            meta_digest: String::new(),
+            tracked_digest: None,
+            expected_output_generation: None,
+            expected_title: None,
+            expected_progress: None,
+            focus_membership,
+        }
+    }
+
     fn target(&self, include_focus_membership: bool) -> Value {
         let mut target = json!({
             "core_boot_id": self.core_boot_id,
@@ -2895,19 +2918,12 @@ impl CoordinatorActions {
             ticket,
             payload_digest: digest(&wire.to_string()),
             retain: false,
-            preconditions: Preconditions {
-                core_boot_id: action.expected_core_boot_id.clone(),
-                pane_id: action.pane.clone(),
-                pty_generation: action.generation.clone(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-                focus_membership: action.membership.clone(),
-            },
+            preconditions: Preconditions::pane_only(
+                action.expected_core_boot_id.clone(),
+                action.pane.clone(),
+                action.generation.clone(),
+                action.membership.clone(),
+            ),
             launch_target: None,
             focus: true,
             action: wire,
@@ -3974,19 +3990,12 @@ impl CoordinatorActions {
             action["restore_slot"] = json!(request.restore_slot.as_deref().unwrap_or_default());
         }
         let payload_digest = digest(&action.to_string());
-        let unused_preconditions = Preconditions {
-            core_boot_id: core.core_boot_id().to_owned(),
-            pane_id: String::new(),
-            pty_generation: String::new(),
-            foreground_pgid: String::new(),
-            current_command: String::new(),
-            meta_digest: String::new(),
-            tracked_digest: None,
-            expected_output_generation: None,
-            expected_title: None,
-            expected_progress: None,
-            focus_membership: None,
-        };
+        let unused_preconditions = Preconditions::pane_only(
+            core.core_boot_id().to_owned(),
+            String::new(),
+            String::new(),
+            None,
+        );
         let mut guarded = GuardedAction {
             operation_key: key.clone(),
             ticket: core_ticket,
@@ -7638,19 +7647,12 @@ mod tests {
             ticket: DispatchTicket { epoch: 1, seq: 0 },
             payload_digest: digest("x"),
             retain: true,
-            preconditions: Preconditions {
-                core_boot_id: "boot".into(),
-                pane_id: String::new(),
-                pty_generation: String::new(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-                focus_membership: None,
-            },
+            preconditions: Preconditions::pane_only(
+                "boot".into(),
+                String::new(),
+                String::new(),
+                None,
+            ),
             launch_target: Some(LaunchTarget::Pane {
                 core_boot_id: "boot".into(),
                 pane_id: action.target,
@@ -8394,19 +8396,12 @@ mod tests {
             ticket: DispatchTicket { epoch: 1, seq: 0 },
             payload_digest: digest("x"),
             retain: false,
-            preconditions: Preconditions {
-                core_boot_id: action.expected_core_boot_id.clone(),
-                pane_id: action.pane.clone(),
-                pty_generation: action.generation.clone(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-                focus_membership: action.membership.clone(),
-            },
+            preconditions: Preconditions::pane_only(
+                action.expected_core_boot_id.clone(),
+                action.pane.clone(),
+                action.generation.clone(),
+                action.membership.clone(),
+            ),
             launch_target: None,
             focus: true,
             action: action.wire(),
@@ -9906,6 +9901,20 @@ mod tests {
         note(store, ticket, "core_action_result", evidence);
     }
 
+    fn enter_intent_noted(store: &mut Store, ticket: &Ticket) {
+        note(
+            store,
+            ticket,
+            "core_dispatch_ticket",
+            enter_intent_evidence(),
+        );
+    }
+
+    fn pasted_then_enter_intent(store: &mut Store, ticket: &Ticket) {
+        pasted_result(store, ticket);
+        enter_intent_noted(store, ticket);
+    }
+
     #[tokio::test]
     async fn w1_a_retained_paste_with_no_recorded_result_stays_unknown() {
         for unknown in [false, true] {
@@ -9935,15 +9944,7 @@ mod tests {
         for unknown in [false, true] {
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![],
                 vec![(ENTER, "not_applied")],
             )
@@ -9965,15 +9966,7 @@ mod tests {
     async fn w3_an_enter_the_core_cannot_vouch_for_is_unknown_not_paste_only() {
         let record = reconcile_case(
             true,
-            |store, ticket| {
-                pasted_result(store, ticket);
-                note(
-                    store,
-                    ticket,
-                    "core_dispatch_ticket",
-                    enter_intent_evidence(),
-                );
-            },
+            pasted_then_enter_intent,
             vec![],
             vec![(ENTER, "receipt_not_retained")],
         )
@@ -9997,20 +9990,7 @@ mod tests {
                 if !paste_first {
                     retained.reverse();
                 }
-                let record = reconcile_case(
-                    unknown,
-                    |store, ticket| {
-                        note(
-                            store,
-                            ticket,
-                            "core_dispatch_ticket",
-                            enter_intent_evidence(),
-                        );
-                    },
-                    retained,
-                    vec![],
-                )
-                .await;
+                let record = reconcile_case(unknown, enter_intent_noted, retained, vec![]).await;
                 assert_eq!(
                     record.state, "delivered",
                     "unknown={unknown} first={paste_first}"
@@ -10019,15 +9999,7 @@ mod tests {
             // The paste's result is in SQLite and only the Enter is retained.
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![entry(ENTER, applied(ENTER, None))],
                 vec![],
             )
@@ -10042,13 +10014,7 @@ mod tests {
             let record = reconcile_case(
                 unknown,
                 |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
+                    pasted_then_enter_intent(store, ticket);
                     note(
                         store,
                         ticket,
@@ -10074,15 +10040,7 @@ mod tests {
             };
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![entry(ENTER, rejected)],
                 vec![],
             )
@@ -10119,13 +10077,7 @@ mod tests {
     async fn w9_a_rejection_the_coordinator_recorded_is_not_recorded_again() {
         let (mut store, directory) = temp_store();
         let ticket = admit_two_step(&mut store);
-        pasted_result(&mut store, &ticket);
-        note(
-            &mut store,
-            &ticket,
-            "core_dispatch_ticket",
-            enter_intent_evidence(),
-        );
+        pasted_then_enter_intent(&mut store, &ticket);
         // What `two_step_enter` writes for a rejected Enter.
         let (mut core, _frames) = test_client();
         let mut extra = core_result_evidence(
