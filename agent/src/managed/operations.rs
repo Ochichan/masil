@@ -1168,6 +1168,38 @@ fn sql(error: rusqlite::Error) -> String {
     format!("operation store: {error}")
 }
 
+/// Prepare `query`, run it with `params`, and map every row.
+fn query_all<T, C, P>(
+    conn: &Connection,
+    query: &str,
+    params: P,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<C, String>
+where
+    P: rusqlite::Params,
+    C: FromIterator<T>,
+{
+    let mut statement = conn.prepare(query).map_err(sql)?;
+    let rows = statement
+        .query_map(params, map)
+        .map_err(sql)?
+        .collect::<Result<C, _>>()
+        .map_err(sql);
+    rows
+}
+
+fn query_vec<T, P>(
+    conn: &Connection,
+    query: &str,
+    params: P,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, String>
+where
+    P: rusqlite::Params,
+{
+    query_all(conn, query, params, map)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1432,14 +1464,12 @@ impl Store {
         }
         // A newer masil-agent owns this store: this one starts nothing for it.
         Self::check_reader_in(&conn)?;
-        let mut statement = conn
-            .prepare("SELECT name FROM coordinator_features ORDER BY name")
-            .map_err(sql)?;
-        let mut features = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
+        let mut features = query_vec(
+            &conn,
+            "SELECT name FROM coordinator_features ORDER BY name",
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
         if Self::inbox_enabled_in(&conn)? && !features.iter().any(|name| name == "inbox") {
             features.push("inbox".into());
         }
@@ -1493,16 +1523,12 @@ impl Store {
             )
             .map_err(sql)?;
         if links {
-            let mut statement = conn
-                .prepare(
-                    "SELECT endpoint, config_root FROM remote_links WHERE desired = 'connected'",
-                )
-                .map_err(sql)?;
-            let wanted: Vec<(String, Option<String>)> = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?;
+            let wanted: Vec<(String, Option<String>)> = query_all(
+                &conn,
+                "SELECT endpoint, config_root FROM remote_links WHERE desired = 'connected'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             let live = wanted.iter().any(|(endpoint, root)| {
                 super::endpoints::load_in(root.as_deref().map(Path::new))
                     .is_ok_and(|all| all.iter().any(|e| e.id == *endpoint && e.enabled))
@@ -1799,20 +1825,15 @@ impl Store {
     /// Snapshot files referenced by workspace targets not yet verified ready
     /// or explicitly dismissed. Ordinary snapshot retention must preserve them.
     pub(crate) fn workspace_recovery_snapshots(&self) -> Result<Vec<String>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT p.snapshot_path FROM restore_plans p
+        query_all(
+            &self.conn,
+            "SELECT DISTINCT p.snapshot_path FROM restore_plans p
              JOIN restore_targets t ON t.plan_id = p.id
              WHERE p.snapshot_sha256 LIKE 'workspace:%'
                AND t.stage NOT IN ('ready', 'dismissed') ORDER BY p.snapshot_path",
-            )
-            .map_err(sql)?;
-        statement
-            .query_map([], |row| row.get(0))
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)
+            [],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) fn workspace_record_closures(
@@ -1947,32 +1968,18 @@ impl Store {
         digest: &str,
     ) -> Result<std::collections::HashSet<usize>, String> {
         let prefix = format!("workspace.{digest}.");
-        let mut tagged = self
-            .conn
-            .prepare(
-                "SELECT boot,target FROM workspace_closures WHERE source=?1 AND kind='binding'",
-            )
-            .map_err(sql)?;
-        let targets = tagged
-            .query_map(params![source], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
-        let mut bound = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT boot,slot FROM workspace_bindings WHERE source=?1 AND snapshot=?2",
-            )
-            .map_err(sql)?;
-        let bound: std::collections::HashSet<(String, usize)> = bound
-            .query_map(params![source, digest], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+        let targets = query_vec(
+            &self.conn,
+            "SELECT boot,target FROM workspace_closures WHERE source=?1 AND kind='binding'",
+            params![source],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        let bound: std::collections::HashSet<(String, usize)> = query_all(
+            &self.conn,
+            "SELECT DISTINCT boot,slot FROM workspace_bindings WHERE source=?1 AND snapshot=?2",
+            params![source, digest],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)),
+        )?;
         Ok(targets
             .into_iter()
             .filter_map(|(boot, target)| {
@@ -1990,14 +1997,9 @@ impl Store {
         digest: &str,
     ) -> Result<ClosedSessionSlots, String> {
         let pairs = |query: &str| -> Result<std::collections::HashSet<(String, usize)>, String> {
-            let mut statement = self.conn.prepare(query).map_err(sql)?;
-            statement
-                .query_map(params![source, digest], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
-                })
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)
+            query_all(&self.conn, query, params![source, digest], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })
         };
         Ok((
             pairs(
@@ -2026,23 +2028,16 @@ impl Store {
         ),
         String,
     > {
-        let mut bound = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT b.slot FROM workspace_bindings b
+        let mut closed: std::collections::HashSet<usize> = query_all(
+            &self.conn,
+            "SELECT DISTINCT b.slot FROM workspace_bindings b
             JOIN workspace_closures c ON c.source=b.source AND c.boot=b.boot
             WHERE b.source=?1 AND b.snapshot=?2 AND b.boot=?3 AND (
               (c.kind='pane' AND c.target=b.pane_id) OR
               (c.kind='linkpane' AND c.target=b.link_id || ':' || b.pane_id))",
-            )
-            .map_err(sql)?;
-        let mut closed: std::collections::HashSet<usize> = bound
-            .query_map(params![source, digest, boot], |r| {
-                r.get::<_, i64>(0).map(|n| n as usize)
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            params![source, digest, boot],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )?;
         let prefix = format!("workspace.{digest}.");
         let mut tagged = self
             .conn
@@ -2062,19 +2057,12 @@ impl Store {
                 closed.insert(slot);
             }
         }
-        let mut sessions = self
-            .conn
-            .prepare(
-                "SELECT slot,session_id FROM workspace_bindings WHERE source=?1 AND snapshot=?2 AND boot=?3",
-            )
-            .map_err(sql)?;
-        let sessions = sessions
-            .query_map(params![source, digest, boot], |r| {
-                Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+        let sessions = query_all(
+            &self.conn,
+            "SELECT slot,session_id FROM workspace_bindings WHERE source=?1 AND snapshot=?2 AND boot=?3",
+            params![source, digest, boot],
+            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?)),
+        )?;
         Ok((closed, sessions))
     }
 
@@ -2085,55 +2073,42 @@ impl Store {
         digest: &str,
         after: u64,
     ) -> Result<ClosedTargets, String> {
-        let mut direct = self
-            .conn
-            .prepare(
-                "SELECT kind,target FROM workspace_closures WHERE source=?1 AND boot=?2 AND seq>?3",
-            )
-            .map_err(sql)?;
-        let direct = direct
-            .query_map(params![source, boot, after as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
-        let mut slots = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT b.slot FROM workspace_bindings b
+        let direct = query_all(
+            &self.conn,
+            "SELECT kind,target FROM workspace_closures WHERE source=?1 AND boot=?2 AND seq>?3",
+            params![source, boot, after as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let slots = query_all(
+            &self.conn,
+            "SELECT DISTINCT b.slot FROM workspace_bindings b
             JOIN workspace_closures c ON c.source=b.source AND c.boot=b.boot
             WHERE b.source=?1 AND b.snapshot=?2 AND (
               (c.kind='pane' AND c.target=b.pane_id) OR
               (c.kind='linkpane' AND c.target=b.link_id || ':' || b.pane_id))",
-            )
-            .map_err(sql)?;
-        let slots = slots
-            .query_map(params![source, digest], |r| {
-                r.get::<_, i64>(0).map(|n| n as usize)
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            params![source, digest],
+            |r| r.get::<_, i64>(0).map(|n| n as usize),
+        )?;
         Ok((direct, slots))
     }
 
     pub(crate) fn workspace_recovery_entries(&self) -> Result<Vec<Value>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT p.snapshot_path,t.target,t.stage,t.boot,t.pane_id,t.run,t.detail
+        query_all(
+            &self.conn,
+            "SELECT p.snapshot_path,t.target,t.stage,t.boot,t.pane_id,t.run,t.detail
              FROM restore_plans p JOIN restore_targets t ON t.plan_id=p.id
              WHERE p.snapshot_sha256 LIKE 'workspace:%' AND t.stage NOT IN ('ready','dismissed')
              ORDER BY p.updated_ms DESC,t.target",
-            )
-            .map_err(sql)?;
-        statement.query_map([], |row| Ok(json!({
-            "path": row.get::<_,String>(0)?, "index": row.get::<_,i64>(1)?,
-            "stage": row.get::<_,String>(2)?, "boot": row.get::<_,Option<String>>(3)?,
-            "pane_id": row.get::<_,Option<String>>(4)?, "run": row.get::<_,Option<String>>(5)?,
-            "detail": row.get::<_,Option<String>>(6)?,
-        }))).map_err(sql)?.collect::<Result<_,_>>().map_err(sql)
+            [],
+            |row| {
+                Ok(json!({
+                    "path": row.get::<_,String>(0)?, "index": row.get::<_,i64>(1)?,
+                    "stage": row.get::<_,String>(2)?, "boot": row.get::<_,Option<String>>(3)?,
+                    "pane_id": row.get::<_,Option<String>>(4)?, "run": row.get::<_,Option<String>>(5)?,
+                    "detail": row.get::<_,Option<String>>(6)?,
+                }))
+            },
+        )
     }
 
     /// A report reads targets and launch records from one SQLite snapshot.
@@ -2156,28 +2131,29 @@ impl Store {
     }
 
     fn workspace_report_rows(&self) -> Result<Vec<Value>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT p.snapshot_sha256,p.snapshot_path,t.target,t.name,t.stage,t.boot,
+        query_vec(
+            &self.conn,
+            "SELECT p.snapshot_sha256,p.snapshot_path,t.target,t.name,t.stage,t.boot,
                     t.pane_id,t.run,t.detail,t.start_key,o.state,o.ticket,o.action,o.boot
              FROM restore_plans p JOIN restore_targets t ON t.plan_id=p.id
              LEFT JOIN operations o ON o.key=t.start_key
              WHERE p.snapshot_sha256 LIKE 'workspace:%' AND t.stage!='dismissed'
              ORDER BY p.updated_ms DESC,t.target",
-            )
-            .map_err(sql)?;
-        statement.query_map([], |r| Ok(json!({
-            "snapshot_sha":r.get::<_,String>(0)?, "path":r.get::<_,String>(1)?,
-            "index":r.get::<_,i64>(2)?, "name":r.get::<_,String>(3)?,
-            "stage":r.get::<_,String>(4)?, "boot":r.get::<_,Option<String>>(5)?,
-            "pane_id":r.get::<_,Option<String>>(6)?, "run":r.get::<_,Option<String>>(7)?,
-            "detail":r.get::<_,Option<String>>(8)?, "start_key":r.get::<_,Option<String>>(9)?,
-            "operation_state":r.get::<_,Option<String>>(10)?,
-            "operation_run":r.get::<_,Option<String>>(11)?,
-            "operation_action":r.get::<_,Option<String>>(12)?,
-            "operation_boot":r.get::<_,Option<String>>(13)?,
-        }))).map_err(sql)?.collect::<Result<Vec<_>,_>>().map_err(sql)
+            [],
+            |r| {
+                Ok(json!({
+                    "snapshot_sha":r.get::<_,String>(0)?, "path":r.get::<_,String>(1)?,
+                    "index":r.get::<_,i64>(2)?, "name":r.get::<_,String>(3)?,
+                    "stage":r.get::<_,String>(4)?, "boot":r.get::<_,Option<String>>(5)?,
+                    "pane_id":r.get::<_,Option<String>>(6)?, "run":r.get::<_,Option<String>>(7)?,
+                    "detail":r.get::<_,Option<String>>(8)?, "start_key":r.get::<_,Option<String>>(9)?,
+                    "operation_state":r.get::<_,Option<String>>(10)?,
+                    "operation_run":r.get::<_,Option<String>>(11)?,
+                    "operation_action":r.get::<_,Option<String>>(12)?,
+                    "operation_boot":r.get::<_,Option<String>>(13)?,
+                }))
+            },
+        )
     }
 
     /// The targets of a plan that got anywhere, by snapshot index.
@@ -2185,15 +2161,12 @@ impl Store {
         &self,
         plan: i64,
     ) -> Result<std::collections::BTreeMap<usize, RestoreTarget>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT target, stage, boot, attempt, start_key, pane_id, run, detail
+        query_all(
+            &self.conn,
+            "SELECT target, stage, boot, attempt, start_key, pane_id, run, detail
                  FROM restore_targets WHERE plan_id = ?1",
-            )
-            .map_err(sql)?;
-        statement
-            .query_map([plan], |row| {
+            [plan],
+            |row| {
                 let index = row.get::<_, i64>(0)? as usize;
                 Ok((
                     index,
@@ -2208,10 +2181,8 @@ impl Store {
                         detail: row.get(7)?,
                     },
                 ))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)
+            },
+        )
     }
 
     /// Compare and set a workspace placement in one transaction. A losing
@@ -2387,18 +2358,14 @@ impl Store {
 
     fn prompt_records_in(conn: &Connection, run: &str) -> Result<Vec<Record>, String> {
         let keys: Vec<String> = {
-            let mut statement = conn
-                .prepare(
-                    "SELECT key FROM operations
+            query_all(
+                &conn,
+                "SELECT key FROM operations
                      WHERE namespace = ?1 AND action = 'prompt'
                      ORDER BY store_seq DESC",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map([format!("run:{run}")], |row| row.get(0))
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?
+                [format!("run:{run}")],
+                |row| row.get(0),
+            )?
         };
         keys.iter()
             .filter_map(|key| Self::record_in(conn, key).transpose())
@@ -3014,21 +2981,14 @@ impl Store {
 
     /// Most recent operations first; `unresolved` keeps dispatching and unknown outcomes.
     pub fn list(&self, unresolved: bool, limit: usize) -> Result<Vec<Record>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT key FROM operations
+        let keys = query_vec(
+            &self.conn,
+            "SELECT key FROM operations
                  WHERE ?1 = 0 OR state IN ('dispatching', 'outcome_unknown')
                  ORDER BY store_seq DESC LIMIT ?2",
-            )
-            .map_err(sql)?;
-        let keys = statement
-            .query_map(params![unresolved, limit as i64], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
+            params![unresolved, limit as i64],
+            |row| row.get::<_, String>(0),
+        )?;
         keys.iter()
             .filter_map(|key| Self::record_in(&self.conn, key).transpose())
             .collect()
@@ -3036,20 +2996,13 @@ impl Store {
 
     /// Attempts whose lease expired without a committed result.
     pub fn expired(&self, now: u64, limit: usize) -> Result<Vec<Record>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT key FROM operations WHERE state = ?1 AND lease_until_ms <= ?2
+        let keys = query_vec(
+            &self.conn,
+            "SELECT key FROM operations WHERE state = ?1 AND lease_until_ms <= ?2
                  ORDER BY store_seq LIMIT ?3",
-            )
-            .map_err(sql)?;
-        let keys = statement
-            .query_map(params![DISPATCHING, now as i64, limit as i64], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
+            params![DISPATCHING, now as i64, limit as i64],
+            |row| row.get::<_, String>(0),
+        )?;
         keys.iter()
             .filter_map(|key| Self::record_in(&self.conn, key).transpose())
             .collect()
@@ -3130,15 +3083,13 @@ impl Store {
     ) -> Result<usize, String> {
         let tx = self.begin_immediate()?;
         let candidates = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT id, run, boot, compacted_ms IS NOT NULL, state, updated_ms,
+            query_vec(
+                &tx,
+                "SELECT id, run, boot, compacted_ms IS NOT NULL, state, updated_ms,
                             explicit = 0 AND client_id LIKE 'auto-%'
                      FROM operations WHERE state != ?1 ORDER BY updated_ms",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map([DISPATCHING], |row| {
+                [DISPATCHING],
+                |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, Option<String>>(1)?,
@@ -3148,10 +3099,8 @@ impl Store {
                         row.get::<_, i64>(5)? as u64,
                         row.get::<_, bool>(6)?,
                     ))
-                })
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)?
+                },
+            )?
         };
         Self::check_reader_in(&tx)?;
         let mut whole = candidates
@@ -3756,14 +3705,11 @@ impl Store {
     // Resident extensions (P9).
 
     pub fn extensions(&self) -> Result<Vec<ExtensionRow>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT name, enabled, state, restarts, window_ms, changed_ms FROM extensions ORDER BY name",
-            )
-            .map_err(sql)?;
-        statement
-            .query_map([], |row| {
+        query_all(
+            &self.conn,
+            "SELECT name, enabled, state, restarts, window_ms, changed_ms FROM extensions ORDER BY name",
+            [],
+            |row| {
                 Ok(ExtensionRow {
                     name: row.get(0)?,
                     enabled: row.get(1)?,
@@ -3772,10 +3718,8 @@ impl Store {
                     window_ms: row.get(4)?,
                     changed_ms: row.get(5)?,
                 })
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)
+            },
+        )
     }
 
     /// The stored extensions, read-only; none without a store or table.
@@ -3871,18 +3815,15 @@ impl Store {
         "endpoint, desired, revision, instance, cursor, ssh_auth_sock, config_root";
 
     pub fn links(&self) -> Result<Vec<LinkRow>, String> {
-        let mut statement = self
-            .conn
-            .prepare(&format!(
+        query_all(
+            &self.conn,
+            &format!(
                 "SELECT {} FROM remote_links ORDER BY endpoint",
                 Self::LINK_COLUMNS
-            ))
-            .map_err(sql)?;
-        statement
-            .query_map([], Self::link_row)
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)
+            ),
+            [],
+            Self::link_row,
+        )
     }
 
     /// The links, read without creating or changing anything.
@@ -4125,20 +4066,13 @@ impl Store {
         }
         let open: std::collections::HashSet<i64> = open.iter().copied().collect();
         let rows: Vec<(i64, String)> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT id, source_ref FROM inbox_events
+            query_all(
+                &tx,
+                "SELECT id, source_ref FROM inbox_events
                      WHERE source = ?1 AND resolved_ms IS NULL AND source_ref LIKE ?2",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map(
-                    params![format!("endpoint:{endpoint}"), format!("{instance}:%")],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?
+                params![format!("endpoint:{endpoint}"), format!("{instance}:%")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
         };
         let mut settled = 0;
         for (local, source_ref) in rows {
@@ -4217,18 +4151,16 @@ impl Store {
             acked_ms IS NOT NULL OR store_seq <= ?2, resolution";
         let (items, cursor) = match after {
             Some(after) => {
-                let mut statement = tx
-                    .prepare(&format!(
+                let items: Vec<Value> = query_all(
+                    &tx,
+                    &format!(
                         "SELECT {COLUMNS} FROM inbox_events
                          WHERE store_seq > ?1 AND source NOT LIKE 'endpoint:%'
                          ORDER BY store_seq LIMIT ?3"
-                    ))
-                    .map_err(sql)?;
-                let items: Vec<Value> = statement
-                    .query_map(params![after, fence, limit], row)
-                    .map_err(sql)?
-                    .collect::<Result<_, _>>()
-                    .map_err(sql)?;
+                    ),
+                    params![after, fence, limit],
+                    row,
+                )?;
                 // Cut short: go on from the last row read, not past rows
                 // never sent.
                 let cursor = if items.len() as i64 >= limit {
@@ -4242,37 +4174,31 @@ impl Store {
                 (items, cursor)
             }
             None => {
-                let mut statement = tx
-                    .prepare(&format!(
+                let mut items: Vec<Value> = query_all(
+                    &tx,
+                    &format!(
                         "SELECT {COLUMNS} FROM inbox_events
                          WHERE resolved_ms IS NULL AND acked_ms IS NULL AND store_seq > ?2
                            AND source NOT LIKE 'endpoint:%'
                          ORDER BY store_seq DESC LIMIT ?3"
-                    ))
-                    .map_err(sql)?;
-                let mut items: Vec<Value> = statement
-                    .query_map(params![0, fence, limit], row)
-                    .map_err(sql)?
-                    .collect::<Result<_, _>>()
-                    .map_err(sql)?;
+                    ),
+                    params![0, fence, limit],
+                    row,
+                )?;
                 items.reverse();
                 (items, seq)
             }
         };
         let open: Vec<i64> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT id FROM inbox_events
+            query_all(
+                &tx,
+                "SELECT id FROM inbox_events
                      WHERE resolved_ms IS NULL AND acked_ms IS NULL AND store_seq > ?1
                        AND source NOT LIKE 'endpoint:%'
                      ORDER BY store_seq DESC LIMIT ?2",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map(params![fence, open_limit + 1], |row| row.get(0))
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?
+                params![fence, open_limit + 1],
+                |row| row.get(0),
+            )?
         };
         let truncated = open.len() as i64 > open_limit;
         Ok(Some(StreamInbox {
@@ -4311,15 +4237,13 @@ impl Store {
         let Some(after) = after else {
             return Ok(Some((Vec::new(), seq)));
         };
-        let mut statement = tx
-            .prepare(
-                "SELECT id, store_seq, source, kind, provider, pane, run, summary, observed_ms,
+        let items: Vec<Value> = query_all(
+            &tx,
+            "SELECT id, store_seq, source, kind, provider, pane, run, summary, observed_ms,
                    acked_ms IS NOT NULL, resolution
                  FROM inbox_events WHERE store_seq > ?1 ORDER BY store_seq LIMIT ?2",
-            )
-            .map_err(sql)?;
-        let items: Vec<Value> = statement
-            .query_map(params![after, LIMIT], |row| {
+            params![after, LIMIT],
+            |row| {
                 let summary: Option<String> = row.get(7)?;
                 Ok(json!({
                     "id": row.get::<_, i64>(0)?,
@@ -4334,10 +4258,8 @@ impl Store {
                     "read": row.get::<_, bool>(9)?,
                     "resolution": row.get::<_, Option<String>>(10)?,
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            },
+        )?;
         let next = if items.len() as i64 >= LIMIT {
             items
                 .last()
@@ -4466,14 +4388,12 @@ impl Store {
                  WHERE {predicate} AND store_seq <= ?2 AND store_seq {comparison} ?3
                  ORDER BY store_seq {order} LIMIT ?4"
             );
-            let mut statement = tx.prepare(&query_sql).map_err(sql)?;
-            statement
-                .query_map(params![fence, ceiling, cursor, query.limit as i64], |row| {
-                    inbox_item_from_row(row, fence)
-                })
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)?
+            query_vec(
+                &tx,
+                &query_sql,
+                params![fence, ceiling, cursor, query.limit as i64],
+                |row| inbox_item_from_row(row, fence),
+            )?
         };
         if query.before.is_some() {
             events.reverse();
@@ -4739,15 +4659,12 @@ impl Store {
     }
 
     pub fn notify_env(&self) -> Result<Vec<(String, String)>, String> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT name, value FROM notify_env ORDER BY name")
-            .map_err(sql)?;
-        statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)
+        query_all(
+            &self.conn,
+            "SELECT name, value FROM notify_env ORDER BY name",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Claims the events recorded since the last claim: the cursor moves
@@ -4828,15 +4745,13 @@ impl Store {
             meta("store_seq")?,
         );
         let rows: Vec<Row> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT id, store_seq, kind, provider, pane, run, summary, observed_ms,
+            query_all(
+                &tx,
+                "SELECT id, store_seq, kind, provider, pane, run, summary, observed_ms,
                        acked_ms IS NOT NULL OR resolved_ms IS NOT NULL
                      FROM inbox_events WHERE store_seq > ?1 ORDER BY store_seq LIMIT ?2",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map(params![cursor, NOTIFY_BATCH], |row| {
+                params![cursor, NOTIFY_BATCH],
+                |row| {
                     Ok(Row {
                         id: row.get(0)?,
                         seq: row.get(1)?,
@@ -4848,10 +4763,8 @@ impl Store {
                         observed: row.get(7)?,
                         closed: row.get(8)?,
                     })
-                })
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?
+                },
+            )?
         };
         for row in &rows {
             if row.closed || row.seq <= fence || !kinds.contains(&row.kind) {
@@ -4950,18 +4863,15 @@ impl Store {
     }
 
     pub fn schedules(&self) -> Result<Vec<ScheduleRow>, String> {
-        let mut statement = self
-            .conn
-            .prepare(&format!(
+        query_all(
+            &self.conn,
+            &format!(
                 "SELECT {} FROM schedules s ORDER BY s.name",
                 Self::SCHEDULE_COLUMNS
-            ))
-            .map_err(sql)?;
-        statement
-            .query_map([], Self::schedule_row)
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)
+            ),
+            [],
+            Self::schedule_row,
+        )
     }
 
     fn schedule_named_in(tx: &Connection, name: &str) -> Result<ScheduleRow, String> {
@@ -5040,15 +4950,12 @@ impl Store {
 
     pub fn schedule_runs(&self, name: &str, limit: usize) -> Result<Vec<Value>, String> {
         let row = Self::schedule_named_in(&self.conn, name)?;
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT due_ms, state, started_ms, ended_ms, result FROM schedule_runs
+        query_all(
+            &self.conn,
+            "SELECT due_ms, state, started_ms, ended_ms, result FROM schedule_runs
                  WHERE schedule_id = ?1 ORDER BY due_ms DESC LIMIT ?2",
-            )
-            .map_err(sql)?;
-        statement
-            .query_map(params![row.id, limit as i64], |row| {
+            params![row.id, limit as i64],
+            |row| {
                 let result: Option<String> = row.get(4)?;
                 Ok(json!({
                     "due_ms": row.get::<_, i64>(0)?,
@@ -5057,10 +4964,8 @@ impl Store {
                     "ended_ms": row.get::<_, Option<i64>>(3)?,
                     "result": result.and_then(|text| serde_json::from_str::<Value>(&text).ok()),
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)
+            },
+        )
     }
 
     /// Settles what the scheduler found for one schedule, if the schedule
@@ -5229,16 +5134,13 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(sql)?;
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT l.event_id, l.route, l.created_ms, l.outcome, e.kind, e.pane
+        let recent: Vec<Value> = query_all(
+            &self.conn,
+            "SELECT l.event_id, l.route, l.created_ms, l.outcome, e.kind, e.pane
                  FROM notify_log l LEFT JOIN inbox_events e ON e.id = l.event_id
                  ORDER BY l.id DESC LIMIT 20",
-            )
-            .map_err(sql)?;
-        let recent: Vec<Value> = statement
-            .query_map([], |row| {
+            [],
+            |row| {
                 Ok(json!({
                     "event": row.get::<_, i64>(0)?,
                     "route": row.get::<_, String>(1)?,
@@ -5247,10 +5149,8 @@ impl Store {
                     "kind": row.get::<_, Option<String>>(4)?,
                     "pane": row.get::<_, Option<String>>(5)?,
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql)?;
+            },
+        )?;
         let unsent: i64 = self
             .conn
             .query_row(
@@ -5632,17 +5532,13 @@ impl Store {
         let tx = self.begin_write()?;
         Self::queue_retention_in(&tx, now)?;
         let mut waiting: std::collections::HashSet<String> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT body FROM prompt_queue
+            query_all(
+                &tx,
+                "SELECT body FROM prompt_queue
                      WHERE run = ?1 AND body IS NOT NULL AND sent_ms IS NULL",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map([run], |row| row.get::<_, String>(0))
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?
+                [run],
+                |row| row.get::<_, String>(0),
+            )?
         };
         let fresh: Vec<&String> = drafts
             .iter()
@@ -5737,16 +5633,12 @@ impl Store {
             }
             QueueChange::Position(position) => {
                 let ids: Vec<i64> = {
-                    let mut statement = tx
-                        .prepare(
-                            "SELECT id FROM prompt_queue WHERE run = ?1 AND id != ?2 ORDER BY position, id",
-                        )
-                        .map_err(sql)?;
-                    statement
-                        .query_map(params![item.run, id], |row| row.get(0))
-                        .map_err(sql)?
-                        .collect::<Result<_, _>>()
-                        .map_err(sql)?
+                    query_all(
+                        &tx,
+                        "SELECT id FROM prompt_queue WHERE run = ?1 AND id != ?2 ORDER BY position, id",
+                        params![item.run, id],
+                        |row| row.get(0),
+                    )?
                 };
                 let at = (position.max(1) as usize - 1).min(ids.len());
                 let mut order = ids;
@@ -5810,22 +5702,15 @@ impl Store {
     /// by the provider, the latest delivery first.
     pub fn delivered_prompts(&self, run: &str, since: u64) -> Result<Vec<Record>, String> {
         let keys: Vec<String> = {
-            let mut statement = self
-                .conn
-                .prepare(
-                    "SELECT key FROM operations
+            query_all(
+                &self.conn,
+                "SELECT key FROM operations
                      WHERE namespace = ?1 AND action = 'prompt' AND state = 'delivered'
                        AND updated_ms >= ?2
                      ORDER BY updated_ms DESC LIMIT 16",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map(params![format!("run:{run}"), since as i64], |row| {
-                    row.get(0)
-                })
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?
+                params![format!("run:{run}"), since as i64],
+                |row| row.get(0),
+            )?
         };
         let mut records = Vec::new();
         for key in keys {
@@ -5936,20 +5821,14 @@ impl Store {
     ) -> Result<usize, String> {
         let tx = self.begin_write()?;
         let open: Vec<(i64, Option<String>)> = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT id, native_ref FROM inbox_events
+            query_all(
+                &tx,
+                "SELECT id, native_ref FROM inbox_events
                      WHERE run = ?1 AND source = ?2 AND resolved_ms IS NULL AND observed_ms < ?3
                        AND kind IN ('approval_requested', 'question_asked')",
-                )
-                .map_err(sql)?;
-            statement
-                .query_map(params![run, source, before as i64], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?
+                params![run, source, before as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
         };
         let mut changed = 0;
         for (id, native) in open {
@@ -6025,16 +5904,12 @@ impl Store {
     pub fn prune_secrets(&mut self, live: &HashSet<String>, now: u64) -> Result<usize, String> {
         let tx = self.begin_write()?;
         let rows = {
-            let mut statement = tx
-                .prepare("SELECT run, created_ms FROM provider_secrets")
-                .map_err(sql)?;
-            statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)?
+            query_vec(
+                &tx,
+                "SELECT run, created_ms FROM provider_secrets",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?
         };
         let mut removed = 0;
         for (run, created) in rows {
@@ -6052,19 +5927,14 @@ impl Store {
     /// Runs with open attention events, for the coordinator's check of runs
     /// whose pane is gone.
     pub fn open_runs(&self) -> Result<Vec<String>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT run FROM inbox_events
+        query_vec(
+            &self.conn,
+            "SELECT DISTINCT run FROM inbox_events
                  WHERE resolved_ms IS NULL AND source != 'operation' AND run != ''
                    AND source NOT LIKE 'endpoint:%'",
-            )
-            .map_err(sql)?;
-        statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)
+            [],
+            |row| row.get::<_, String>(0),
+        )
     }
 
     /// Resolves the open events of a run that ended, observed before `before`;
@@ -6285,19 +6155,12 @@ impl Store {
             .optional()
             .map_err(sql)?
             .unwrap_or(0);
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT id, store_seq, source, provider, pane, run, revision, kind, native_ref, summary,
+        let events = query_vec(&self.conn, "SELECT id, store_seq, source, provider, pane, run, revision, kind, native_ref, summary,
                         observed_ms, acked_ms, resolved_ms, resolution
                  FROM (SELECT * FROM inbox_events
                        WHERE ?1 OR (acked_ms IS NULL AND resolved_ms IS NULL AND store_seq > ?2)
                        ORDER BY store_seq DESC LIMIT ?3)
-                 ORDER BY store_seq",
-            )
-            .map_err(sql)?;
-        let events = statement
-            .query_map(params![all, fence, limit as i64], |row| {
+                 ORDER BY store_seq", params![all, fence, limit as i64], |row| {
                 let summary: Option<String> = row.get(9)?;
                 let seq: i64 = row.get(1)?;
                 let acked: Option<i64> = row.get(11)?;
@@ -6318,10 +6181,7 @@ impl Store {
                     "resolved_ms": resolved,
                     "resolution": row.get::<_, Option<String>>(13)?,
                 }))
-            })
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
+            })?;
         Ok(json!({"events": events, "fence": fence, "dropped": dropped}))
     }
 
@@ -6338,17 +6198,12 @@ impl Store {
                 })
                 .map_err(sql)
         };
-        let mut statement = self
-            .conn
-            .prepare("SELECT state, COUNT(*) FROM operations GROUP BY state")
-            .map_err(sql)?;
-        let counts = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, json!(row.get::<_, i64>(1)?)))
-            })
-            .map_err(sql)?
-            .collect::<Result<serde_json::Map<_, _>, _>>()
-            .map_err(sql)?;
+        let counts: serde_json::Map<String, Value> = query_all(
+            &self.conn,
+            "SELECT state, COUNT(*) FROM operations GROUP BY state",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, json!(row.get::<_, i64>(1)?))),
+        )?;
         let version = Self::user_version(&self.conn)?;
         let (minimum, features) = if version >= SCHEMA_VERSION {
             let minimum: Option<i64> = self
@@ -6360,15 +6215,12 @@ impl Store {
                 )
                 .optional()
                 .map_err(sql)?;
-            let mut statement = self
-                .conn
-                .prepare("SELECT name FROM schema_features ORDER BY name")
-                .map_err(sql)?;
-            let features = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)?;
+            let features = query_vec(
+                &self.conn,
+                "SELECT name FROM schema_features ORDER BY name",
+                [],
+                |row| row.get::<_, String>(0),
+            )?;
             (minimum, features)
         } else {
             (None, Vec::new())
@@ -6499,52 +6351,38 @@ impl Store {
     ) -> Result<Vec<TurnAuditRecord>, String> {
         let cap = limit.clamp(1, 200) as i64;
         if let Some(run) = run_id.filter(|s| !s.is_empty()) {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
+            let rows = query_vec(
+                &self.conn,
+                "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
                             risk_score, claim_verified, findings_json, hunks_json, created_ms
                      FROM turn_audits WHERE run_id = ?1
                      ORDER BY created_ms DESC, id DESC LIMIT ?2",
-                )
-                .map_err(sql)?;
-            let rows = stmt
-                .query_map(params![run, cap], row_to_turn_audit)
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)?;
+                params![run, cap],
+                row_to_turn_audit,
+            )?;
             return Ok(rows);
         }
         if let Some(pane) = pane_id.filter(|s| !s.is_empty()) {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
+            let rows = query_vec(
+                &self.conn,
+                "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
                             risk_score, claim_verified, findings_json, hunks_json, created_ms
                      FROM turn_audits WHERE pane_id = ?1
                      ORDER BY created_ms DESC, id DESC LIMIT ?2",
-                )
-                .map_err(sql)?;
-            let rows = stmt
-                .query_map(params![pane, cap], row_to_turn_audit)
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)?;
+                params![pane, cap],
+                row_to_turn_audit,
+            )?;
             return Ok(rows);
         }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
+        query_vec(
+            &self.conn,
+            "SELECT id, pane_id, run_id, checkpoint_id, prev_checkpoint_id, verdict,
                         risk_score, claim_verified, findings_json, hunks_json, created_ms
                  FROM turn_audits
                  ORDER BY created_ms DESC, id DESC LIMIT ?1",
-            )
-            .map_err(sql)?;
-        stmt.query_map(params![cap], row_to_turn_audit)
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)
+            params![cap],
+            row_to_turn_audit,
+        )
     }
 
     // ── Phase 1B: collision_snapshots CRUD ───────────────────────────────────
@@ -6585,34 +6423,25 @@ impl Store {
         repo_key: Option<&str>,
     ) -> Result<Vec<CollisionSnapshotRecord>, String> {
         if let Some(repo) = repo_key.filter(|s| !s.is_empty()) {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT repo_key, agent_a, agent_b, severity, files_json, details_json,
+            return query_vec(
+                &self.conn,
+                "SELECT repo_key, agent_a, agent_b, severity, files_json, details_json,
                             last_warned_ms, computed_ms
                      FROM collision_snapshots WHERE repo_key = ?1
                      ORDER BY computed_ms DESC, agent_a ASC, agent_b ASC",
-                )
-                .map_err(sql)?;
-            return stmt
-                .query_map(params![repo], row_to_collision)
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql);
+                params![repo],
+                row_to_collision,
+            );
         }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT repo_key, agent_a, agent_b, severity, files_json, details_json,
+        query_vec(
+            &self.conn,
+            "SELECT repo_key, agent_a, agent_b, severity, files_json, details_json,
                         last_warned_ms, computed_ms
                  FROM collision_snapshots
                  ORDER BY computed_ms DESC, repo_key ASC, agent_a ASC, agent_b ASC",
-            )
-            .map_err(sql)?;
-        stmt.query_map([], row_to_collision)
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)
+            [],
+            row_to_collision,
+        )
     }
 
     pub fn mark_collision_warned(
@@ -6713,18 +6542,9 @@ impl Store {
     }
 
     pub fn list_circuit_breakers(&self) -> Result<Vec<CircuitBreakerRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT run_id, pane_id, recent_trees_json, last_error_hash, same_error_streak,
+        query_vec(&self.conn, "SELECT run_id, pane_id, recent_trees_json, last_error_hash, same_error_streak,
                         no_progress_streak, tripped_reason, tripped_at_ms, bypass_until_turn, updated_ms
-                 FROM circuit_breakers ORDER BY updated_ms DESC LIMIT 200",
-            )
-            .map_err(sql)?;
-        stmt.query_map([], row_to_circuit_breaker)
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)
+                 FROM circuit_breakers ORDER BY updated_ms DESC LIMIT 200", [], row_to_circuit_breaker)
     }
 
     pub fn get_cache_warmth(&self, run_id: &str) -> Result<Option<CacheWarmthRecord>, String> {
@@ -6767,17 +6587,8 @@ impl Store {
     }
 
     pub fn list_cache_warmth(&self) -> Result<Vec<CacheWarmthRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT run_id, pane_id, provider, ttl_secs, last_turn_at_ms, est_context_tokens, updated_ms
-                 FROM cache_warmth ORDER BY updated_ms DESC LIMIT 200",
-            )
-            .map_err(sql)?;
-        stmt.query_map([], row_to_cache_warmth)
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)
+        query_vec(&self.conn, "SELECT run_id, pane_id, provider, ttl_secs, last_turn_at_ms, est_context_tokens, updated_ms
+                 FROM cache_warmth ORDER BY updated_ms DESC LIMIT 200", [], row_to_cache_warmth)
     }
 
     // -------------------------------------------------------------------------
@@ -6852,31 +6663,23 @@ impl Store {
     ) -> Result<Vec<FocusHeldEventRecord>, String> {
         let cap = limit.clamp(1, 500) as i64;
         if let Some(since) = since_ms {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, pane_id, run_id, kind, summary_json, created_ms
+            query_vec(
+                &self.conn,
+                "SELECT id, pane_id, run_id, kind, summary_json, created_ms
                      FROM focus_held_events WHERE created_ms >= ?1
                      ORDER BY created_ms DESC, id DESC LIMIT ?2",
-                )
-                .map_err(sql)?;
-            stmt.query_map(params![since as i64, cap], row_to_focus_held_event)
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)
+                params![since as i64, cap],
+                row_to_focus_held_event,
+            )
         } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, pane_id, run_id, kind, summary_json, created_ms
+            query_vec(
+                &self.conn,
+                "SELECT id, pane_id, run_id, kind, summary_json, created_ms
                      FROM focus_held_events
                      ORDER BY created_ms DESC, id DESC LIMIT ?1",
-                )
-                .map_err(sql)?;
-            stmt.query_map(params![cap], row_to_focus_held_event)
-                .map_err(sql)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sql)
+                params![cap],
+                row_to_focus_held_event,
+            )
         }
     }
 
