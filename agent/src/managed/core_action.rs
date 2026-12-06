@@ -158,6 +158,29 @@ pub(crate) struct Preconditions {
 }
 
 impl Preconditions {
+    /// Preconditions that name only the pane identity; every native-state
+    /// guard is left open.
+    fn pane_only(
+        core_boot_id: String,
+        pane_id: String,
+        pty_generation: String,
+        focus_membership: Option<FocusMembership>,
+    ) -> Self {
+        Self {
+            core_boot_id,
+            pane_id,
+            pty_generation,
+            foreground_pgid: String::new(),
+            current_command: String::new(),
+            meta_digest: String::new(),
+            tracked_digest: None,
+            expected_output_generation: None,
+            expected_title: None,
+            expected_progress: None,
+            focus_membership,
+        }
+    }
+
     fn target(&self, include_focus_membership: bool) -> Value {
         let mut target = json!({
             "core_boot_id": self.core_boot_id,
@@ -736,6 +759,24 @@ impl Client {
             return Ok(());
         }
         Err(Error::Protocol("invalid retire response".into()))
+    }
+
+    /// Retires a receipt after its outcome is durable. A failure only marks
+    /// the connection broken so the next coordinator reconciles; it returns
+    /// whether the core retired the receipt.
+    async fn retire_or_break(
+        &mut self,
+        operation_key: &OperationKey,
+        ticket: DispatchTicket,
+        result_digest: &str,
+        store_revision: u64,
+    ) -> bool {
+        let retired = self
+            .retire_receipt(operation_key, ticket, result_digest, store_revision)
+            .await
+            .is_ok();
+        self.broken |= !retired;
+        retired
     }
 
     /// Publishes one status summary value, or clears the key when `value` is
@@ -2799,13 +2840,7 @@ impl CoordinatorActions {
                 continue;
             }
             let evidence = json!({"path": "core_ledger", "reconciled": "boot_mismatch"});
-            let record = store.finish(
-                &ticket_for(&record),
-                UNKNOWN,
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?;
+            let record = reconcile_finish(&mut store, &record, UNKNOWN, &evidence)?;
             store.note_prompt_result(&record)?;
         }
         Ok(())
@@ -2883,19 +2918,12 @@ impl CoordinatorActions {
             ticket,
             payload_digest: digest(&wire.to_string()),
             retain: false,
-            preconditions: Preconditions {
-                core_boot_id: action.expected_core_boot_id.clone(),
-                pane_id: action.pane.clone(),
-                pty_generation: action.generation.clone(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-                focus_membership: action.membership.clone(),
-            },
+            preconditions: Preconditions::pane_only(
+                action.expected_core_boot_id.clone(),
+                action.pane.clone(),
+                action.generation.clone(),
+                action.membership.clone(),
+            ),
             launch_target: None,
             focus: true,
             action: wire,
@@ -3226,13 +3254,11 @@ impl CoordinatorActions {
                         ));
                     }
                 };
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
+                if !core
+                    .retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
                     .await
-                    .is_err()
                 {
                     // Do not send the Enter on a connection that failed.
-                    core.broken = true;
                     return Err(Self::finish_paste_only(
                         &mut store,
                         core,
@@ -3275,13 +3301,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the prompt input_commit applied, but its durable receipt could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 if super::observe::observable(&current) {
                     crate::coordinator::poke(&self.socket);
                 }
@@ -3969,19 +3990,12 @@ impl CoordinatorActions {
             action["restore_slot"] = json!(request.restore_slot.as_deref().unwrap_or_default());
         }
         let payload_digest = digest(&action.to_string());
-        let unused_preconditions = Preconditions {
-            core_boot_id: core.core_boot_id().to_owned(),
-            pane_id: String::new(),
-            pty_generation: String::new(),
-            foreground_pgid: String::new(),
-            current_command: String::new(),
-            meta_digest: String::new(),
-            tracked_digest: None,
-            expected_output_generation: None,
-            expected_title: None,
-            expected_progress: None,
-            focus_membership: None,
-        };
+        let unused_preconditions = Preconditions::pane_only(
+            core.core_boot_id().to_owned(),
+            String::new(),
+            String::new(),
+            None,
+        );
         let mut guarded = GuardedAction {
             operation_key: key.clone(),
             ticket: core_ticket,
@@ -4181,13 +4195,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the launch result could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 Ok(outcome)
             }
             Err(LaunchFinish::CwdRejected { reason, stage }) => {
@@ -4203,13 +4212,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the cwd rejection could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 match removal {
                     Ok(()) => Err(format!("cwd_rejected: the agent was not started: {reason}")),
                     Err(error) => Err(format!(
@@ -4420,43 +4424,9 @@ impl CoordinatorActions {
                 Some(ticket),
                 Some(result_digest),
             ),
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before launch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::IdempotencyConflict => (
-                UNKNOWN,
-                "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                None,
-                None,
-            ),
-            LedgerResult::ReceiptNotRetained => (
-                UNKNOWN,
-                "outcome_unknown: receipt_not_retained: the core ledger cannot prove this launch result".into(),
-                None,
-                None,
-            ),
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid launch ledger result".into()),
+            other => ledger_without_receipt(&other, "launch", "launch")
+                .map(|(state, message)| (state, message, None, None))
+                .ok_or("invalid launch ledger result")?,
         };
         let evidence = json!({"path": "core_ledger", "result": message});
         let record = Self::finish_admitted(
@@ -4467,13 +4437,9 @@ impl CoordinatorActions {
             &evidence,
             "the core returned a launch result, but its receipt could not be committed",
         )?;
-        if let (Some(core_ticket), Some(digest)) = (core_ticket, digest)
-            && core
-                .retire_receipt(key, core_ticket, &digest, record.updated_ms)
-                .await
-                .is_err()
-        {
-            core.broken = true;
+        if let (Some(core_ticket), Some(digest)) = (core_ticket, digest) {
+            core.retire_or_break(key, core_ticket, &digest, record.updated_ms)
+                .await;
         }
         Err(message)
     }
@@ -4611,49 +4577,13 @@ impl CoordinatorActions {
                     evidence,
                 )
             }
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before prompt input_commit".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "ledger_full"}),
-            ),
-            LedgerResult::IdempotencyConflict => (
-                UNKNOWN,
-                "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "idempotency_conflict"}),
-            ),
-            LedgerResult::ReceiptNotRetained => (
-                UNKNOWN,
-                "outcome_unknown: receipt_not_retained: the core ledger cannot prove this prompt result".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "receipt_not_retained"}),
-            ),
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "ticket_gap"}),
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "epoch_closed"}),
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-                json!({"path": "core_ledger", "result": "epoch_unknown"}),
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid prompt ledger result".into()),
+            other => {
+                let (state, message) =
+                    ledger_without_receipt(&other, "prompt input_commit", "prompt")
+                        .ok_or("invalid prompt ledger result")?;
+                let evidence = json!({"path": "core_ledger", "result": other.result_text()});
+                (state, message, None, None, evidence)
+            }
         };
         let record = Self::finish_prompt_admitted(
             store,
@@ -4832,13 +4762,8 @@ impl CoordinatorActions {
                         &evidence,
                         "an interrupt key applied, but its durable receipt could not be committed",
                     )?;
-                    if core
-                        .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                        .await
-                        .is_err()
-                    {
-                        core.broken = true;
-                    }
+                    core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                        .await;
                     return Ok(receipt(&record));
                 }
                 Ok(LedgerResult::Applied {
@@ -4873,13 +4798,8 @@ impl CoordinatorActions {
                             );
                         }
                     };
-                    if core
-                        .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                        .await
-                        .is_err()
-                    {
-                        core.broken = true;
-                    }
+                    core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                        .await;
                 }
                 Ok(result) => {
                     return self
@@ -5029,13 +4949,8 @@ impl CoordinatorActions {
                     &evidence,
                     "the pane closed, but its durable receipt could not be committed",
                 )?;
-                if core
-                    .retire_receipt(&key, core_ticket, &result_digest, record.updated_ms)
-                    .await
-                    .is_err()
-                {
-                    core.broken = true;
-                }
+                core.retire_or_break(&key, core_ticket, &result_digest, record.updated_ms)
+                    .await;
                 Ok(receipt(&record))
             }
             Ok(result) => {
@@ -5178,47 +5093,9 @@ impl CoordinatorActions {
                 Some(ticket),
                 Some(result_digest),
             ),
-            LedgerResult::LedgerFull => (
-                "not_applied",
-                "ledger_full: the core ledger is full before the action".into(),
-                None,
-                None,
-            ),
-            LedgerResult::IdempotencyConflict => {
-                (
-                    UNKNOWN,
-                    "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
-                    None,
-                    None,
-                )
-            }
-            LedgerResult::ReceiptNotRetained => {
-                (
-                    UNKNOWN,
-                    "outcome_unknown: receipt_not_retained: the core ledger cannot prove this action result".into(),
-                    None,
-                    None,
-                )
-            }
-            LedgerResult::TicketGap => (
-                UNKNOWN,
-                "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochClosed => (
-                UNKNOWN,
-                "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
-                None,
-                None,
-            ),
-            LedgerResult::EpochUnknown => (
-                UNKNOWN,
-                "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
-                None,
-                None,
-            ),
-            LedgerResult::Applied { .. } => return Err("invalid durable result".into()),
+            other => ledger_without_receipt(&other, "the action", "action")
+                .map(|(state, message)| (state, message, None, None))
+                .ok_or("invalid durable result")?,
         };
         let state = if partial {
             "interrupt_partial"
@@ -5331,20 +5208,9 @@ impl CoordinatorActions {
                         _ => None,
                     });
                 match settled {
-                    Some(state) => store.settle_unknown(
-                        &current,
-                        state,
-                        "core_ledger_reconcile",
-                        Some(&evidence),
-                        now_ms(),
-                    )?,
-                    None => store.note_unknown(
-                        &current,
-                        "core_ledger_result",
-                        "core_ledger_reconcile",
-                        Some(&evidence),
-                        now_ms(),
-                    )?,
+                    Some(state) => reconcile_settle(&mut store, current, state, &evidence)?,
+                    None => reconcile_note_result(&mut store, &current, &evidence)
+                        .unwrap_or(Ok(current))?,
                 }
             } else if !has_receipt && current.state == super::operations::DISPATCHING {
                 let state = prompt_core_state(&current, &entry.result).unwrap_or_else(|| {
@@ -5356,13 +5222,7 @@ impl CoordinatorActions {
                         _ => UNKNOWN,
                     }
                 });
-                store.finish(
-                    &ticket_for(&current),
-                    state,
-                    "core_ledger_reconcile",
-                    Some(&evidence),
-                    now_ms(),
-                )?
+                reconcile_finish(&mut store, &current, state, &evidence)?
             } else {
                 current
             };
@@ -5395,13 +5255,7 @@ impl CoordinatorActions {
                 continue;
             }
             let evidence = json!({"path": "core_ledger", "reconciled": "boot_mismatch"});
-            let current = store.finish(
-                &ticket_for(&current),
-                UNKNOWN,
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?;
+            let current = reconcile_finish(&mut store, &current, UNKNOWN, &evidence)?;
             store.note_prompt_result(&current)?;
         }
 
@@ -5448,25 +5302,7 @@ impl CoordinatorActions {
                         "path": "core_ledger",
                         "reconciled": "recorded_input_result",
                     });
-                    let current = if current.state == super::operations::DISPATCHING {
-                        store.finish(
-                            &ticket_for(&current),
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?
-                    } else if current.state == UNKNOWN {
-                        store.settle_unknown(
-                            &current,
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?
-                    } else {
-                        current
-                    };
+                    let current = reconcile_settle(&mut store, current, state, &evidence)?;
                     store.note_prompt_result(&current)?;
                     continue;
                 }
@@ -5489,13 +5325,7 @@ impl CoordinatorActions {
                             "path": "core_ledger",
                             "reconciled": reconciled,
                         });
-                        let current = store.finish(
-                            &ticket_for(&current),
-                            state,
-                            "core_ledger_reconcile",
-                            Some(&evidence),
-                            now_ms(),
-                        )?;
+                        let current = reconcile_finish(&mut store, &current, state, &evidence)?;
                         store.note_prompt_result(&current)?;
                     }
                 }
@@ -5542,19 +5372,13 @@ impl CoordinatorActions {
             let evidence = unresolved
                 .unwrap_or_else(|| json!({"path": "core_ledger", "reconciled": "not_applied"}));
             if current.state == super::operations::DISPATCHING {
-                let current = store.finish(
-                    &ticket_for(&current),
-                    state,
-                    "core_ledger_reconcile",
-                    Some(&evidence),
-                    now_ms(),
-                )?;
+                let current = reconcile_finish(&mut store, &current, state, &evidence)?;
                 store.note_prompt_result(&current)?;
             } else if state != UNKNOWN {
                 let current = store.settle_unknown(
                     &current,
                     state,
-                    "core_ledger_reconcile",
+                    RECONCILE_SOURCE,
                     Some(&evidence),
                     now_ms(),
                 )?;
@@ -7066,6 +6890,45 @@ fn prompt_core_state(record: &Record, result: &LedgerResult) -> Option<&'static 
     }
 }
 
+/// State and message for a ledger answer that names no ticket result.
+/// `before` completes "the core ledger is full before ..."; `proves` names
+/// the result the core cannot prove. `None` for the answers that carry one.
+fn ledger_without_receipt(
+    result: &LedgerResult,
+    before: &str,
+    proves: &str,
+) -> Option<(&'static str, String)> {
+    Some(match result {
+        LedgerResult::LedgerFull => (
+            "not_applied",
+            format!("ledger_full: the core ledger is full before {before}"),
+        ),
+        LedgerResult::IdempotencyConflict => (
+            UNKNOWN,
+            "outcome_unknown: idempotency_conflict: the core ledger ticket belongs to a different request".into(),
+        ),
+        LedgerResult::ReceiptNotRetained => (
+            UNKNOWN,
+            format!("outcome_unknown: receipt_not_retained: the core ledger cannot prove this {proves} result"),
+        ),
+        LedgerResult::TicketGap => (
+            UNKNOWN,
+            "outcome_unknown: ticket_gap: the core ledger ticket sequence is out of sync".into(),
+        ),
+        LedgerResult::EpochClosed => (
+            UNKNOWN,
+            "outcome_unknown: epoch_closed: the core ledger connection epoch closed".into(),
+        ),
+        LedgerResult::EpochUnknown => (
+            UNKNOWN,
+            "outcome_unknown: epoch_unknown: the core ledger no longer knows this connection epoch".into(),
+        ),
+        LedgerResult::Applied { .. }
+        | LedgerResult::RejectedBeforeEffect { .. }
+        | LedgerResult::NotApplied { .. } => return None,
+    })
+}
+
 fn ledger_result_evidence(entry: &LedgerEntry) -> Value {
     let mut evidence = json!({
         "path": "core_ledger",
@@ -7192,6 +7055,67 @@ fn ticket_for(record: &Record) -> Ticket {
         op: record.op,
         key: record.operation_key.clone(),
         ticket: record.ticket.clone(),
+    }
+}
+
+const RECONCILE_SOURCE: &str = "core_ledger_reconcile";
+
+/// Finishes a dispatching record with reconcile evidence.
+fn reconcile_finish(
+    store: &mut Store,
+    record: &Record,
+    state: &str,
+    evidence: &Value,
+) -> Result<Record, String> {
+    store.finish(
+        &ticket_for(record),
+        state,
+        RECONCILE_SOURCE,
+        Some(evidence),
+        now_ms(),
+    )
+}
+
+/// Records a final `state` for a dispatching or unknown record by the call
+/// its current state allows. Any other state is returned unchanged.
+fn reconcile_settle(
+    store: &mut Store,
+    current: Record,
+    state: &str,
+    evidence: &Value,
+) -> Result<Record, String> {
+    match current.state.as_str() {
+        DISPATCHING => reconcile_finish(store, &current, state, evidence),
+        UNKNOWN => {
+            store.settle_unknown(&current, state, RECONCILE_SOURCE, Some(evidence), now_ms())
+        }
+        _ => Ok(current),
+    }
+}
+
+/// Appends a ledger answer to a dispatching or unknown record without
+/// deciding it. `None` means the record is in neither state.
+fn reconcile_note_result(
+    store: &mut Store,
+    current: &Record,
+    evidence: &Value,
+) -> Option<Result<Record, String>> {
+    match current.state.as_str() {
+        DISPATCHING => Some(store.note_dispatch(
+            &ticket_for(current),
+            "core_ledger_result",
+            RECONCILE_SOURCE,
+            Some(evidence),
+            now_ms(),
+        )),
+        UNKNOWN => Some(store.note_unknown(
+            current,
+            "core_ledger_result",
+            RECONCILE_SOURCE,
+            Some(evidence),
+            now_ms(),
+        )),
+        _ => None,
     }
 }
 
@@ -7344,23 +7268,7 @@ fn record_two_step_entry(
         return Ok(current);
     }
     let evidence = ledger_result_evidence(entry);
-    match current.state.as_str() {
-        DISPATCHING => store.note_dispatch(
-            &ticket_for(&current),
-            "core_ledger_result",
-            "core_ledger_reconcile",
-            Some(&evidence),
-            now_ms(),
-        ),
-        UNKNOWN => store.note_unknown(
-            &current,
-            "core_ledger_result",
-            "core_ledger_reconcile",
-            Some(&evidence),
-            now_ms(),
-        ),
-        _ => Ok(current),
-    }
+    reconcile_note_result(store, &current, &evidence).unwrap_or(Ok(current))
 }
 
 /// Settles a dispatching or unknown two-step record as `decide_two_step`
@@ -7368,29 +7276,13 @@ fn record_two_step_entry(
 /// receipt does not already carry the reason: reconcile runs on every
 /// connection.
 fn apply_two_step(store: &mut Store, record: &Record) -> Result<Record, String> {
-    let now = now_ms();
     let updated = match (decide_two_step(record), record.state.as_str()) {
-        (TwoStepDecision::Final(state), DISPATCHING) => store.finish(
-            &ticket_for(record),
-            state,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence("settled")),
-            now,
-        )?,
-        (TwoStepDecision::Final(state), UNKNOWN) => store.settle_unknown(
-            record,
-            state,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence("settled")),
-            now,
-        )?,
-        (TwoStepDecision::StayUnknown(reason), DISPATCHING) => store.finish(
-            &ticket_for(record),
-            UNKNOWN,
-            "core_ledger_reconcile",
-            Some(&two_step_evidence(reason)),
-            now,
-        )?,
+        (TwoStepDecision::Final(state), DISPATCHING | UNKNOWN) => {
+            reconcile_settle(store, record.clone(), state, &two_step_evidence("settled"))?
+        }
+        (TwoStepDecision::StayUnknown(reason), DISPATCHING) => {
+            reconcile_finish(store, record, UNKNOWN, &two_step_evidence(reason))?
+        }
         (TwoStepDecision::StayUnknown(reason), UNKNOWN) => {
             let said = record
                 .receipts
@@ -7403,9 +7295,9 @@ fn apply_two_step(store: &mut Store, record: &Record) -> Result<Record, String> 
                 store.note_unknown(
                     record,
                     "core_ledger_result",
-                    "core_ledger_reconcile",
+                    RECONCILE_SOURCE,
                     Some(&two_step_evidence(reason)),
-                    now,
+                    now_ms(),
                 )?
             }
         }
@@ -7455,22 +7347,9 @@ async fn reconcile_two_step(
         {
             evidence["queued_bytes"] = json!(queued_bytes);
         }
-        current = match current.state.as_str() {
-            DISPATCHING => store.note_dispatch(
-                &ticket_for(&current),
-                "core_ledger_result",
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?,
-            UNKNOWN => store.note_unknown(
-                &current,
-                "core_ledger_result",
-                "core_ledger_reconcile",
-                Some(&evidence),
-                now_ms(),
-            )?,
-            _ => return Ok(()),
+        current = match reconcile_note_result(store, &current, &evidence) {
+            Some(noted) => noted?,
+            None => return Ok(()),
         };
     }
     let current = store
@@ -7615,7 +7494,7 @@ fn record_orphan(store: &mut Store, boot: &str, entry: &LedgerEntry) -> Result<(
         store.finish(
             &ticket,
             UNKNOWN,
-            "core_ledger_reconcile",
+            RECONCILE_SOURCE,
             Some(&evidence),
             now_ms(),
         )?;
@@ -7626,6 +7505,36 @@ fn record_orphan(store: &mut Store, boot: &str, entry: &LedgerEntry) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A parseable `expected` object. `tracked` adds the tracked digest and
+    /// `output` adds the output generation, title and progress.
+    fn expected_json(tracked: bool, output: bool) -> Value {
+        let mut expected = json!({
+            "pane_id": "%3",
+            "boot": "boot",
+            "generation": "1",
+            "run": "run",
+            "meta_digest": "a".repeat(64),
+            "foreground_pgid": "42",
+            "process_epoch": "42:1",
+        });
+        if tracked {
+            expected["tracked_digest"] = json!("b".repeat(64));
+        }
+        if output {
+            expected["expected_output_generation"] = json!("9");
+            expected["expected_title"] = json!("title");
+            expected["expected_progress"] = json!("progress");
+        }
+        expected
+    }
+
+    fn test_actions() -> CoordinatorActions {
+        CoordinatorActions::new(
+            PathBuf::from("/nonexistent/masil-test.sock"),
+            Arc::new(PaneActionLocks::default()),
+        )
+    }
 
     fn reply(result: &str) -> Value {
         json!({
@@ -7761,19 +7670,12 @@ mod tests {
             ticket: DispatchTicket { epoch: 1, seq: 0 },
             payload_digest: digest("x"),
             retain: true,
-            preconditions: Preconditions {
-                core_boot_id: "boot".into(),
-                pane_id: String::new(),
-                pty_generation: String::new(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-                focus_membership: None,
-            },
+            preconditions: Preconditions::pane_only(
+                "boot".into(),
+                String::new(),
+                String::new(),
+                None,
+            ),
             launch_target: Some(LaunchTarget::Pane {
                 core_boot_id: "boot".into(),
                 pane_id: action.target,
@@ -8014,19 +7916,7 @@ mod tests {
         let prompt = json!({
             "operation": "prompt",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "tracked_digest": "b".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-                "expected_output_generation": "9",
-                "expected_title": "title",
-                "expected_progress": "progress"
-            },
+            "expected": expected_json(true, true),
             "text": "line one\nline two",
             "operation_id": 4,
             "queued": null,
@@ -8071,15 +7961,7 @@ mod tests {
 
     #[test]
     fn tracked_digest_is_optional_only_for_same_run_actions() {
-        let expected = json!({
-            "pane_id": "%3",
-            "boot": "boot",
-            "generation": "1",
-            "run": "run",
-            "meta_digest": "a".repeat(64),
-            "foreground_pgid": "42",
-            "process_epoch": "42:1",
-        });
+        let expected = expected_json(false, false);
         assert!(Expected::parse(&expected, false).is_ok());
         assert!(Expected::parse(&expected, true).is_err());
     }
@@ -8267,16 +8149,7 @@ mod tests {
 
     #[test]
     fn coordinator_interrupt_accepts_only_a_caller_resolved_plan() {
-        let expected = json!({
-            "pane_id": "%3",
-            "boot": "boot",
-            "generation": "1",
-            "run": "run",
-            "meta_digest": "a".repeat(64),
-            "tracked_digest": "b".repeat(64),
-            "foreground_pgid": "42",
-            "process_epoch": "42:1",
-        });
+        let expected = expected_json(true, false);
         let plan = json!({
             "operation": "interrupt",
             "pane_id": "%3",
@@ -8359,10 +8232,7 @@ mod tests {
 
     #[test]
     fn only_a_focus_consumes_the_fresh_baseline() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         actions.fresh_baseline.store(true, Ordering::SeqCst);
         let focus = ControlAction::parse(&focus_params()).unwrap();
         let other = ControlAction::Close {
@@ -8520,19 +8390,12 @@ mod tests {
             ticket: DispatchTicket { epoch: 1, seq: 0 },
             payload_digest: digest("x"),
             retain: false,
-            preconditions: Preconditions {
-                core_boot_id: action.expected_core_boot_id.clone(),
-                pane_id: action.pane.clone(),
-                pty_generation: action.generation.clone(),
-                foreground_pgid: String::new(),
-                current_command: String::new(),
-                meta_digest: String::new(),
-                tracked_digest: None,
-                expected_output_generation: None,
-                expected_title: None,
-                expected_progress: None,
-                focus_membership: action.membership.clone(),
-            },
+            preconditions: Preconditions::pane_only(
+                action.expected_core_boot_id.clone(),
+                action.pane.clone(),
+                action.generation.clone(),
+                action.membership.clone(),
+            ),
             launch_target: None,
             focus: true,
             action: action.wire(),
@@ -8559,10 +8422,7 @@ mod tests {
         let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
             panic!("not a focus action");
         };
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (mut core, _frames, mut received) = wired_test_client();
         core.core_boot_id = "fedcba98-7654-4cba-8765-43210fedcba9".into();
         let ticket = core.next_ticket();
@@ -8587,10 +8447,7 @@ mod tests {
         let ControlAction::Focus(action) = ControlAction::parse(&focus_params()).unwrap() else {
             panic!("not a focus action");
         };
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (mut core, _frames, received) = wired_test_client();
         core.core_boot_id = action.expected_core_boot_id.clone();
         let (seen, task) = scripted_core(received, |request| {
@@ -8792,10 +8649,7 @@ mod tests {
     #[tokio::test]
     async fn a_query_digest_is_one_request_that_never_waits_or_reconnects() {
         let digest = "cd".repeat(32);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // No connection, and an action holding it: no answer, nothing changed.
         assert_eq!(actions.query_digest("#{pane_id}", None).await, None);
         let held = actions.client.lock().await;
@@ -8851,10 +8705,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_query_digest_that_times_out_drops_the_connection() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         let started = std::time::Instant::now();
@@ -8902,10 +8753,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_dropped_in_the_gap_is_connected_again_once() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // A live connection is used as it is.
         let (client, _frames) = test_client();
         *actions.client.lock().await = Some(client);
@@ -8957,10 +8805,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_coordinator_digest_falls_back_when_busy_absent_or_stopping() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // No connection: nothing is connected for this call.
         assert_eq!(actions.format_digest("#{pane_id}", None).await, None);
         // An action holds the connection: no waiting.
@@ -8985,10 +8830,7 @@ mod tests {
     #[tokio::test]
     async fn a_connected_core_answers_the_digest_and_the_signature_skips_listing() {
         let digest = "ab".repeat(32);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, mut received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         let answer = digest.clone();
@@ -9427,15 +9269,7 @@ mod tests {
         json!({
             "operation": "keys",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-            },
+            "expected": expected_json(false, false),
             "keys": ["Enter"],
             "retry": "same_run",
         })
@@ -9450,10 +9284,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_serial_lock_is_refused_as_busy_and_nothing_is_sent() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let (client, _frames, mut received) = wired_test_client();
         *actions.client.lock().await = Some(client);
         // Another action, such as a slow launch, owns the lock.
@@ -9512,10 +9343,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lock_freed_within_the_wait_lets_the_action_go_on() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         // Stopping gives the answer an action reaches only after it holds
         // `serial`, without a server to talk to.
         actions.stopping.store(true, Ordering::SeqCst);
@@ -9538,10 +9366,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wait_that_ends_while_stopping_answers_stopping() {
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         actions.stopping.store(true, Ordering::SeqCst);
         // `stop` holds the lock while it waits for the running action.
         let _held = actions.serial.lock().await;
@@ -9557,19 +9382,7 @@ mod tests {
         let mut params = json!({
             "operation": "prompt",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "tracked_digest": "b".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-                "expected_output_generation": "9",
-                "expected_title": "title",
-                "expected_progress": "progress"
-            },
+            "expected": expected_json(true, true),
             "text": "word",
             "operation_id": null,
             "queued": null,
@@ -10062,6 +9875,20 @@ mod tests {
         note(store, ticket, "core_action_result", evidence);
     }
 
+    fn enter_intent_noted(store: &mut Store, ticket: &Ticket) {
+        note(
+            store,
+            ticket,
+            "core_dispatch_ticket",
+            enter_intent_evidence(),
+        );
+    }
+
+    fn pasted_then_enter_intent(store: &mut Store, ticket: &Ticket) {
+        pasted_result(store, ticket);
+        enter_intent_noted(store, ticket);
+    }
+
     #[tokio::test]
     async fn w1_a_retained_paste_with_no_recorded_result_stays_unknown() {
         for unknown in [false, true] {
@@ -10091,15 +9918,7 @@ mod tests {
         for unknown in [false, true] {
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![],
                 vec![(ENTER, "not_applied")],
             )
@@ -10121,15 +9940,7 @@ mod tests {
     async fn w3_an_enter_the_core_cannot_vouch_for_is_unknown_not_paste_only() {
         let record = reconcile_case(
             true,
-            |store, ticket| {
-                pasted_result(store, ticket);
-                note(
-                    store,
-                    ticket,
-                    "core_dispatch_ticket",
-                    enter_intent_evidence(),
-                );
-            },
+            pasted_then_enter_intent,
             vec![],
             vec![(ENTER, "receipt_not_retained")],
         )
@@ -10153,20 +9964,7 @@ mod tests {
                 if !paste_first {
                     retained.reverse();
                 }
-                let record = reconcile_case(
-                    unknown,
-                    |store, ticket| {
-                        note(
-                            store,
-                            ticket,
-                            "core_dispatch_ticket",
-                            enter_intent_evidence(),
-                        );
-                    },
-                    retained,
-                    vec![],
-                )
-                .await;
+                let record = reconcile_case(unknown, enter_intent_noted, retained, vec![]).await;
                 assert_eq!(
                     record.state, "delivered",
                     "unknown={unknown} first={paste_first}"
@@ -10175,15 +9973,7 @@ mod tests {
             // The paste's result is in SQLite and only the Enter is retained.
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![entry(ENTER, applied(ENTER, None))],
                 vec![],
             )
@@ -10198,13 +9988,7 @@ mod tests {
             let record = reconcile_case(
                 unknown,
                 |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
+                    pasted_then_enter_intent(store, ticket);
                     note(
                         store,
                         ticket,
@@ -10230,15 +10014,7 @@ mod tests {
             };
             let record = reconcile_case(
                 unknown,
-                |store, ticket| {
-                    pasted_result(store, ticket);
-                    note(
-                        store,
-                        ticket,
-                        "core_dispatch_ticket",
-                        enter_intent_evidence(),
-                    );
-                },
+                pasted_then_enter_intent,
                 vec![entry(ENTER, rejected)],
                 vec![],
             )
@@ -10275,13 +10051,7 @@ mod tests {
     async fn w9_a_rejection_the_coordinator_recorded_is_not_recorded_again() {
         let (mut store, directory) = temp_store();
         let ticket = admit_two_step(&mut store);
-        pasted_result(&mut store, &ticket);
-        note(
-            &mut store,
-            &ticket,
-            "core_dispatch_ticket",
-            enter_intent_evidence(),
-        );
+        pasted_then_enter_intent(&mut store, &ticket);
         // What `two_step_enter` writes for a rejected Enter.
         let (mut core, _frames) = test_client();
         let mut extra = core_result_evidence(
@@ -10481,10 +10251,7 @@ mod tests {
         pasted_result(&mut store, &ticket);
         let (mut core, _frames, received) = wired_test_client();
         let (seen, task) = scripted_core_with(received, enter, retire_ok);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let outcome = actions
             .send_two_step_enter(
                 &mut core,
@@ -10659,10 +10426,7 @@ mod tests {
                 .unwrap();
             Ok(guarded_reply(&request["dispatch_ticket"], "not_applied"))
         });
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
@@ -10742,10 +10506,7 @@ mod tests {
         pasted_result(&mut store, &ticket);
         let (mut core, _frames, received) = wired_test_client();
         let (_seen, task) = scripted_core(received, enter);
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
@@ -10961,10 +10722,7 @@ mod tests {
         let (seen, task) = scripted_core(received, |request| {
             Ok(guarded_reply(&request["dispatch_ticket"], "applied"))
         });
-        let actions = CoordinatorActions::new(
-            PathBuf::from("/nonexistent/masil-test.sock"),
-            Arc::new(PaneActionLocks::default()),
-        );
+        let actions = test_actions();
         let message = actions
             .send_two_step_enter(
                 &mut core,
