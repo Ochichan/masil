@@ -7506,6 +7506,29 @@ fn record_orphan(store: &mut Store, boot: &str, entry: &LedgerEntry) -> Result<(
 mod tests {
     use super::*;
 
+    /// A parseable `expected` object. `tracked` adds the tracked digest and
+    /// `output` adds the output generation, title and progress.
+    fn expected_json(tracked: bool, output: bool) -> Value {
+        let mut expected = json!({
+            "pane_id": "%3",
+            "boot": "boot",
+            "generation": "1",
+            "run": "run",
+            "meta_digest": "a".repeat(64),
+            "foreground_pgid": "42",
+            "process_epoch": "42:1",
+        });
+        if tracked {
+            expected["tracked_digest"] = json!("b".repeat(64));
+        }
+        if output {
+            expected["expected_output_generation"] = json!("9");
+            expected["expected_title"] = json!("title");
+            expected["expected_progress"] = json!("progress");
+        }
+        expected
+    }
+
     fn test_actions() -> CoordinatorActions {
         CoordinatorActions::new(
             PathBuf::from("/nonexistent/masil-test.sock"),
@@ -7893,19 +7916,7 @@ mod tests {
         let prompt = json!({
             "operation": "prompt",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "tracked_digest": "b".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-                "expected_output_generation": "9",
-                "expected_title": "title",
-                "expected_progress": "progress"
-            },
+            "expected": expected_json(true, true),
             "text": "line one\nline two",
             "operation_id": 4,
             "queued": null,
@@ -7950,15 +7961,7 @@ mod tests {
 
     #[test]
     fn tracked_digest_is_optional_only_for_same_run_actions() {
-        let expected = json!({
-            "pane_id": "%3",
-            "boot": "boot",
-            "generation": "1",
-            "run": "run",
-            "meta_digest": "a".repeat(64),
-            "foreground_pgid": "42",
-            "process_epoch": "42:1",
-        });
+        let expected = expected_json(false, false);
         assert!(Expected::parse(&expected, false).is_ok());
         assert!(Expected::parse(&expected, true).is_err());
     }
@@ -8146,16 +8149,7 @@ mod tests {
 
     #[test]
     fn coordinator_interrupt_accepts_only_a_caller_resolved_plan() {
-        let expected = json!({
-            "pane_id": "%3",
-            "boot": "boot",
-            "generation": "1",
-            "run": "run",
-            "meta_digest": "a".repeat(64),
-            "tracked_digest": "b".repeat(64),
-            "foreground_pgid": "42",
-            "process_epoch": "42:1",
-        });
+        let expected = expected_json(true, false);
         let plan = json!({
             "operation": "interrupt",
             "pane_id": "%3",
@@ -9275,15 +9269,7 @@ mod tests {
         json!({
             "operation": "keys",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-            },
+            "expected": expected_json(false, false),
             "keys": ["Enter"],
             "retry": "same_run",
         })
@@ -9396,19 +9382,7 @@ mod tests {
         let mut params = json!({
             "operation": "prompt",
             "pane_id": "%3",
-            "expected": {
-                "pane_id": "%3",
-                "boot": "boot",
-                "generation": "1",
-                "run": "run",
-                "meta_digest": "a".repeat(64),
-                "tracked_digest": "b".repeat(64),
-                "foreground_pgid": "42",
-                "process_epoch": "42:1",
-                "expected_output_generation": "9",
-                "expected_title": "title",
-                "expected_progress": "progress"
-            },
+            "expected": expected_json(true, true),
             "text": "word",
             "operation_id": null,
             "queued": null,
