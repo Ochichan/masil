@@ -1180,12 +1180,12 @@ where
     C: FromIterator<T>,
 {
     let mut statement = conn.prepare(query).map_err(sql)?;
-    let rows = statement
+
+    statement
         .query_map(params, map)
         .map_err(sql)?
         .collect::<Result<C, _>>()
-        .map_err(sql);
-    rows
+        .map_err(sql)
 }
 
 fn query_vec<T, P>(
@@ -1373,7 +1373,7 @@ fn apply_features(
 /// Bytes in pages that hold data; freed pages stay in the file.
 fn live_bytes(conn: &Connection) -> Result<i64, String> {
     query_one(
-        &conn,
+        conn,
         "SELECT ((SELECT page_count FROM pragma_page_count())
                  - (SELECT freelist_count FROM pragma_freelist_count()))
                 * (SELECT page_size FROM pragma_page_size())",
@@ -1613,7 +1613,7 @@ impl Store {
     }
 
     fn user_version(conn: &Connection) -> Result<i64, String> {
-        query_one(&conn, "PRAGMA user_version", [], |row| row.get(0))
+        query_one(conn, "PRAGMA user_version", [], |row| row.get(0))
     }
 
     fn migrate(&mut self) -> Result<(), String> {
@@ -1682,7 +1682,7 @@ impl Store {
 
     fn meta_i64(conn: &Connection, name: &str) -> Result<i64, String> {
         query_one(
-            &conn,
+            conn,
             "SELECT value FROM meta WHERE name = ?1",
             [name],
             |row| row.get(0),
@@ -1697,7 +1697,7 @@ impl Store {
 
     fn min_reader_in(conn: &Connection) -> Result<Option<i64>, String> {
         query_opt(
-            &conn,
+            conn,
             "SELECT value FROM meta WHERE name = 'min_reader'",
             [],
             |row| row.get(0),
@@ -1707,7 +1707,7 @@ impl Store {
     fn next_seq(tx: &Connection) -> Result<i64, String> {
         Self::check_reader_in(tx)?;
         query_one(
-            &tx,
+            tx,
             "UPDATE meta SET value = value + 1 WHERE name = 'store_seq' RETURNING value",
             [],
             |row| row.get(0),
@@ -1726,7 +1726,7 @@ impl Store {
         let evidence = evidence
             .map(Value::to_string)
             .filter(|text| text.len() <= MAX_EVIDENCE);
-        exec(&tx, "INSERT INTO receipts (operation_id, ordinal, stage, source, evidence, at_ms, store_seq)
+        exec(tx, "INSERT INTO receipts (operation_id, ordinal, stage, source, evidence, at_ms, store_seq)
              VALUES (?1, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM receipts WHERE operation_id = ?1),
                      ?2, ?3, ?4, ?5, ?6)", params![op, stage, source, evidence, now as i64, seq])?;
         Ok(())
@@ -2264,7 +2264,7 @@ impl Store {
         now: u64,
     ) -> Result<(), String> {
         exec(
-            &tx,
+            tx,
             "INSERT INTO restore_targets (plan_id, target, name, stage, boot, attempt, start_key,
                pane_id, run, detail, updated_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -2287,7 +2287,7 @@ impl Store {
             ],
         )?;
         exec(
-            &tx,
+            tx,
             "UPDATE restore_plans SET updated_ms = ?2 WHERE id = ?1",
             params![plan, now as i64],
         )?;
@@ -2310,7 +2310,7 @@ impl Store {
     /// Whole and compacted records.
     fn counts_in(conn: &Connection) -> Result<(i64, i64), String> {
         query_one(
-            &conn,
+            conn,
             "SELECT COUNT(*) - COUNT(compacted_ms), COUNT(compacted_ms) FROM operations",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2320,7 +2320,7 @@ impl Store {
     fn prompt_records_in(conn: &Connection, run: &str) -> Result<Vec<Record>, String> {
         let keys: Vec<String> = {
             query_all(
-                &conn,
+                conn,
                 "SELECT key FROM operations
                      WHERE namespace = ?1 AND action = 'prompt'
                      ORDER BY store_seq DESC",
@@ -2341,7 +2341,7 @@ impl Store {
 
     fn prompt_unresolved_in(conn: &Connection, run: &str) -> Result<bool, String> {
         query_one(
-            &conn,
+            conn,
             "SELECT EXISTS (SELECT 1 FROM operations
               WHERE namespace = ?1 AND action = 'prompt' AND state IN (?2, ?3))",
             params![format!("run:{run}"), DISPATCHING, UNKNOWN],
@@ -2351,7 +2351,7 @@ impl Store {
 
     fn prompt_next_in(conn: &Connection, run: &str) -> Result<u64, String> {
         let stored: Option<i64> = query_opt(
-            &conn,
+            conn,
             "SELECT sequence FROM prompt_sequences WHERE run = ?1",
             [run],
             |row| row.get(0),
@@ -2378,7 +2378,7 @@ impl Store {
         let slot = i64::try_from(slot).map_err(|_| "prompt operation counter exhausted")?;
         Self::check_reader_in(tx)?;
         exec(
-            &tx,
+            tx,
             "INSERT INTO prompt_sequences (run, sequence) VALUES (?1, ?2)
              ON CONFLICT (run) DO UPDATE SET sequence = MAX(sequence, excluded.sequence)",
             params![run, slot],
@@ -2550,7 +2550,7 @@ impl Store {
                     return Err("store_full: the operation store holds 224 MiB of data; resolve or wait for older operations to expire".into());
                 }
                 let seq = Self::next_seq(tx)?;
-                exec(&tx, "INSERT INTO operations (key, namespace, action, client_id, explicit, target, run, boot,
+                exec(tx, "INSERT INTO operations (key, namespace, action, client_id, explicit, target, run, boot,
                        digest, payload_bytes, state, ticket, attempts, lease_until_ms, owner_pid,
                        created_ms, updated_ms, store_seq)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15, ?15, ?16)", params![
@@ -2600,7 +2600,7 @@ impl Store {
                     Self::check_capacity_in(tx)?;
                 }
                 let seq = Self::next_seq(tx)?;
-                exec(&tx, "UPDATE operations SET state = ?2, digest = ?3, payload_bytes = ?4, target = ?5,
+                exec(tx, "UPDATE operations SET state = ?2, digest = ?3, payload_bytes = ?4, target = ?5,
                        ticket = ?6, attempts = attempts + 1, lease_until_ms = ?7, owner_pid = ?8,
                        updated_ms = ?9, store_seq = ?10, compacted_ms = NULL WHERE id = ?1", params![
                         record.op,
@@ -2626,7 +2626,7 @@ impl Store {
         Self::append(tx, op, "dispatch_intent", "masil", Some(&intent), now)?;
         if let Some(queued) = queued {
             let marked = exec(
-                &tx,
+                tx,
                 "UPDATE prompt_queue SET operation_key = ?1, op_state = ?2, op_updated_ms = ?3,
                        revision = revision + 1, note = NULL, updated_ms = ?3
                      WHERE id = ?4 AND revision = ?5 AND run = ?6",
@@ -2866,7 +2866,7 @@ impl Store {
     }
 
     fn record_in(conn: &Connection, key: &str) -> Result<Option<Record>, String> {
-        let record = query_opt(&conn, "SELECT id, key, action, client_id, explicit, target, run, boot, digest, payload_bytes,
+        let record = query_opt(conn, "SELECT id, key, action, client_id, explicit, target, run, boot, digest, payload_bytes,
                         state, ticket, attempts, lease_until_ms, created_ms, updated_ms, compacted_ms
                  FROM operations WHERE key = ?1", [key], |row| {
                     Ok(Record {
@@ -3263,12 +3263,12 @@ impl Store {
 
     fn retain_view_preferences(tx: &rusqlite::Transaction<'_>, now: u64) -> Result<(), String> {
         exec(
-            &tx,
+            tx,
             "DELETE FROM view_preferences WHERE updated_ms < ?1",
             [now.saturating_sub(VIEW_PREFERENCES_KEEP_MS) as i64],
         )?;
         exec(
-            &tx,
+            tx,
             "DELETE FROM view_preferences WHERE profile NOT IN (
                SELECT profile FROM view_preferences ORDER BY updated_ms DESC, profile LIMIT ?1)",
             [VIEW_PREFERENCES_MAX],
@@ -3532,7 +3532,7 @@ impl Store {
         base: super::composer_drafts::Base<'_>,
     ) -> Result<Option<super::composer_drafts::Draft>, String> {
         let stored = query_opt(
-            &tx,
+            tx,
             &format!("SELECT {DRAFT_COLUMNS} FROM composer_drafts WHERE id = ?1 AND profile = ?2"),
             params![base.id, profile],
             stored_draft,
@@ -3559,7 +3559,7 @@ impl Store {
         bytes: usize,
     ) -> Result<(), String> {
         let usage = |profile: Option<&str>| -> Result<(i64, i64), String> {
-            query_one(&tx, "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB)) + length(CAST(attachments AS BLOB))), 0)
+            query_one(tx, "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB)) + length(CAST(attachments AS BLOB))), 0)
                  FROM composer_drafts WHERE (?1 IS NULL OR profile = ?1) AND id IS NOT ?2", params![profile, except], |row| Ok((row.get(0)?, row.get(1)?)))
         };
         let bytes = bytes as i64;
@@ -3754,7 +3754,7 @@ impl Store {
             return Ok(0);
         }
         exec(
-            &tx,
+            tx,
             "UPDATE inbox_events SET resolved_ms = ?2, resolution = ?3
              WHERE source = ?1 AND resolved_ms IS NULL",
             params![format!("endpoint:{endpoint}"), now as i64, resolution],
@@ -3767,7 +3767,7 @@ impl Store {
 
     fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
         query_one(
-            &conn,
+            conn,
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
             [name],
             |row| row.get(0),
@@ -4333,10 +4333,10 @@ impl Store {
     }
 
     fn inbox_attention_count_in(conn: &Connection, ceiling: i64) -> Result<i64, String> {
-        let fence = Self::meta_i64(&conn, "inbox_fence")?;
+        let fence = Self::meta_i64(conn, "inbox_fence")?;
         let predicate = inbox_attention_predicate("?1");
         query_one(
-            &conn,
+            conn,
             &format!("SELECT COUNT(*) FROM inbox_events WHERE {predicate} AND store_seq <= ?2"),
             params![fence, ceiling],
             |row| row.get(0),
@@ -4351,7 +4351,7 @@ impl Store {
 
     fn meta_flag_in(conn: &Connection, name: &str) -> Result<bool, String> {
         Ok(query_opt(
-            &conn,
+            conn,
             "SELECT value FROM meta WHERE name = ?1",
             [name],
             |row| row.get::<_, i64>(0),
@@ -4671,7 +4671,7 @@ impl Store {
 
     fn schedule_named_in(tx: &Connection, name: &str) -> Result<ScheduleRow, String> {
         query_opt(
-            &tx,
+            tx,
             &format!(
                 "SELECT {} FROM schedules s WHERE s.name = ?1",
                 Self::SCHEDULE_COLUMNS
@@ -4961,7 +4961,7 @@ impl Store {
             // A provider callback already recorded this request more
             // precisely than the screen can. A run whose turn ends a hook
             // records needs no screen return to idle.
-            let covered: bool = query_one(&tx, "SELECT EXISTS (SELECT 1 FROM inbox_events
+            let covered: bool = query_one(tx, "SELECT EXISTS (SELECT 1 FROM inbox_events
                        WHERE run = ?1 AND (source LIKE 'hook:%' OR source LIKE 'api:%') AND (
                          (?2 = 'blocked' AND kind IN ('blocked', 'approval_requested', 'question_asked')
                             AND resolved_ms IS NULL)
@@ -4973,7 +4973,7 @@ impl Store {
         let seq = Self::next_seq(tx)?;
         // A resolution seen first makes a late request arrive resolved.
         let resolution: Option<(i64, String)> = query_opt(
-            &tx,
+            tx,
             "SELECT resolved_ms, resolution FROM inbox_resolutions WHERE source = ?1 AND source_ref = ?2",
             params![event.source, event.source_ref],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -4983,7 +4983,7 @@ impl Store {
             .as_ref()
             .map(Value::to_string)
             .filter(|text| text.len() <= INBOX_SUMMARY_BYTES);
-        let inserted = exec(&tx, "INSERT INTO inbox_events (store_seq, source, source_ref, provider, pane, run, revision,
+        let inserted = exec(tx, "INSERT INTO inbox_events (store_seq, source, source_ref, provider, pane, run, revision,
                    kind, native_ref, summary, observed_ms, resolved_ms, resolution)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT (source, source_ref) DO NOTHING", params![
@@ -5007,7 +5007,7 @@ impl Store {
             // on, and the first end was resolved by the work in between or
             // already read: this end is new to the person. Hooks are not
             // redelivered, so a repeat is a real second end.
-            id = query_opt(&tx, "UPDATE inbox_events SET store_seq = ?3, observed_ms = ?4, acked_ms = NULL,
+            id = query_opt(tx, "UPDATE inbox_events SET store_seq = ?3, observed_ms = ?4, acked_ms = NULL,
                        resolved_ms = NULL, resolution = NULL
                      WHERE source = ?1 AND source_ref = ?2
                        AND (resolution = 'next_turn' OR (resolved_ms IS NULL AND acked_ms IS NOT NULL))
@@ -5025,7 +5025,7 @@ impl Store {
                 "blocked" | "approval_requested" | "question_asked" => {
                     // The callback describes the screen's `blocked` more precisely.
                     exec(
-                        &tx,
+                        tx,
                         "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'covered'
                          WHERE run = ?1 AND source = 'screen' AND kind = 'blocked'
                            AND resolved_ms IS NULL",
@@ -5036,14 +5036,14 @@ impl Store {
                     // Nothing in the run waits for the person once its turn
                     // ended, and a screen return to idle is this turn end.
                     exec(
-                        &tx,
+                        tx,
                         "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'turn_completed'
                          WHERE run = ?1 AND resolved_ms IS NULL
                            AND kind IN ('blocked', 'approval_requested', 'question_asked')",
                         params![event.run, event.observed_ms as i64],
                     )?;
                     exec(
-                        &tx,
+                        tx,
                         "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'covered'
                          WHERE run = ?1 AND source = 'screen' AND kind = 'returned_idle'
                            AND resolved_ms IS NULL",
@@ -5058,7 +5058,7 @@ impl Store {
         // a read again after a restart is not a new turn end.
         if event.source.starts_with("api:") && event.kind == "turn_completed" {
             exec(
-                &tx,
+                tx,
                 "UPDATE inbox_events SET resolved_ms = ?2, resolution = 'covered'
                  WHERE run = ?1 AND source = 'screen' AND kind = 'returned_idle'
                    AND resolved_ms IS NULL",
@@ -5076,23 +5076,23 @@ impl Store {
     fn inbox_prune_in(tx: &Connection, now: u64) -> Result<(), String> {
         // A resolution waits only for a request that has not arrived yet.
         exec(
-            &tx,
+            tx,
             "DELETE FROM inbox_resolutions WHERE resolved_ms < ?1",
             [now.saturating_sub(INBOX_RETENTION_MS) as i64],
         )?;
         exec(
-            &tx,
+            tx,
             "DELETE FROM inbox_resolutions WHERE rowid IN (
                SELECT rowid FROM inbox_resolutions ORDER BY resolved_ms DESC LIMIT -1 OFFSET ?1)",
             [INBOX_KEEP],
         )?;
-        let fence = Self::meta_i64(&tx, "inbox_fence")?;
+        let fence = Self::meta_i64(tx, "inbox_fence")?;
         exec(
-            &tx,
+            tx,
             "DELETE FROM inbox_events WHERE observed_ms < ?1",
             [now.saturating_sub(INBOX_RETENTION_MS) as i64],
         )?;
-        let count: i64 = query_one(&tx, "SELECT COUNT(*) FROM inbox_events", [], |row| {
+        let count: i64 = query_one(tx, "SELECT COUNT(*) FROM inbox_events", [], |row| {
             row.get(0)
         })?;
         if count <= INBOX_KEEP {
@@ -5100,7 +5100,7 @@ impl Store {
         }
         let over = count - INBOX_KEEP;
         let removed_read = exec(
-            &tx,
+            tx,
             "DELETE FROM inbox_events WHERE id IN (
                    SELECT id FROM inbox_events
                    WHERE acked_ms IS NOT NULL OR resolved_ms IS NOT NULL OR store_seq <= ?1
@@ -5110,13 +5110,13 @@ impl Store {
         let unread = over - removed_read;
         if unread > 0 {
             exec(
-                &tx,
+                tx,
                 "DELETE FROM inbox_events WHERE id IN (
                    SELECT id FROM inbox_events ORDER BY store_seq LIMIT ?1)",
                 [unread],
             )?;
             exec(
-                &tx,
+                tx,
                 "UPDATE meta SET value = value + ?1 WHERE name = 'inbox_dropped'",
                 [unread],
             )?;
@@ -5168,7 +5168,7 @@ impl Store {
         let body_before = now.saturating_sub(QUEUE_SENT_BODY_MS) as i64;
         let row_before = now.saturating_sub(QUEUE_SENT_ROW_MS) as i64;
         let due: bool = query_one(
-            &tx,
+            tx,
             "SELECT EXISTS (SELECT 1 FROM prompt_queue WHERE sent_ms IS NOT NULL
                    AND (sent_ms <= ?2 OR (body IS NOT NULL AND sent_ms <= ?1)))",
             params![body_before, row_before],
@@ -5176,12 +5176,12 @@ impl Store {
         )?;
         if due {
             exec(
-                &tx,
+                tx,
                 "DELETE FROM prompt_queue WHERE sent_ms IS NOT NULL AND sent_ms <= ?1",
                 [row_before],
             )?;
             exec(
-                &tx,
+                tx,
                 "UPDATE prompt_queue SET body = NULL WHERE body IS NOT NULL AND sent_ms <= ?1",
                 [body_before],
             )?;
@@ -5198,7 +5198,7 @@ impl Store {
         added_bytes: i64,
     ) -> Result<(), String> {
         let (items, bytes, run_items): (i64, i64, i64) = query_one(
-            &tx,
+            tx,
             "SELECT COUNT(*),
                    COALESCE(SUM(length(CAST(body AS BLOB)) + length(CAST(attachments AS BLOB))), 0),
                    COALESCE(SUM(run = ?1), 0)
@@ -5219,7 +5219,7 @@ impl Store {
 
     fn queue_item_in(tx: &Connection, id: i64, now: u64) -> Result<Option<QueueItem>, String> {
         query_opt(
-            &tx,
+            tx,
             &format!("SELECT {QUEUE_COLUMNS} FROM prompt_queue WHERE id = ?1"),
             [id],
             QueueItem::from_row,
