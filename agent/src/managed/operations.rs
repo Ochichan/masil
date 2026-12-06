@@ -6744,19 +6744,8 @@ impl Store {
     }
 
     pub fn list_permission_policies(&self) -> Result<Vec<PermissionPolicyRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, scope, match_json, max_risk, action, enabled, source, created_ms, updated_ms
-                 FROM permission_policies ORDER BY created_ms ASC, id ASC",
-            )
-            .map_err(sql)?;
-        let rows = stmt.query_map([], row_to_permission_policy).map_err(sql)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(sql)?);
-        }
-        Ok(out)
+        query_vec(&self.conn, "SELECT id, scope, match_json, max_risk, action, enabled, source, created_ms, updated_ms
+                 FROM permission_policies ORDER BY created_ms ASC, id ASC", [], row_to_permission_policy)
     }
 
     pub fn remove_permission_policy(&mut self, id: &str) -> Result<bool, String> {
@@ -6814,42 +6803,28 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<PermissionAuditRecord>, String> {
         let cap = limit.clamp(1, 200) as i64;
-        let mut out = Vec::new();
         if let Some(run) = run_id {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, run_id, pane_id, rule_id, provider, command, risk_tier, decision,
-                            prompt_digest, screen_excerpt, revoked_ms, created_ms
-                     FROM permission_audit_log
-                     WHERE run_id = ?1
-                     ORDER BY created_ms DESC, id DESC LIMIT ?2",
-                )
-                .map_err(sql)?;
-            let rows = stmt
-                .query_map(params![run, cap], row_to_permission_audit)
-                .map_err(sql)?;
-            for row in rows {
-                out.push(row.map_err(sql)?);
-            }
+            query_vec(
+                &self.conn,
+                "SELECT id, run_id, pane_id, rule_id, provider, command, risk_tier, decision,
+                        prompt_digest, screen_excerpt, revoked_ms, created_ms
+                 FROM permission_audit_log
+                 WHERE run_id = ?1
+                 ORDER BY created_ms DESC, id DESC LIMIT ?2",
+                params![run, cap],
+                row_to_permission_audit,
+            )
         } else {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, run_id, pane_id, rule_id, provider, command, risk_tier, decision,
-                            prompt_digest, screen_excerpt, revoked_ms, created_ms
-                     FROM permission_audit_log
-                     ORDER BY created_ms DESC, id DESC LIMIT ?1",
-                )
-                .map_err(sql)?;
-            let rows = stmt
-                .query_map(params![cap], row_to_permission_audit)
-                .map_err(sql)?;
-            for row in rows {
-                out.push(row.map_err(sql)?);
-            }
+            query_vec(
+                &self.conn,
+                "SELECT id, run_id, pane_id, rule_id, provider, command, risk_tier, decision,
+                        prompt_digest, screen_excerpt, revoked_ms, created_ms
+                 FROM permission_audit_log
+                 ORDER BY created_ms DESC, id DESC LIMIT ?1",
+                params![cap],
+                row_to_permission_audit,
+            )
         }
-        Ok(out)
     }
 
     pub fn revoke_permission_rule_audit(
@@ -6915,20 +6890,14 @@ impl Store {
 
     pub fn list_arenas(&self, limit: usize) -> Result<Vec<ArenaRecord>, String> {
         let cap = limit.clamp(1, 100) as i64;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, repo_key, base_commit, base_tree_oid, prompt, verify_cmd, status,
+        query_vec(
+            &self.conn,
+            "SELECT id, repo_key, base_commit, base_tree_oid, prompt, verify_cmd, status,
                         winner_racer, created_ms, updated_ms
                  FROM arenas ORDER BY created_ms DESC LIMIT ?1",
-            )
-            .map_err(sql)?;
-        let rows = stmt.query_map(params![cap], row_to_arena).map_err(sql)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(sql)?);
-        }
-        Ok(out)
+            params![cap],
+            row_to_arena,
+        )
     }
 
     pub fn upsert_arena_racer(&mut self, rec: &ArenaRacerRecord) -> Result<(), String> {
@@ -6972,23 +6941,15 @@ impl Store {
     }
 
     pub fn list_arena_racers(&self, arena_id: &str) -> Result<Vec<ArenaRacerRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT arena_id, racer_name, provider, model, worktree_id, pane_id, run_id,
+        query_vec(
+            &self.conn,
+            "SELECT arena_id, racer_name, provider, model, worktree_id, pane_id, run_id,
                         status, elapsed_ms, verify_exit_code, audit_verdict,
                         files_changed, insertions, deletions
                  FROM arena_racers WHERE arena_id = ?1 ORDER BY racer_name ASC",
-            )
-            .map_err(sql)?;
-        let rows = stmt
-            .query_map(params![arena_id], row_to_arena_racer)
-            .map_err(sql)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(sql)?);
-        }
-        Ok(out)
+            params![arena_id],
+            row_to_arena_racer,
+        )
     }
 
     // ------------------------------------------------------------------
@@ -7032,25 +6993,17 @@ impl Store {
 
     pub fn list_dvr_turns(&self, run_id: &str, limit: usize) -> Result<Vec<DvrTurnRecord>, String> {
         let cap = limit.clamp(1, 500) as i64;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, run_id, pane_id, turn_seq, provider, prompt_preview, checkpoint_id,
+        query_vec(
+            &self.conn,
+            "SELECT id, run_id, pane_id, turn_seq, provider, prompt_preview, checkpoint_id,
                         tree_oid, audit_verdict, files_changed, terminal_excerpt, pinned,
                         pin_note, created_ms
                  FROM dvr_turns
                  WHERE run_id = ?1
                  ORDER BY turn_seq ASC LIMIT ?2",
-            )
-            .map_err(sql)?;
-        let rows = stmt
-            .query_map(params![run_id, cap], row_to_dvr_turn)
-            .map_err(sql)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(sql)?);
-        }
-        Ok(out)
+            params![run_id, cap],
+            row_to_dvr_turn,
+        )
     }
 
     pub fn get_dvr_turn(
