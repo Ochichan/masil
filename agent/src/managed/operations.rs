@@ -1470,13 +1470,7 @@ impl Store {
         if Self::notify_enabled_in(&conn)? && !features.iter().any(|name| name == "notify") {
             features.push("notify".into());
         }
-        let schedules: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schedules')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let schedules = Self::table_exists(&conn, "schedules")?;
         if schedules
             && conn
                 .query_row(
@@ -1489,13 +1483,7 @@ impl Store {
         {
             features.push("schedules".into());
         }
-        let extensions: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'extensions')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let extensions = Self::table_exists(&conn, "extensions")?;
         if extensions
             && conn
                 .query_row(
@@ -1509,13 +1497,7 @@ impl Store {
             features.push("extensions".into());
         }
         // A link counts while its endpoint is still configured and on.
-        let links: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'remote_links')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let links = Self::table_exists(&conn, "remote_links")?;
         if links {
             let wanted: Vec<(String, Option<String>)> = query_all(
                 &conn,
@@ -1532,13 +1514,7 @@ impl Store {
             }
         }
         // An `--answers` run keeps its secret until the coordinator sees it end.
-        let secrets: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'provider_secrets')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let secrets = Self::table_exists(&conn, "provider_secrets")?;
         if secrets
             && conn
                 .query_row(
@@ -3244,14 +3220,7 @@ impl Store {
         let Some(store) = Self::readonly(socket)? else {
             return Ok(None);
         };
-        let table: bool = store
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'view_preferences')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let table = Self::table_exists(&store.conn, "view_preferences")?;
         if !table {
             return Ok(None);
         }
@@ -3381,14 +3350,7 @@ impl Store {
         let Some(store) = store else {
             return Ok(Default::default());
         };
-        let table: bool = store
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'composer_drafts')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let table = Self::table_exists(&store.conn, "composer_drafts")?;
         if !table {
             return Ok(Default::default());
         }
@@ -3721,14 +3683,7 @@ impl Store {
         let Some(store) = Self::readonly(socket)? else {
             return Ok(Vec::new());
         };
-        let table: bool = store
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'extensions')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let table = Self::table_exists(&store.conn, "extensions")?;
         if table {
             store.extensions()
         } else {
@@ -3892,6 +3847,15 @@ impl Store {
             "UPDATE inbox_events SET resolved_ms = ?2, resolution = ?3
              WHERE source = ?1 AND resolved_ms IS NULL",
             params![format!("endpoint:{endpoint}"), now as i64, resolution],
+        )
+        .map_err(sql)
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
         )
         .map_err(sql)
     }
@@ -4106,13 +4070,7 @@ impl Store {
             return Ok(None);
         };
         let tx = store.conn.transaction().map_err(sql)?;
-        let has_table: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'inbox_events')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let has_table = Self::inbox_table_in(&tx)?;
         if !has_table {
             return Ok(None);
         }
@@ -4273,14 +4231,7 @@ impl Store {
         let Some(store) = Self::readonly(socket)? else {
             return Ok(None);
         };
-        let has_table: bool = store
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'inbox_events')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let has_table = Self::inbox_table_in(&store.conn)?;
         if !has_table {
             return Ok(None);
         }
@@ -4293,14 +4244,7 @@ impl Store {
         } else {
             Value::Null
         };
-        let ceiling: i64 = store
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'store_seq'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let ceiling = Self::meta_i64(&store.conn, "store_seq")?;
         value["attention_total"] = if enabled {
             json!(Self::inbox_attention_count_in(&store.conn, ceiling)?)
         } else {
@@ -5086,14 +5030,7 @@ impl Store {
     /// Whether notifications are on, where the cursor is, and the latest
     /// log rows.
     pub fn notify_status(&self) -> Result<Value, String> {
-        let cursor: i64 = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE name = 'notify_seq'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql)?;
+        let cursor = Self::meta_i64(&self.conn, "notify_seq")?;
         let recent: Vec<Value> = query_all(
             &self.conn,
             "SELECT l.event_id, l.route, l.created_ms, l.outcome, e.kind, e.pane
