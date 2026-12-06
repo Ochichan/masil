@@ -7411,13 +7411,37 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn temp() -> PathBuf {
+    /// A private temp directory that is removed when it goes out of scope.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp() -> TempDir {
         let dir =
             std::env::temp_dir().join(format!("masil-ops-{}", super::super::nonce().unwrap()));
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         // SQLITE_OPEN_NOFOLLOW rejects symlinks anywhere in the path (/var on macOS).
-        dir.canonicalize().unwrap()
+        TempDir(dir.canonicalize().unwrap())
+    }
+
+    /// A fresh store in its own temp directory; the directory outlives the store.
+    fn fixture() -> (TempDir, Store) {
+        let dir = temp();
+        let store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        (dir, store)
     }
 
     fn request<'a>(digest: &'a str) -> NewOperation<'a> {
@@ -7443,8 +7467,7 @@ mod tests {
 
     #[test]
     fn workspace_report_reads_current_launch_state_without_settling_it() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let mut launch = request("digest");
         launch.namespace = "boot:b1";
         launch.action = "start";
@@ -7483,13 +7506,11 @@ mod tests {
             before
         );
         drop(store);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn workspace_closures_follow_capture_cutoffs_and_late_bindings() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let source = "a".repeat(64);
         let digest = "b".repeat(64);
         let boot = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -7554,13 +7575,11 @@ mod tests {
                 .1
                 .is_empty()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn invalid_workspace_close_batch_has_no_partial_write() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         assert!(
             store
                 .workspace_record_closures(
@@ -7582,13 +7601,11 @@ mod tests {
                 .unwrap(),
             0
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn workspace_recovery_keeps_unresolved_plans_and_pins_their_snapshots() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let (pending, _) = store
             .restore_plan("workspace:pending", "/pending.json", &[], 10)
             .unwrap();
@@ -7627,7 +7644,6 @@ mod tests {
         store.restore_set(pending, "builder", &target, now).unwrap();
         assert!(store.workspace_recovery_snapshots().unwrap().is_empty());
         drop(store);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -7682,7 +7698,6 @@ mod tests {
         assert_eq!(second.restore_targets(plan).unwrap()[&0], loser);
         drop(first);
         drop(second);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn queued_request<'a>(id: &'a str, digest: &'a str) -> NewOperation<'a> {
@@ -7701,8 +7716,7 @@ mod tests {
 
     #[test]
     fn core_prompt_numbers_and_unresolved_slots_live_in_sqlite() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let first = request("d1");
         let (admission, slot) = store
             .admit_prompt(
@@ -7816,13 +7830,11 @@ mod tests {
         assert_eq!(slot, 3);
         assert!(matches!(admission, Admission::Dispatch(_)));
         drop(store);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_queued_prompt_follows_its_operation_and_admission_needs_its_revision() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let item = store
             .queue_add("r1", "%1", "codex", "hello", &json!([]), 100)
             .unwrap();
@@ -7926,8 +7938,7 @@ mod tests {
 
     #[test]
     fn queue_items_of_an_ended_run_are_held_and_removable_in_any_state() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let first = store
             .queue_add("r1", "%1", "codex", "a", &json!([]), 100)
             .unwrap();
@@ -7962,8 +7973,7 @@ mod tests {
 
     #[test]
     fn the_queue_quota_counts_bytes_not_characters() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let korean = "가".repeat(10_000);
         for _ in 0..QUEUE_RUN_ITEMS {
             store
@@ -7997,8 +8007,7 @@ mod tests {
 
     #[test]
     fn a_delivered_prompt_is_accepted_once_and_only_from_delivered() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let ticket = dispatch(
             store
                 .admit(&request("d1"), json!({"accept_digest": "a1"}), 100)
@@ -8038,8 +8047,7 @@ mod tests {
 
     #[test]
     fn a_result_is_returned_and_never_dispatched_twice() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let ticket = dispatch(store.admit(&request("d1"), json!({}), 100).unwrap());
         assert_eq!(ticket.key, "run:r1/prompt/1");
         let record = store
@@ -8063,13 +8071,11 @@ mod tests {
                 .finish(&ticket, "delivered", "again", None, 140)
                 .is_err()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn in_progress_and_expired_attempts_are_not_redispatched() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let ticket = dispatch(store.admit(&request("d1"), json!({}), 100).unwrap());
         assert!(
             store
@@ -8113,13 +8119,11 @@ mod tests {
                 .unwrap(),
             Admission::Recorded(_)
         ));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_slot_proven_unused_can_start_a_new_attempt() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let first = dispatch(
             store
                 .admit(&request("d1"), json!({"slot": 1}), 100)
@@ -8168,13 +8172,11 @@ mod tests {
                 .digest,
             "d9"
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_core_prompt_slot_proven_unused_takes_new_content_unless_explicit() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let auto = NewOperation {
             id: "q5",
             explicit: false,
@@ -8240,13 +8242,11 @@ mod tests {
                 .unwrap_err()
                 .contains("different content")
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_rebound_core_prompt_marks_its_queue_row_in_the_same_transaction() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let item = store
             .queue_add("r1", "%1", "codex", "hello", &json!([]), 100)
             .unwrap();
@@ -8325,13 +8325,11 @@ mod tests {
             store.queue_item(item.id, 150).unwrap().unwrap().state(),
             "sent"
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_compacted_record_alone_does_not_make_needs_prune_true() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let ticket = dispatch(store.admit(&request("d1"), json!({}), 100).unwrap());
         store
             .finish(&ticket, "delivered", "test", None, 101)
@@ -8343,13 +8341,11 @@ mod tests {
             .execute("UPDATE operations SET compacted_ms = 102", [])
             .unwrap();
         assert!(!store.needs_prune(now).unwrap());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn unknown_outcomes_settle_only_once() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let ticket = dispatch(store.admit(&request("d1"), json!({}), 100).unwrap());
         let unknown = store.finish(&ticket, UNKNOWN, "test", None, 101).unwrap();
         let settled = store
@@ -8366,13 +8362,11 @@ mod tests {
                 .settle_unknown(&settled, UNKNOWN, "x", None, 104)
                 .is_err()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn prune_keeps_active_namespaces_and_unknown_outcomes() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         for (namespace, run, boot, id, state) in [
             ("run:live", Some("live"), "b1", "1", "delivered"),
             ("run:gone", Some("gone"), "b1", "1", "delivered"),
@@ -8413,13 +8407,11 @@ mod tests {
         assert!(left.contains(&"run:live/prompt/1".to_owned()));
         assert!(left.contains(&"run:live/prompt/auto-1".to_owned()));
         assert!(left.contains(&"boot:b1/prompt/s".to_owned()));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_live_namespace_compacts_its_finished_records_past_retention() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let named = |id: &'static str| NewOperation {
             namespace: "run:live",
             run: Some("live"),
@@ -8471,13 +8463,11 @@ mod tests {
         // unknown outcome, past retention too).
         assert_eq!(store.prune(&HashSet::new(), "b1", later + 2).unwrap(), 2);
         assert!(store.get("run:live/prompt/1").unwrap().is_none());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn compacted_records_have_their_own_capacity() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let fill = |store: &Store, tag: &str, count: i64, compacted: Option<i64>| {
             store
                 .conn
@@ -8530,13 +8520,11 @@ mod tests {
             .unwrap();
         fill(&store, "c", COMPACTED_CAPACITY - CAPACITY, Some(1));
         assert!(full(&mut store));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn age_prunes_are_spaced_out() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let ticket = dispatch(store.admit(&request("d"), json!({}), 100).unwrap());
         store.finish(&ticket, UNKNOWN, "test", None, 100).unwrap();
         let later = 100 + RETENTION_MS;
@@ -8552,7 +8540,6 @@ mod tests {
             .prune(&live, "b1", later + 100 * PRUNE_EVERY_MS)
             .unwrap();
         assert!(store.needs_prune(later + 1).unwrap());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8580,7 +8567,6 @@ mod tests {
                 .unwrap_err()
                 .starts_with(STORE_NEWER)
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8592,7 +8578,6 @@ mod tests {
         assert_eq!(status["synchronous"], 2);
         assert_eq!(status["fullfsync"], 0);
         assert!(rusqlite::version_number() >= MIN_SQLITE);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A store as the version 1 binary left it, with one resolved record.
@@ -8661,7 +8646,6 @@ mod tests {
                 "workspace_closures"
             ])
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8683,7 +8667,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM operations", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8700,7 +8683,6 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         assert_eq!(Store::user_version(&conn).unwrap(), 1);
         assert!(!backup_path(&path).exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8714,7 +8696,6 @@ mod tests {
         assert!(backup.exists());
         expire_backup(&path, now_ms() + BACKUP_KEEP_MS + 1000);
         assert!(!backup.exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8742,7 +8723,6 @@ mod tests {
             .unwrap();
         assert_eq!(tables, 1);
         assert!(backup_path(&path).exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8756,7 +8736,6 @@ mod tests {
             .unwrap();
         let error = store.admit(&request("d1"), json!({}), 100).unwrap_err();
         assert!(error.starts_with(STORE_NEWER), "{error}");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8799,7 +8778,6 @@ mod tests {
                 "workspace_closures"
             ])
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8864,7 +8842,6 @@ mod tests {
         assert!(!reopened.enable_coordinator_feature("audit", 200).unwrap());
         assert!(reopened.disable_coordinator_feature("audit").unwrap());
         assert!(!reopened.disable_coordinator_feature("audit").unwrap());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8944,7 +8921,6 @@ mod tests {
             Store::view_preference_readonly(&dir.join("no-such.sock"), profile).unwrap(),
             None
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn draft_owner(run: &str) -> super::super::composer_drafts::Owner {
@@ -8969,8 +8945,7 @@ mod tests {
     #[test]
     fn composer_drafts_refuse_stale_writes_and_hold_text_across_runs() {
         use super::super::composer_drafts::{Base, Drafts, Saved};
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (dir, mut store) = fixture();
         let profile = "0123456789abcdef";
         let other = "fedcba9876543210";
         let owner = draft_owner("run-1");
@@ -9148,14 +9123,12 @@ mod tests {
         let missing =
             Store::composer_drafts_readonly(&dir.join("no-such.sock"), profile).unwrap_err();
         assert!(missing.starts_with("server socket"), "{missing}");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn composer_drafts_refuse_past_quota_and_report_damaged_rows() {
         use super::super::composer_drafts::{BODY_BYTES, Base};
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let profile = "0123456789abcdef";
         for index in 0..DRAFTS_PROFILE_ITEMS {
             let owner = draft_owner(&format!("run-{index}"));
@@ -9305,7 +9278,6 @@ mod tests {
             store.discard_composer_draft(profile, base).unwrap();
         }
         assert!(store.composer_drafts(profile).unwrap().damaged.is_empty());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -9354,7 +9326,6 @@ mod tests {
                 "workspace_closures"
             ])
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -9364,7 +9335,6 @@ mod tests {
         let live = live_bytes(&store.conn).unwrap();
         assert!(live > 0 && live < SOFT_BYTES);
         store.check_wal_pressure().unwrap();
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn event<'a>(source_ref: &'a str, run: &'a str, kind: &'a str, at: u64) -> InboxEvent<'a> {
@@ -9393,8 +9363,7 @@ mod tests {
 
     #[test]
     fn the_inbox_records_nothing_until_enabled_and_each_key_once() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         assert_eq!(
             store
                 .record_event(&event("p1", "r1", "approval_requested", 10))
@@ -9413,13 +9382,11 @@ mod tests {
             None
         );
         assert_eq!(unread(&store), ["p1"]);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_resolution_before_its_request_makes_the_request_arrive_resolved() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         store
             .resolve_event("hook:opencode", "p2", "replied", 5)
@@ -9437,13 +9404,11 @@ mod tests {
         assert!(unread(&store).is_empty());
         let all = store.inbox(true, 100).unwrap();
         assert_eq!(all["events"][0]["resolution"], "replied");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn reading_all_keeps_later_events_unread_and_runs_ack_through_a_revision() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         store.record_event(&event("a", "r1", "blocked", 1)).unwrap();
         let fence = store.read_all(None).unwrap();
@@ -9462,13 +9427,11 @@ mod tests {
         assert_eq!(unread(&store), ["b", "r2:10"]);
         let missing = store.ack_events(&[999], 6).unwrap();
         assert_eq!(missing, [999]);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn instance_bound_read_all_refuses_a_replacement_without_moving_its_fence() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         store
             .record_event(&event("result", "run-1", "error", 10))
@@ -9513,13 +9476,11 @@ mod tests {
             .unwrap();
         assert_eq!(read.unseen, 0);
         assert_eq!(read.total, 0);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn attention_keeps_read_requests_but_removes_read_results_and_includes_unknowns() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         for (key, run, kind) in [
             ("request", "request-run", "approval_requested"),
@@ -9605,13 +9566,11 @@ mod tests {
                 .len(),
             6
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn attention_pages_more_than_one_hundred_under_a_fixed_ceiling() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         for index in 0..250 {
             store
@@ -9677,13 +9636,11 @@ mod tests {
             .unwrap();
         assert_eq!(previous.events, collected[100..200]);
         assert!(previous.has_before && previous.has_after);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn rearmed_incidents_and_store_replacements_refuse_old_targets() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         let end = |at| InboxEvent {
             source: "hook:claude",
@@ -9760,13 +9717,11 @@ mod tests {
                 .unwrap_err()
                 .starts_with("store_replaced:")
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn disabled_attention_reads_are_empty_and_do_not_change_siblings() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let before = store.status().unwrap();
         let page = store
             .inbox_attention_page(&AttentionQuery::default())
@@ -9777,13 +9732,11 @@ mod tests {
         assert_eq!(page.unseen, 0);
         assert!(page.events.is_empty());
         assert_eq!(store.status().unwrap(), before);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn the_inbox_keeps_its_cap_and_counts_dropped_unread_events() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         for index in 0..(INBOX_KEEP + 3) {
             let key = format!("k{index}");
@@ -9798,26 +9751,22 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM inbox_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, INBOX_KEEP);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn an_unknown_outcome_becomes_an_inbox_event() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         let ticket = dispatch(store.admit(&request("d1"), json!({}), 100).unwrap());
         store.finish(&ticket, UNKNOWN, "test", None, 101).unwrap();
         let inbox = store.inbox(false, 10).unwrap();
         assert_eq!(inbox["events"][0]["kind"], "operation_unknown");
         assert_eq!(inbox["events"][0]["native_ref"], "run:r1/prompt/1");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn settling_an_unknown_outcome_resolves_its_event_and_inbox_failures_never_fail_it() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         let ticket = dispatch(store.admit(&request("d1"), json!({}), 100).unwrap());
         let unknown = store.finish(&ticket, UNKNOWN, "test", None, 101).unwrap();
@@ -9839,13 +9788,11 @@ mod tests {
         let ticket = dispatch(store.admit(&other, json!({}), 200).unwrap());
         let record = store.finish(&ticket, UNKNOWN, "test", None, 201).unwrap();
         assert_eq!(record.state, UNKNOWN);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_hook_turn_end_resolves_the_run_and_replaces_screen_returns_to_idle() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         let screen = |source_ref, kind, at| InboxEvent {
             source: "screen",
@@ -9886,13 +9833,11 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn notifications_claim_each_new_event_once_per_route() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let kinds = ["approval_requested".to_owned(), "turn_completed".to_owned()];
         let routes = ["tmux".to_owned(), "hook".to_owned()];
         // A run per event: a turn's end resolves what the same run asked.
@@ -9987,14 +9932,12 @@ mod tests {
                 .events
                 .is_empty()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_due_time_is_claimed_once_and_a_late_one_is_missed() {
         use crate::schedule::Missed;
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         let action = json!({"kind": "start"});
         let row = store
@@ -10090,13 +10033,11 @@ mod tests {
                 .unwrap_err()
                 .starts_with("schedule_absent")
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn merged_endpoint_events_follow_the_endpoint_and_the_link() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         let link = store
             .link_set("build", true, Some("/agent.sock"), None, 1)
@@ -10249,13 +10190,11 @@ mod tests {
         );
         store.link_set("build", true, None, None, 12).unwrap();
         assert_eq!(store.links().unwrap()[0].ssh_auth_sock, None);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn resolutions_are_kept_only_for_requests_not_seen_yet() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         let resolutions = |store: &Store| -> i64 {
             store
                 .conn
@@ -10285,13 +10224,11 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(resolutions(&store), INBOX_KEEP);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn an_ended_run_resolves_only_events_seen_before_it_ended() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         store
             .record_event(&event("a", "r1", "blocked", 10))
@@ -10309,13 +10246,11 @@ mod tests {
         assert_eq!(runs, ["r1", "r2"]);
         assert_eq!(store.resolve_ended_run("r1", 20, 40).unwrap(), 1);
         assert_eq!(unread(&store), ["b", "c", "run:r1/prompt/1"]);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn run_reads_stop_at_what_was_shown_and_skip_unknown_outcomes() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         store
             .record_event(&event("p1", "r1", "approval_requested", 10))
@@ -10345,13 +10280,11 @@ mod tests {
         assert_eq!(store.inbox_unseen_count().unwrap(), 1);
         store.read_all(None).unwrap();
         assert_eq!(store.inbox_unseen_count().unwrap(), 0);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_turn_that_ends_again_after_going_on_is_unseen_again() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
         store.set_inbox_enabled(true).unwrap();
         let end = |at| InboxEvent {
             source: "hook:claude",
@@ -10367,7 +10300,6 @@ mod tests {
         assert_eq!(unread(&store), ["turn_completed:r1:p1"]);
         // A plain duplicate stays one event.
         assert_eq!(store.record_event(&end(31)).unwrap(), None);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -10381,8 +10313,7 @@ mod tests {
 
     #[test]
     fn phase1_tables_crud_roundtrip_and_cooldown_preservation() {
-        let dir = temp();
-        let mut store = Store::open_path(&dir.join("ops.sqlite3")).unwrap();
+        let (_dir, mut store) = fixture();
 
         // turn_audits
         let audit = TurnAuditRecord {
@@ -10652,7 +10583,5 @@ mod tests {
         let seqs: Vec<u64> = remaining.iter().map(|t| t.turn_seq).collect();
         assert_eq!(seqs, vec![1, 4, 5]);
         assert_eq!(store.count_dvr_turns("r-dvr").unwrap(), 3);
-
-        fs::remove_dir_all(dir).unwrap();
     }
 }
