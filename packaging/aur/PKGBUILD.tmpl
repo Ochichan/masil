@@ -5,8 +5,8 @@
 # Edit this template, not the copy on AUR.
 #
 # Built from the release source tarball rather than Ubuntu binaries because `masil`
-# dynamically links libevent, ncurses (no separate libtinfo on Arch), libutf8proc,
-# and jemalloc against the host system's ABI.
+# dynamically links libevent, ncurses (no separate libtinfo on Arch), and
+# libutf8proc against the host system's ABI.
 pkgname=masil
 pkgver=__VERSION__
 pkgrel=1
@@ -14,7 +14,7 @@ pkgdesc="tmux-compatible terminal workspace for running multiple AI coding agent
 arch=('x86_64' 'aarch64')
 url="https://github.com/Ochichan/masil"
 license=('MIT' 'ISC' 'Apache-2.0')
-depends=('libevent' 'ncurses' 'libutf8proc' 'jemalloc')
+depends=('libevent' 'ncurses' 'libutf8proc')
 makedepends=('autoconf' 'automake' 'bison' 'm4' 'pkgconf' 'python' 'rust')
 source=("$pkgname-v$pkgver-source.tar.gz::https://github.com/Ochichan/masil/releases/download/v$pkgver/masil-v$pkgver-source.tar.gz")
 sha256sums=('__SHA_SOURCE__')

@@ -822,6 +822,9 @@ struct colour_palette {
 #define GRID_LINE_START_OUTPUT 0x40
 #define GRID_LINE_END_OUTPUT 0x80
 #define GRID_LINE_HYPERLINK 0x100
+#define GRID_LINE_PACKED 0x200
+#define GRID_LINE_PLAIN_ASCII 0x400
+#define GRID_LINE_INTERNAL_FLAGS (GRID_LINE_PACKED|GRID_LINE_PLAIN_ASCII)
 
 /* All OSC 133 flags. */
 #define GRID_LINE_OSC133_FLAGS \
@@ -921,6 +924,8 @@ struct grid_line {
 	u_short			 flags;
 };
 
+struct grid_slab;
+
 /* Entire grid of cells. */
 struct grid {
 	int			 flags;
@@ -938,6 +943,14 @@ struct grid {
 	u_int			 scroll_generation;
 
 	struct grid_line	*linedata;
+	u_int			 lcap;
+
+	struct grid_slab	*active_slab;
+	struct grid_slab	*spare_slab;
+	struct grid_cell_entry	*spare_celldata;
+	u_int			 spare_cellsize;
+	struct grid_extd_entry	*spare_extddata;
+	u_int			 spare_extdcap;
 };
 
 /* Virtual cursor in a grid. */
@@ -1129,6 +1142,8 @@ struct screen_write_ctx {
 #define SCREEN_WRITE_OBSCURED 0x2
 #define SCREEN_WRITE_CHECKED_IF_OBSCURED 0x4
 #define SCREEN_WRITE_MASIL_SELECTION 0x8 /* masil: not a drawing command */
+#define SCREEN_WRITE_NO_TTY 0x10
+#define SCREEN_WRITE_HAS_COLLECTED 0x20
 
 	screen_write_init_ctx_cb	 init_ctx_cb;
 	void				*arg;
@@ -2679,6 +2694,7 @@ const char	*find_cwd(void);
 const char	*find_home(void);
 const char	*getversion(void);
 void		 set_default_options(void);
+void		 init_server_bootstrap(void);
 
 /* proc.c */
 struct imsg;
@@ -2693,6 +2709,7 @@ struct tmuxpeer *proc_add_peer(struct tmuxproc *, int,
 void	proc_remove_peer(struct tmuxpeer *);
 void	proc_kill_peer(struct tmuxpeer *);
 void	proc_flush_peer(struct tmuxpeer *);
+void	proc_try_flush_peer(struct tmuxpeer *);
 void	proc_toggle_log(struct tmuxproc *);
 pid_t	proc_fork_and_daemon(int *);
 uid_t	proc_get_peer_uid(struct tmuxpeer *);
@@ -2710,6 +2727,7 @@ void	 cfg_client_lost(struct client *);
 extern int masil_ui_enabled;
 extern int masil_workspace_exiting;
 extern uint64_t masil_workspace_close_sequence;
+int	 masil_ui_has_plugin_theme(void);
 void	 masil_ui_load(struct client *, int);
 int	 masil_workspace_closes_pending(void);
 void	 masil_workspace_closed(const char *, u_int);
@@ -3249,6 +3267,7 @@ int		 cmd_unpack_argv(char *, size_t, int, char ***);
 char	       **cmd_copy_argv(int, char **);
 void		 cmd_free_argv(int, char **);
 char		*cmd_stringify_argv(int, char **);
+extern int	 cmd_ignore_aliases;
 char		*cmd_get_alias(const char *);
 const struct cmd_entry *cmd_get_entry(struct cmd *);
 struct args	*cmd_get_args(struct cmd *);
@@ -3629,10 +3648,16 @@ void	 grid_scroll_history_region(struct grid *, u_int, u_int, u_int);
 void	 grid_clear_history(struct grid *);
 const struct grid_line *grid_peek_line(struct grid *, u_int);
 void	 grid_get_cell(struct grid *, u_int, u_int, struct grid_cell *);
+void	 grid_get_line_cell(const struct grid_line *, u_int,
+	     struct grid_cell *);
+size_t	 grid_line_storage_bytes(const struct grid_line *);
 void	 grid_set_cell(struct grid *, u_int, u_int, const struct grid_cell *);
 void	 grid_set_padding(struct grid *, u_int, u_int, int);
 void	 grid_set_cells(struct grid *, u_int, u_int, const struct grid_cell *,
 	     const char *, size_t);
+size_t	 grid_set_utf8_run(struct grid *, u_int *, u_int,
+	     const struct grid_cell *, const u_char *, size_t,
+	     struct utf8_data *, int *);
 struct grid_line *grid_get_line(struct grid *, u_int);
 void	 grid_adjust_lines(struct grid *, u_int);
 void	 grid_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
@@ -3641,6 +3666,9 @@ void	 grid_move_lines(struct grid *, u_int, u_int, u_int, u_int);
 void	 grid_move_cells(struct grid *, u_int, u_int, u_int, u_int, u_int);
 char	*grid_string_cells(struct grid *, u_int, u_int, u_int,
 	     struct grid_cell **, int, struct screen *);
+size_t	 grid_string_cells_append(struct grid *, u_int, u_int, u_int,
+	     struct grid_cell **, int, struct screen *, char **, size_t *,
+	     size_t *);
 void	 grid_duplicate_lines(struct grid *, u_int, struct grid *, u_int,
 	     u_int);
 void	 grid_reflow(struct grid *, u_int);
@@ -3761,6 +3789,13 @@ void	 screen_write_fullredraw(struct screen_write_ctx *);
 void	 screen_write_collect_end(struct screen_write_ctx *);
 void	 screen_write_collect_add(struct screen_write_ctx *,
 	     const struct grid_cell *);
+size_t	 screen_write_collect_ascii(struct screen_write_ctx *, const u_char *,
+	     size_t);
+size_t	 screen_write_ascii_run(struct screen_write_ctx *,
+	     const struct grid_cell *, const u_char *, size_t);
+size_t	 screen_write_utf8_run(struct screen_write_ctx *,
+	     const struct grid_cell *, const u_char *, size_t,
+	     struct utf8_data *);
 void	 screen_write_cell(struct screen_write_ctx *, const struct grid_cell *);
 void	 screen_write_setselection(struct screen_write_ctx *, const char *,
 	     u_char *, u_int);
@@ -4256,7 +4291,9 @@ void		 session_theme_changed(struct session *);
 void		 session_update_history(struct session *);
 
 /* utf8.c */
+extern int	 utf8_width_cache_has_custom;
 enum utf8_state	 utf8_towc (const struct utf8_data *, wchar_t *);
+int		 utf8_wcwidth_fast(wchar_t);
 enum utf8_state	 utf8_fromwc(wchar_t wc, struct utf8_data *);
 int		 utf8_has_whitespace(const struct utf8_data *);
 void		 utf8_update_width_cache(void);
@@ -4297,12 +4334,24 @@ enum hanguljamo_state hanguljamo_check_state(const struct utf8_data *,
 		    const struct utf8_data *);
 
 /* log.c */
+extern int log_enabled;
 void	log_add_level(void);
 int	log_get_level(void);
 void	log_open(const char *);
 void	log_toggle(const char *);
 void	log_close(void);
-void printflike(1, 2) log_debug(const char *, ...);
+void printflike(1, 2) log_debug_real(const char *, ...);
+#if defined(__GNUC__) || defined(__clang__)
+#define log_debug(...) do {						\
+	if (__builtin_expect(log_enabled, 0))				\
+		log_debug_real(__VA_ARGS__);				\
+} while (0)
+#else
+#define log_debug(...) do {						\
+	if (log_enabled)						\
+		log_debug_real(__VA_ARGS__);				\
+} while (0)
+#endif
 __dead void printflike(1, 2) fatal(const char *, ...);
 __dead void printflike(1, 2) fatalx(const char *, ...);
 

@@ -60,7 +60,7 @@ static struct client_files client_files = RB_INITIALIZER(&client_files);
 static __dead void	 client_exec(const char *,const char *);
 static int		 client_get_lock(char *);
 static int		 client_connect(struct event_base *, const char *,
-			     uint64_t);
+			     uint64_t *, int, char **, int *);
 static void		 client_send_identify(const char *, const char *,
 			     char **, u_int, const char *, int);
 static void		 client_signal(int);
@@ -102,12 +102,16 @@ client_get_lock(char *lockfile)
 
 /* Connect client to server. */
 static int
-client_connect(struct event_base *base, const char *path, uint64_t flags)
+client_connect(struct event_base *base, const char *path, uint64_t *flagsp,
+    int argc, char **argv, int *started_server)
 {
-	struct sockaddr_un	sa;
-	size_t			size;
-	int			fd, lockfd = -1, locked = 0;
-	char		       *lockfile = NULL;
+	struct sockaddr_un	 sa;
+	size_t			 size;
+	int			 fd, lockfd = -1, locked = 0, checked_start = 0;
+	char			*lockfile = NULL;
+	uint64_t		 flags = *flagsp;
+
+	*started_server = 0;
 
 	memset(&sa, 0, sizeof sa);
 	sa.sun_family = AF_UNIX;
@@ -124,13 +128,40 @@ retry:
 
 	log_debug("trying connect");
 	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == -1) {
-		log_debug("connect failed: %s", strerror(errno));
-		if (errno != ECONNREFUSED && errno != ENOENT)
+		int saved_errno = errno;
+		log_debug("connect failed: %s", strerror(saved_errno));
+		if (saved_errno != ECONNREFUSED && saved_errno != ENOENT) {
+			errno = saved_errno;
 			goto failed;
-		if (flags & CLIENT_NOSTARTSERVER)
+		}
+		if (flags & CLIENT_NOSTARTSERVER) {
+			errno = saved_errno;
 			goto failed;
-		if (~flags & CLIENT_STARTSERVER)
+		}
+		if ((~flags & CLIENT_STARTSERVER) && !checked_start &&
+		    argc > 0) {
+			struct args_value	*values;
+			struct cmd_parse_result	*pr;
+
+			checked_start = 1;
+			init_server_bootstrap();
+			values = args_from_vector(argc, argv);
+			pr = cmd_parse_from_arguments(values, argc, NULL);
+			if (pr->status == CMD_PARSE_SUCCESS) {
+				if (cmd_list_any_have(pr->cmdlist,
+				    CMD_STARTSERVER))
+					flags |= CLIENT_STARTSERVER;
+				cmd_list_free(pr->cmdlist);
+			} else
+				free(pr->error);
+			args_free_values(values, argc);
+			free(values);
+			*flagsp = flags;
+		}
+		if (~flags & CLIENT_STARTSERVER) {
+			errno = saved_errno;
 			goto failed;
+		}
 		close(fd);
 
 		if (!locked) {
@@ -161,6 +192,8 @@ retry:
 			close(lockfd);
 			return (-1);
 		}
+		init_server_bootstrap();
+		*started_server = 1;
 		fd = server_start(client_proc, flags, base, lockfd, lockfile);
 	}
 
@@ -232,9 +265,8 @@ int
 client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
     int feat)
 {
-	struct cmd_parse_result	*pr;
 	struct msg_command	*data;
-	int			 fd, i;
+	int			 fd, i, started_server = 0;
 	const char		*ttynam, *termname, *cwd;
 	pid_t			 ppid;
 	enum msgtype		 msg;
@@ -242,9 +274,8 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	size_t			 size;
 	char			**caps = NULL, *cause;
 	u_int			 ncaps = 0;
-	struct args_value	*values;
 
-	/* Set up the initial command. */
+	/* Set up the initial command (defer bison parse until connect fails). */
 	if (shell_command != NULL) {
 		msg = MSG_SHELL;
 		flags |= CLIENT_STARTSERVER;
@@ -254,25 +285,8 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		if (masil_ui_enabled &&
 		    !(flags & (CLIENT_CONTROL|CLIENT_READONLY)))
 			flags |= CLIENT_MASIL_WORKSPACE;
-	} else {
+	} else
 		msg = MSG_COMMAND;
-
-		/*
-		 * It's annoying parsing the command string twice (in client
-		 * and later in server) but it is necessary to get the start
-		 * server flag.
-		 */
-		values = args_from_vector(argc, argv);
-		pr = cmd_parse_from_arguments(values, argc, NULL);
-		if (pr->status == CMD_PARSE_SUCCESS) {
-			if (cmd_list_any_have(pr->cmdlist, CMD_STARTSERVER))
-				flags |= CLIENT_STARTSERVER;
-			cmd_list_free(pr->cmdlist);
-		} else
-			free(pr->error);
-		args_free_values(values, argc);
-		free(values);
-	}
 
 	/* Create client process structure (starts logging). */
 	client_proc = proc_start("client");
@@ -286,10 +300,13 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 #ifdef HAVE_SYSTEMD
 	if (systemd_activated()) {
 		/* socket-based activation, do not even try to be a client. */
+		init_server_bootstrap();
+		started_server = 1;
 		fd = server_start(client_proc, flags, base, 0, NULL);
 	} else
 #endif
-	fd = client_connect(base, socket_path, client_flags);
+	fd = client_connect(base, socket_path, &client_flags, argc, argv,
+	    &started_server);
 	if (fd == -1) {
 		if (errno == ECONNREFUSED) {
 			fprintf(stderr, "no server running on %s\n",
@@ -335,12 +352,15 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 	}
 
 	/* Free stuff that is not used in the client. */
-	if (ptm_fd != -1)
+	if (ptm_fd != -1 && ptm_fd != INT_MAX)
 		close(ptm_fd);
-	options_free(global_options);
-	options_free(global_s_options);
-	options_free(global_w_options);
-	environ_free(global_environ);
+	if (global_options != NULL) {
+		options_free(global_options);
+		options_free(global_s_options);
+		options_free(global_w_options);
+	}
+	if (global_environ != NULL)
+		environ_free(global_environ);
 
 	/* Set up control mode. */
 	if (client_flags & CLIENT_CONTROLCONTROL) {
@@ -363,10 +383,15 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		tcsetattr(STDIN_FILENO, TCSANOW, &tio);
 	}
 
-	/* Send identify messages. */
+	/*
+	 * Send identify messages. Flush immediately when starting a new server
+	 * so start_cfg() runs before the initial command is parsed; otherwise
+	 * coalesce with the first command and flush non-blockingly.
+	 */
 	client_send_identify(ttynam, termname, caps, ncaps, cwd, feat);
 	tty_term_free_list(caps, ncaps);
-	proc_flush_peer(client_peer);
+	if (started_server)
+		proc_flush_peer(client_peer);
 
 	/* Send first command. */
 	if (msg == MSG_COMMAND) {
@@ -398,6 +423,7 @@ client_main(struct event_base *base, int argc, char **argv, uint64_t flags,
 		free(data);
 	} else if (msg == MSG_SHELL)
 		proc_send(client_peer, msg, -1, NULL, 0);
+	proc_try_flush_peer(client_peer);
 
 	/* Start main loop. */
 	proc_loop(client_proc, NULL);

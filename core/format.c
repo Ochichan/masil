@@ -1008,8 +1008,7 @@ format_cb_history_bytes(struct format_tree *ft)
 
 	for (i = 0; i < gd->hsize + gd->sy; i++) {
 		gl = grid_get_line(gd, i);
-		size += gl->cellsize * sizeof *gl->celldata;
-		size += gl->extdsize * sizeof *gl->extddata;
+		size += grid_line_storage_bytes(gl);
 	}
 	size += (gd->hsize + gd->sy) * sizeof *gl;
 
@@ -1025,6 +1024,7 @@ format_cb_history_all_bytes(struct format_tree *ft)
 	struct grid		*gd;
 	struct grid_line	*gl;
 	u_int			 i, lines, cells = 0, extended_cells = 0;
+	size_t			 cell_bytes = 0, extd_bytes = 0;
 	char			*value;
 
 	if (wp == NULL)
@@ -1035,12 +1035,18 @@ format_cb_history_all_bytes(struct format_tree *ft)
 	for (i = 0; i < lines; i++) {
 		gl = grid_get_line(gd, i);
 		cells += gl->cellsize;
-		extended_cells += gl->extdsize;
+		if (gl->flags & GRID_LINE_PACKED) {
+			cell_bytes += gl->extdsize;
+		} else {
+			cell_bytes += gl->cellsize * sizeof *gl->celldata;
+			extended_cells += gl->extdsize;
+			extd_bytes += gl->extdsize * sizeof *gl->extddata;
+		}
 	}
 
 	xasprintf(&value, "%u,%zu,%u,%zu,%u,%zu", lines,
-	    lines * sizeof *gl, cells, cells * sizeof *gl->celldata,
-	    extended_cells, extended_cells * sizeof *gl->extddata);
+	    lines * sizeof *gl, cells, cell_bytes,
+	    extended_cells, extd_bytes);
 	return (value);
 }
 
@@ -2563,6 +2569,13 @@ format_cb_masil_foreground_pgid(struct format_tree *ft)
 	return (format_printf("%ld", (long)pgid));
 }
 
+/* Callback for masil_has_plugin_theme. */
+static void *
+format_cb_masil_has_plugin_theme(__unused struct format_tree *ft)
+{
+	return (xstrdup(masil_ui_has_plugin_theme() ? "1" : ""));
+}
+
 /* Callback for masil_osc_progress. */
 static void *
 format_cb_masil_osc_progress(struct format_tree *ft)
@@ -4050,6 +4063,9 @@ static const struct format_table_entry format_table[] = {
 	},
 	{ "masil_foreground_pgid", FORMAT_TABLE_STRING,
 	  format_cb_masil_foreground_pgid
+	},
+	{ "masil_has_plugin_theme", FORMAT_TABLE_STRING,
+	  format_cb_masil_has_plugin_theme
 	},
 	{ "masil_osc_progress", FORMAT_TABLE_STRING,
 	  format_cb_masil_osc_progress

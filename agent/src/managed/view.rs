@@ -437,7 +437,7 @@ impl Manager {
                 (before, parsed_view, initial)
             }
             None => {
-                const VIEW_END: &str = "==masil-view-end==";
+                let sentinel = format!("==masil-view-end-{}==", super::nonce()?);
                 let output = self
                     .command(&[
                         "display-message",
@@ -450,7 +450,7 @@ impl Manager {
                         ";",
                         "display-message",
                         "-p",
-                        VIEW_END,
+                        &sentinel,
                         ";",
                         "list-panes",
                         "-a",
@@ -460,7 +460,7 @@ impl Manager {
                     .await?;
                 let (boot_part, rest) = split_header_line(&output)?;
                 let before = super::valid_boot(boot_part.trim())?.to_owned();
-                let (view_part, listing) = split_sentinel_section(rest, VIEW_END)?;
+                let (view_part, listing) = split_sentinel_section(rest, &sentinel)?;
                 let parsed_view = view_from_text(view_part)?;
                 let initial = super::Manager::parse_inventory_text(listing)?;
                 (before, parsed_view, initial)
@@ -478,8 +478,8 @@ impl Manager {
     }
 
     pub async fn list_view(&self) -> Result<Vec<Agent>, String> {
-        let view = self.load_view().await?;
-        Ok(apply_view(&view, self.list().await?))
+        let (_, agents) = self.list_view_with_boot(None).await?;
+        Ok(agents)
     }
 
     async fn load_view(&self) -> Result<SavedView, String> {
@@ -500,15 +500,27 @@ fn split_sentinel_section<'a>(
     sentinel: &str,
 ) -> Result<(&'a str, &'a str), String> {
     if let Some(rest) = output.strip_prefix(sentinel) {
-        let rest = rest.strip_prefix('\n').unwrap_or(rest);
-        return Ok(("", rest));
+        if rest.is_empty() {
+            return Ok(("", ""));
+        }
+        if let Some(after) = rest.strip_prefix('\n') {
+            return Ok(("", after));
+        }
     }
     let marker = format!("\n{sentinel}");
-    let (before, after) = output
-        .split_once(&marker)
-        .ok_or("invalid native view section header")?;
-    let after = after.strip_prefix('\n').unwrap_or(after);
-    Ok((before, after))
+    let mut search_start = 0;
+    while let Some(rel) = output[search_start..].find(&marker) {
+        let idx = search_start + rel;
+        let tail = &output[idx + marker.len()..];
+        if tail.is_empty() {
+            return Ok((&output[..idx], ""));
+        }
+        if let Some(after) = tail.strip_prefix('\n') {
+            return Ok((&output[..idx], after));
+        }
+        search_start = idx + 1;
+    }
+    Err("invalid native view section header".to_owned())
 }
 
 pub(crate) fn verify_boot_unchanged(

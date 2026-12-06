@@ -1729,7 +1729,76 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 	char				*new_data;
 	size_t				 new_size;
 	struct client			*c;
+	int				 has_control = 0, has_viewer = 0;
 	masil_perf_pane_read_begin(); /* masil-perf */
+
+	TAILQ_FOREACH(c, &clients, entry) {
+		if (c->session == NULL)
+			continue;
+		if (c->flags & CLIENT_CONTROL) {
+			has_control = 1;
+			break;
+		}
+		if (c->session->curw != NULL &&
+		    c->session->curw->window == wp->window &&
+		    !(c->flags & (CLIENT_SUSPENDED|CLIENT_DEAD|CLIENT_EXITED)))
+			has_viewer = 1;
+	}
+
+	/*
+	 * Fast path when neither pipe-pane nor control clients are active:
+	 * parse immediately, drain the evbuffer in place, and avoid the
+	 * disable/re-enable event syscall pair on every read. Batch extra
+	 * non-blocking reads on saturated bursts (>= 2 KiB when viewed, catching
+	 * both Linux's 4095 B n_tty cap and libevent's 4 KiB cap; >= 512 B when
+	 * detached/background), capped at 16 reads and 32 KiB so Darwin's 1 KiB
+	 * PTY does not spin or defeat TTY_BLOCK.
+	 */
+	if (wp->pipe_fd == -1 && !has_control) {
+		size_t	 used = wp->offset.used - wp->base_offset;
+		size_t	 avail = (size > used) ? (size - used) : 0;
+		size_t	 batch_min = has_viewer ? 2048 : 512;
+
+		if (avail >= batch_min && avail <= 32768 && wp->fd != -1) {
+			u_char	 stack_buf[32768];
+			size_t	 total = avail;
+			u_int	 reads = 0;
+			ssize_t	 n;
+
+			memcpy(stack_buf, EVBUFFER_DATA(evb) + used, avail);
+			evbuffer_drain(evb, size);
+			wp->base_offset = wp->offset.used = 0;
+
+			while (total < sizeof stack_buf && reads < 16) {
+				n = read(wp->fd, stack_buf + total,
+				    sizeof stack_buf - total);
+				if (n > 0) {
+					total += (size_t)n;
+					reads++;
+					continue;
+				}
+				if (n < 0 && errno == EINTR)
+					continue;
+				break;
+			}
+			log_debug("%%%u has %zu bytes (batched)", wp->id,
+			    total);
+			wp->last_output_time = time(NULL);
+			input_parse_buffer(wp, stack_buf, total);
+			masil_perf_pane_read_end(); /* masil-perf */
+			return;
+		}
+
+		log_debug("%%%u has %zu bytes", wp->id, size);
+		input_parse_pane(wp);
+		if (EVBUFFER_LENGTH(evb) != 0 &&
+		    wp->offset.used - wp->base_offset == EVBUFFER_LENGTH(evb)) {
+			evbuffer_drain(evb, EVBUFFER_LENGTH(evb));
+			wp->base_offset = wp->offset.used = 0;
+		}
+		masil_perf_pane_read_end(); /* masil-perf */
+		return;
+	}
 
 	if (wp->pipe_fd != -1) {
 		new_data = window_pane_get_new_data(wp, wpo, &new_size);

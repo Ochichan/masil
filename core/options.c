@@ -106,7 +106,7 @@ struct options_entry {
 	union options_value			 value;
 
 	int					 cached;
-	struct style				 style;
+	struct style				*style;
 
 	void					*monitor_data;
 	u_int					 fire_count;
@@ -414,6 +414,7 @@ options_remove(struct options_entry *o)
 		options_value_free(o, &o->value);
 	if (o->monitor_data != NULL)
 		hooks_monitor_free(o->monitor_data);
+	free(o->style);
 	RB_REMOVE(options_tree, &oo->tree, o);
 	free((void *)o->name);
 	free(o);
@@ -1151,33 +1152,35 @@ options_string_to_style(struct options *oo, const char *name,
 	if (o == NULL || !OPTIONS_IS_STRING(o))
 		return (NULL);
 
+	if (o->style == NULL)
+		o->style = xmalloc(sizeof *o->style);
 	if (o->cached)
-		return (&o->style);
+		return (o->style);
 	s = o->value.string;
 	oe = o->tableentry;
 	log_debug("%s: %s is '%s'", __func__, name, s);
 
-	style_set(&o->style, dgc);
+	style_set(o->style, dgc);
 	o->cached = (strstr(s, "#{") == NULL);
 
 	if (ft != NULL && !o->cached) {
 		expanded = format_expand(ft, s);
 		if (oe != NULL && (oe->flags & OPTIONS_TABLE_IS_COLOUR))
-			failed = style_parse_colour(&o->style, dgc, expanded);
+			failed = style_parse_colour(o->style, dgc, expanded);
 		else
-			failed = style_parse(&o->style, dgc, expanded);
+			failed = style_parse(o->style, dgc, expanded);
 		free(expanded);
 		if (failed != 0)
 			return (NULL);
 	} else {
 		if (oe != NULL && (oe->flags & OPTIONS_TABLE_IS_COLOUR))
-			failed = style_parse_colour(&o->style, dgc, s);
+			failed = style_parse_colour(o->style, dgc, s);
 		else
-			failed = style_parse(&o->style, dgc, s);
+			failed = style_parse(o->style, dgc, s);
 		if (failed != 0)
 			return (NULL);
 	}
-	return (&o->style);
+	return (o->style);
 }
 
 static int

@@ -9,9 +9,11 @@ import os
 import platform
 import re
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / '.build'
@@ -22,10 +24,20 @@ TOOL_HASHES = {
     'autoconf': 'ba885c1319578d6c94d46e9b0dceb4014caafe2490e437a0dbca3f270a223f5a',
     'automake': '8920c1fc411e13b90bf704ef9db6f29d540e76d232cb3b2c9f4dc4cc599bd990',
 }
-CONFIGURE_FLAGS = ['--disable-debug', '--enable-optimizations', '--enable-utf8proc', '--enable-jemalloc']
+def configure_flags():
+    flags = ['--disable-debug', '--enable-optimizations', '--enable-utf8proc']
+    # macOS calloc(3) needs jemalloc (core/configure.ac); on Linux glibc malloc
+    # + mallopt avoids pulling in libjemalloc + libstdc++ + ~800 KiB idle RAM.
+    if platform.system() == 'Darwin':
+        flags.append('--enable-jemalloc')
+    return flags
 # The pkg-config modules configure.ac probes.
-PKG_MODULES = ['libevent_core', 'libevent', 'tinfow', 'tinfo', 'ncursesw', 'ncurses',
-               'libutf8proc', 'jemalloc']
+def pkg_modules():
+    modules = ['libevent_core', 'libevent', 'tinfow', 'tinfo', 'ncursesw', 'ncurses',
+               'libutf8proc']
+    if platform.system() == 'Darwin':
+        modules.append('jemalloc')
+    return modules
 
 
 def run(args, cwd, env, name):
@@ -72,8 +84,9 @@ def environment():
             tools.append(str(keg_m4))
     env['PATH'] = os.pathsep.join(tools + [env['PATH']])
     paths = []
+    brew_deps = ('libevent', 'ncurses', 'utf8proc', 'jemalloc') if platform.system() == 'Darwin' else ('libevent', 'ncurses', 'utf8proc')
     for prefix in brew_prefixes:
-        for dep in ('libevent', 'ncurses', 'utf8proc', 'jemalloc'):
+        for dep in brew_deps:
             pc = prefix / 'opt' / dep / 'lib/pkgconfig'
             if pc.is_dir():
                 paths.append(str(pc))
@@ -87,10 +100,10 @@ def environment():
     if aclocal_paths:
         env['ACLOCAL_PATH'] = os.pathsep.join(aclocal_paths)
     env.setdefault('CC', 'clang' if shutil.which('clang') else 'cc')
-    # Identical optimization settings for masil and the upstream comparison.
+    # Base warning and optimization settings (core adds -O3/LTO/dead-strip).
     # Upstream's macOS debug build already exempts these compatibility headers.
     # Apply the same exceptions to both optimized builds; all other diagnostics fail.
-    env['CFLAGS'] = '-O2 -Werror -Wno-macro-redefined -Wno-pointer-sign -Wno-deprecated-declarations'
+    env['CFLAGS'] = '-O2 -Werror -Wno-macro-redefined -Wno-pointer-sign -Wno-deprecated-declarations -Wno-unused-result'
     return env
 
 
@@ -101,7 +114,7 @@ def dependency_flags(env):
     if not pkg_config:
         return {}
     flags = {}
-    for module in PKG_MODULES:
+    for module in pkg_modules():
         result = subprocess.run([pkg_config, '--cflags', '--libs', module], env=env,
                                 capture_output=True, text=True)
         if result.returncode == 0:
@@ -175,6 +188,69 @@ def baseline_source():
     return source
 
 
+def compiler_is_clang(cc):
+    try:
+        argv = shlex.split(cc)
+        if not argv:
+            return False
+        out = subprocess.check_output(argv + ['--version'], text=True,
+                                      stderr=subprocess.STDOUT)
+        return 'clang' in out.lower()
+    except Exception:
+        return False
+
+
+def probe_compiler_link(env, extra_cflags, extra_ldflags):
+    """Return True if CC compiles and links a trivial program with the given flags."""
+    argv = shlex.split(env['CC'])
+    if not argv:
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'probe.c'
+            exe = Path(tmp) / 'probe'
+            src.write_text('int main(void) { return 0; }\n')
+            cmd = argv + extra_cflags + [str(src), '-o', str(exe)] + extra_ldflags
+            res = subprocess.run(cmd, env=env, capture_output=True)
+            return res.returncode == 0
+    except Exception:
+        return False
+
+
+def makefile_var(makefile_path, name):
+    prefix = name + ' ='
+    for line in makefile_path.read_text().splitlines():
+        if line.startswith(prefix):
+            return line.split('=', 1)[1].strip()
+    return ''
+
+
+def optimize_core_flags(env, makefile_path):
+    """Compute CFLAGS and LDFLAGS for the masil core build while preserving configure LDFLAGS."""
+    is_darwin = platform.system() == 'Darwin'
+    is_clang = compiler_is_clang(env['CC'])
+    base_warn = '-Werror -Wno-macro-redefined -Wno-pointer-sign -Wno-deprecated-declarations -Wno-unused-result'
+
+    cflags = ['-O3', base_warn]
+    base_ldflags = makefile_var(makefile_path, 'LDFLAGS')
+    ldflags = [base_ldflags] if base_ldflags else []
+
+    if is_darwin:
+        if is_clang and probe_compiler_link(env, ['-flto=thin'], ['-flto=thin']):
+            cflags.append('-flto=thin')
+            ldflags.append('-flto=thin')
+        ldflags.extend(['-Wl,-dead_strip', '-Wl,-exported_symbol,_main'])
+    else:
+        lto_flag = '-flto=thin' if is_clang else '-flto=auto'
+        if probe_compiler_link(env, [lto_flag], [lto_flag]):
+            cflags.append(lto_flag)
+            ldflags.append(lto_flag)
+        cflags.extend(['-ffunction-sections', '-fdata-sections'])
+        ldflags.extend(['-Wl,--gc-sections', '-Wl,-s'])
+
+    return ' '.join(cflags), ' '.join(ldflags)
+
+
 def build(source, name, env, jobs):
     configure = source / 'configure'
     needs_autogen = not configure.exists() or any(
@@ -184,18 +260,35 @@ def build(source, name, env, jobs):
         run(['sh', 'autogen.sh'], source, env, name+'-autogen')
     output = BUILD / name
     output.mkdir(exist_ok=True)
+    cfg_flags = configure_flags()
     probe_env = env | {'CFLAGS': env['CFLAGS'].replace(' -Werror', '')}
-    config_key = json.dumps({'flags': CONFIGURE_FLAGS, 'cflags': env['CFLAGS'],
+    config_key = json.dumps({'flags': cfg_flags, 'cflags': env['CFLAGS'],
                             'probe_cflags': probe_env['CFLAGS'], 'cc': env['CC'],
+                            'env_ldflags': env.get('LDFLAGS', ''),
                             'dependencies': dependency_flags(env)}, sort_keys=True)
     stamp = output / 'configure-input.json'
     if not (output / 'Makefile').exists() or not stamp.exists() or stamp.read_text() != config_key or configure.stat().st_mtime > (output / 'Makefile').stat().st_mtime:
         if (output / 'Makefile').exists():
             run(['make', 'clean'], output, env, name+'-clean')
-        run([str(configure), *CONFIGURE_FLAGS,
+        run([str(configure), *cfg_flags,
              f'--prefix={ROOT / "bin-prefix"}'], output, probe_env, name+'-configure')
         stamp.write_text(config_key)
-    run(['make', f'-j{jobs}', 'CFLAGS=' + env['CFLAGS']], output, env, name+'-build')
+
+    if name == 'core':
+        make_cflags, make_ldflags = optimize_core_flags(env, output / 'Makefile')
+        flags_key = json.dumps({'cflags': make_cflags, 'ldflags': make_ldflags},
+                               sort_keys=True)
+        flags_stamp = output / 'build-flags.json'
+        if not flags_stamp.exists() or flags_stamp.read_text() != flags_key:
+            run(['make', 'clean'], output, env, name+'-flags-clean')
+            flags_stamp.write_text(flags_key)
+        run(['make', f'-j{jobs}', 'CFLAGS=' + make_cflags,
+             'LDFLAGS=' + make_ldflags], output, env, name+'-build')
+    else:
+        make_cflags = env['CFLAGS']
+        make_ldflags = makefile_var(output / 'Makefile', 'LDFLAGS')
+        run(['make', f'-j{jobs}', 'CFLAGS=' + make_cflags], output, env, name+'-build')
+
     destination = ROOT / 'bin' / ('tmux-baseline' if name == 'baseline' else 'masil')
     destination.parent.mkdir(exist_ok=True)
     staged = destination.with_suffix('.new')
@@ -204,8 +297,8 @@ def build(source, name, env, jobs):
     metadata = {'source_commit': SHA, 'binary': str(destination.relative_to(ROOT)),
                 'masil_revision': git_revision(),
                 'sha256': hashlib.sha256(destination.read_bytes()).hexdigest(),
-                'compiler': subprocess.check_output([env['CC'], '--version'], text=True).splitlines()[0],
-                'cflags': env['CFLAGS'], 'configure': CONFIGURE_FLAGS,
+                'compiler': subprocess.check_output(shlex.split(env['CC']) + ['--version'], text=True).splitlines()[0],
+                'cflags': make_cflags, 'ldflags': make_ldflags, 'configure': cfg_flags,
                 'version': subprocess.check_output([str(destination), '-V'], text=True).strip()}
     (output / 'build.json').write_text(json.dumps(metadata, indent=2) + '\n')
     print(metadata['version'], destination, flush=True)
@@ -215,8 +308,8 @@ DIST_README = """masil core {rev}
 
 bin/masil is the tmux-derived terminal core alone, built from tmux {sha}
 with the masil changes in this revision. It links libevent, ncurses,
-utf8proc and jemalloc from the paths of the machine that built it
-(otool -L or ldd shows them); install the same libraries there.
+utf8proc, and jemalloc on macOS from the paths of the machine that built
+it (otool -L or ldd shows them); install the same libraries there.
 
 Agent features (masil-agent) are not included. Started without -f, masil
 loads its UI layer, whose buttons and session autosave call masil-agent;

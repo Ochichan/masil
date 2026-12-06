@@ -20,8 +20,11 @@
 #include <sys/stat.h>
 #include <sys/param.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "tmux.h"
@@ -29,34 +32,55 @@
 char *
 osdep_get_name(int fd, __unused char *tty)
 {
-	FILE	*f;
-	char	*path, *buf;
-	size_t	 len;
-	int	 ch;
+	char	 path[64], stack[256], *buf = NULL;
+	ssize_t	 n;
+	size_t	 len = 0, cap = 0;
+	int	 cfd;
 	pid_t	 pgrp;
+	char	*nul;
 
 	if ((pgrp = tcgetpgrp(fd)) == -1)
 		return (NULL);
 
-	xasprintf(&path, "/proc/%lld/cmdline", (long long) pgrp);
-	if ((f = fopen(path, "r")) == NULL) {
-		free(path);
+	snprintf(path, sizeof path, "/proc/%lld/cmdline", (long long) pgrp);
+	if ((cfd = open(path, O_RDONLY|O_CLOEXEC)) == -1)
 		return (NULL);
-	}
-	free(path);
 
-	len = 0;
-	buf = NULL;
-	while ((ch = fgetc(f)) != EOF) {
-		if (ch == '\0')
+	for (;;) {
+		n = read(cfd, stack, sizeof stack);
+		if (n == -1 && errno == EINTR)
+			continue;
+		if (n <= 0)
 			break;
-		buf = xrealloc(buf, len + 2);
-		buf[len++] = ch;
+		nul = memchr(stack, '\0', (size_t)n);
+		if (nul != NULL) {
+			n = nul - stack;
+			if (buf == NULL) {
+				close(cfd);
+				return (n == 0 ? NULL : xstrndup(stack, (size_t)n));
+			}
+			if (len + (size_t)n + 1 > cap) {
+				cap = len + (size_t)n + 1;
+				buf = xrealloc(buf, cap);
+			}
+			memcpy(buf + len, stack, (size_t)n);
+			len += (size_t)n;
+			buf[len] = '\0';
+			close(cfd);
+			return (buf);
+		}
+		if (len + (size_t)n + 1 > cap) {
+			cap = cap == 0 ? 512 : cap * 2;
+			while (cap < len + (size_t)n + 1)
+				cap *= 2;
+			buf = xrealloc(buf, cap);
+		}
+		memcpy(buf + len, stack, (size_t)n);
+		len += (size_t)n;
 	}
+	close(cfd);
 	if (buf != NULL)
 		buf[len] = '\0';
-
-	fclose(f);
 	return (buf);
 }
 
@@ -64,21 +88,19 @@ char *
 osdep_get_cwd(int fd)
 {
 	static char	 target[MAXPATHLEN + 1];
-	char		*path;
+	char		 path[64];
 	pid_t		 pgrp, sid;
 	ssize_t		 n;
 
 	if ((pgrp = tcgetpgrp(fd)) == -1)
 		return (NULL);
 
-	xasprintf(&path, "/proc/%lld/cwd", (long long) pgrp);
+	snprintf(path, sizeof path, "/proc/%lld/cwd", (long long) pgrp);
 	n = readlink(path, target, MAXPATHLEN);
-	free(path);
 
 	if (n == -1 && ioctl(fd, TIOCGSID, &sid) != -1) {
-		xasprintf(&path, "/proc/%lld/cwd", (long long) sid);
+		snprintf(path, sizeof path, "/proc/%lld/cwd", (long long) sid);
 		n = readlink(path, target, MAXPATHLEN);
-		free(path);
 	}
 
 	if (n > 0) {

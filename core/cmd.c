@@ -426,6 +426,8 @@ cmd_get_parse_flags(struct cmd *cmd)
 	return (cmd->parse_flags);
 }
 
+int cmd_ignore_aliases;
+
 /* Look for an alias for a command. */
 char *
 cmd_get_alias(const char *name)
@@ -436,6 +438,8 @@ cmd_get_alias(const char *name)
 	size_t				 wanted, n;
 	const char			*equals;
 
+	if (cmd_ignore_aliases)
+		return (NULL);
 	o = options_get_only(global_options, "command-alias");
 	if (o == NULL)
 		return (NULL);

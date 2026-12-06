@@ -876,6 +876,24 @@ screen_print(struct screen *s, int line)
 
 		gl = &s->grid->linedata[y];
 		for (x = 0; x < gl->cellused; x++) {
+			if (gl->flags & GRID_LINE_PACKED) {
+				struct grid_cell gc;
+				grid_get_line_cell(gl, x, &gc);
+				if (gc.flags & GRID_FLAG_PADDING)
+					continue;
+				if (gc.flags & GRID_FLAG_TAB) {
+					if (last + 2 >= len)
+						goto out;
+					buf[last++] = '\t';
+				} else if (gc.data.size > 0) {
+					if (last + gc.data.size + 1 >= len)
+						goto out;
+					memcpy(buf + last, gc.data.data,
+					    gc.data.size);
+					last += gc.data.size;
+				}
+				continue;
+			}
 			gce = &gl->celldata[x];
 			if (gce->flags & GRID_FLAG_PADDING)
 				continue;

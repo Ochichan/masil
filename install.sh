@@ -325,11 +325,12 @@ fi
 if "$INSTALL_DIR/masil" -V >/dev/null 2>&1 && "$INSTALL_DIR/masil-agent" --version >/dev/null 2>&1; then
   ok "Runtime check passed ($("$INSTALL_DIR/masil-agent" --version))"
 else
-  warn "masil could not load its runtime shared libraries (libevent, ncurses, utf8proc, jemalloc)."
   if [ "$OS" = Darwin ]; then
+    warn "masil could not load its runtime shared libraries (libevent, ncurses, utf8proc, jemalloc)."
     warn "Install them with Homebrew:  brew install libevent ncurses utf8proc jemalloc"
   else
-    warn "On Ubuntu 24.04 / Debian:    sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3 libjemalloc2"
+    warn "masil could not load its runtime shared libraries (libevent, ncurses, utf8proc)."
+    warn "On Ubuntu 24.04 / Debian:    sudo apt-get install libevent-core-2.1-7t64 libncursesw6 libtinfo6 libutf8proc3"
     warn "On other Linux distros:      build from source (./install.sh --build), use Nix (nix run github:$REPO_SLUG), or AUR (yay -S masil)"
   fi
 fi
