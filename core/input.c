@@ -1499,7 +1499,8 @@ input_parse_buffer(struct window_pane *wp, const u_char *buf, size_t len)
 	window_update_activity(wp->window);
 	if (~wp->flags & PANE_ACTIVITY) {
 		wp->flags |= PANE_ACTIVITY;
-		events_fire_pane("pane-activity", wp);
+		if (!hooks_count_quiet_pane_event("pane-activity", wp))
+			events_fire_pane("pane-activity", wp);
 	}
 	wp->flags |= PANE_CHANGED;
 

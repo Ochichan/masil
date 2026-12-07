@@ -260,6 +260,28 @@ grid_recycle_celldata(struct grid *gd, struct grid_cell_entry *celldata,
 		free(celldata);
 }
 
+/*
+ * Allocate cells for an empty line, reusing the spare buffer when it holds at
+ * least *sx cells and no more than a full row; *sx becomes the size used. A
+ * smaller request would grow to the full row as the line fills, so taking the
+ * spare skips that realloc and the free of the unused spare.
+ */
+static struct grid_cell_entry *
+grid_take_spare_celldata(struct grid *gd, u_int *sx)
+{
+	struct grid_cell_entry	*celldata;
+
+	if (gd->spare_celldata != NULL && gd->spare_cellsize >= *sx &&
+	    gd->spare_cellsize <= (*sx > gd->sx ? *sx : gd->sx)) {
+		celldata = gd->spare_celldata;
+		*sx = gd->spare_cellsize;
+		gd->spare_celldata = NULL;
+		gd->spare_cellsize = 0;
+		return (celldata);
+	}
+	return (xreallocarray(NULL, *sx, sizeof *celldata));
+}
+
 static inline void
 grid_recycle_extddata(struct grid *gd, struct grid_extd_entry *extddata,
     u_int extdsize)
@@ -1528,12 +1550,9 @@ grid_expand_line(struct grid *gd, u_int py, u_int sx, u_int bg)
 	else if (gd->sx > sx)
 		sx = gd->sx;
 
-	if (gl->celldata == NULL && gd->spare_celldata != NULL &&
-	    gd->spare_cellsize == sx) {
-		gl->celldata = gd->spare_celldata;
-		gd->spare_celldata = NULL;
-		gd->spare_cellsize = 0;
-	} else {
+	if (gl->celldata == NULL)
+		gl->celldata = grid_take_spare_celldata(gd, &sx);
+	else {
 		gl->celldata = xreallocarray(gl->celldata, sx,
 		    sizeof *gl->celldata);
 	}
@@ -1697,14 +1716,7 @@ grid_set_cells(struct grid *gd, u_int px, u_int py, const struct grid_cell *gc,
 			sx = gd->sx / 2;
 		else if (gd->sx > sx)
 			sx = gd->sx;
-		if (gd->spare_celldata != NULL && gd->spare_cellsize == sx) {
-			gl->celldata = gd->spare_celldata;
-			gd->spare_celldata = NULL;
-			gd->spare_cellsize = 0;
-		} else {
-			gl->celldata = xreallocarray(NULL, sx,
-			    sizeof *gl->celldata);
-		}
+		gl->celldata = grid_take_spare_celldata(gd, &sx);
 		for (i = (u_int)slen; i < sx; i++)
 			gl->celldata[i] = grid_cleared_entry;
 		gl->cellsize = sx;

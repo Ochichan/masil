@@ -352,6 +352,7 @@ spawn_pane(struct spawn_context *sc, char **cause)
 		/* Invalidate the old PTY before teardown, even if the fork fails. */
 		masil_bridge_pty_changed(sc->wp0);
 		if (sc->wp0->event != NULL) {
+			window_pane_set_direct_read(sc->wp0, 0);
 			bufferevent_free(sc->wp0->event);
 			sc->wp0->event = NULL;
 		}

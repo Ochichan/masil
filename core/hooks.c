@@ -100,6 +100,31 @@ hooks_parse(struct hooks_data *hd, struct cmd_find_state *fs,
 	return (pr);
 }
 
+/* Find a target's hook option: session, then pane, then window options. */
+static struct options_entry *
+hooks_find_option(const char *name, struct cmd_find_state *fs,
+    struct options **oop)
+{
+	struct options		*oo;
+	struct options_entry	*o;
+
+	if (fs->s == NULL)
+		oo = global_s_options;
+	else
+		oo = fs->s->options;
+	o = options_get(oo, name);
+	if (o == NULL && fs->wp != NULL) {
+		oo = fs->wp->options;
+		o = options_get(oo, name);
+	}
+	if (o == NULL && fs->wl != NULL) {
+		oo = fs->wl->window->options;
+		o = options_get(oo, name);
+	}
+	*oop = oo;
+	return (o);
+}
+
 /* Insert commands for a hook. */
 static void
 hooks_insert(struct cmdq_item *item, struct hooks_data *hd,
@@ -125,21 +150,8 @@ hooks_insert(struct cmdq_item *item, struct hooks_data *hd,
 	if (hd->oo != NULL) {
 		oo = hd->oo;
 		o = options_get_only(oo, hd->name);
-	} else {
-		if (fs.s == NULL)
-			oo = global_s_options;
-		else
-			oo = fs.s->options;
-		o = options_get(oo, hd->name);
-		if (o == NULL && fs.wp != NULL) {
-			oo = fs.wp->options;
-			o = options_get(oo, hd->name);
-		}
-		if (o == NULL && fs.wl != NULL) {
-			oo = fs.wl->window->options;
-			o = options_get(oo, hd->name);
-		}
-	}
+	} else
+		o = hooks_find_option(hd->name, &fs, &oo);
 	if (o == NULL) {
 		log_debug("%s: hook %s not found", __func__, hd->name);
 		return;
@@ -252,6 +264,38 @@ hooks_event_cb(const char *name, struct event_payload *ep,
 	item = cmdq_running(NULL);
 	if (item == NULL || (~cmdq_get_flags(item) & CMDQ_STATE_NOHOOKS))
 		hooks_insert_event(NULL, name, ep, NULL, 0);
+}
+
+/*
+ * Count a pane event whose only listener is an empty built-in hook, without
+ * building the event payload. Return 0 if the caller must fire the event.
+ */
+int
+hooks_count_quiet_pane_event(const char *name, struct window_pane *wp)
+{
+	struct cmdq_item	*item;
+	struct cmd_find_state	 fs;
+	struct options		*oo;
+	struct options_entry	*o;
+
+	if (log_get_level() != 0 || !events_only_sink(name, hooks_event_cb))
+		return (0);
+
+	/* hooks_event_cb ignores the event while a no-hooks command runs. */
+	item = cmdq_running(NULL);
+	if (item != NULL && (cmdq_get_flags(item) & CMDQ_STATE_NOHOOKS))
+		return (1);
+
+	cmd_find_from_pane(&fs, wp, 0);
+	if (cmd_find_empty_state(&fs) || !cmd_find_valid_state(&fs))
+		return (0);
+	o = hooks_find_option(name, &fs, &oo);
+	if (o == NULL)
+		return (1);
+	if (options_array_first(o) != NULL)
+		return (0);
+	options_hook_fired(o);
+	return (1);
 }
 
 /* Add a hook event sink. */

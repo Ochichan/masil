@@ -407,6 +407,7 @@ server_destroy_pane(struct window_pane *wp, int notify)
 		utempter_remove_record(wp->fd);
 		kill(getpid(), SIGCHLD);
 #endif
+		window_pane_set_direct_read(wp, 0);
 		bufferevent_free(wp->event);
 		wp->event = NULL;
 		close(wp->fd);
