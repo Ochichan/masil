@@ -2076,6 +2076,17 @@ server_client_check_pane_buffer(struct window_pane *wp, int has_control)
 	u_int				 attached_clients = 0;
 	size_t				 new_size;
 
+	/*
+	 * Nothing else reads the buffer, so read the PTY directly. After end of
+	 * file (read_direct -1) keep the bufferevent path below, as before.
+	 */
+	if (!has_control && wp->pipe_fd == -1 && EVBUFFER_LENGTH(evb) == 0 &&
+	    wp->read_direct != -1) {
+		window_pane_set_direct_read(wp, 1);
+		return;
+	}
+	window_pane_set_direct_read(wp, 0);
+
 	if (!has_control && EVBUFFER_LENGTH(evb) == 0 &&
 	    (bufferevent_get_enabled(wp->event) & EV_READ))
 		return;

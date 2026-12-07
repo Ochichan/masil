@@ -267,30 +267,47 @@ options_next(struct options_entry *o)
 	return (RB_NEXT(options_tree, &oo->tree, o));
 }
 
-struct options_entry *
-options_get_only(struct options *oo, const char *name)
+/*
+ * Find name in one options tree, then its mapped name if that differs. The
+ * mapped name is looked up on the first miss and kept in *mapped.
+ */
+static struct options_entry *
+options_get_mapped(struct options *oo, const char *name, const char **mapped)
 {
 	struct options_entry	o = { .name = name }, *found;
 
 	found = RB_FIND(options_tree, &oo->tree, &o);
 	if (found == NULL) {
-		o.name = options_map_name(name);
-		return (RB_FIND(options_tree, &oo->tree, &o));
+		if (*mapped == NULL)
+			*mapped = options_map_name(name);
+		if (*mapped != name) {
+			o.name = *mapped;
+			found = RB_FIND(options_tree, &oo->tree, &o);
+		}
 	}
 	return (found);
+}
+
+struct options_entry *
+options_get_only(struct options *oo, const char *name)
+{
+	const char	*mapped = NULL;
+
+	return (options_get_mapped(oo, name, &mapped));
 }
 
 struct options_entry *
 options_get(struct options *oo, const char *name)
 {
 	struct options_entry	*o;
+	const char		*mapped = NULL;
 
-	o = options_get_only(oo, name);
+	o = options_get_mapped(oo, name, &mapped);
 	while (o == NULL) {
 		oo = oo->parent;
 		if (oo == NULL)
 			break;
-		o = options_get_only(oo, name);
+		o = options_get_mapped(oo, name, &mapped);
 	}
 	return (o);
 }

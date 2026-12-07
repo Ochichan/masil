@@ -275,12 +275,21 @@ event_payload_set_string(struct event_payload *ep, const char *name,
 {
 	struct event_payload_item	*epi;
 	va_list				 ap;
+	const char			*value;
 
 	va_start(ap, fmt);
 
 	epi = xcalloc(1, sizeof *epi);
 	epi->type = EVENT_PAYLOAD_STRING;
-	xvasprintf(&epi->string, fmt, ap);
+	/*
+	 * A bare "%s" needs no formatting (vasprintf takes the locale lock);
+	 * NULL becomes "(null)" as libc's printf would print it.
+	 */
+	if (fmt[0] == '%' && fmt[1] == 's' && fmt[2] == '\0') {
+		value = va_arg(ap, const char *);
+		epi->string = xstrdup(value != NULL ? value : "(null)");
+	} else
+		xvasprintf(&epi->string, fmt, ap);
 	event_payload_set_item(ep, name, epi);
 
 	va_end(ap);

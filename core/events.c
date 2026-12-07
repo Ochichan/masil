@@ -26,6 +26,7 @@
 /* Event sink. */
 struct events_sink {
 	char				*name;
+	u_int				 hash;
 	events_cb			 cb;
 	void				*data;
 	int				 dead;
@@ -39,6 +40,18 @@ static struct events_sinks events_sinks = TAILQ_HEAD_INITIALIZER(events_sinks);
 
 static u_int events_dispatching;
 static u_int events_generation;
+static u_int events_changes;	/* bumped on every add or remove */
+
+/* Hash an event name so firing skips most sinks without strcmp. */
+static u_int
+events_hash(const char *name)
+{
+	u_int	hash = 2166136261U;
+
+	for (; *name != '\0'; name++)
+		hash = (hash ^ (u_char)*name) * 16777619U;
+	return (hash);
+}
 
 /* Free an event sink. */
 static void
@@ -69,9 +82,11 @@ events_add_sink(const char *name, events_cb cb, void *data)
 
 	es = xcalloc(1, sizeof *es);
 	es->name = xstrdup(name);
+	es->hash = events_hash(name);
 	es->cb = cb;
 	es->data = data;
 	es->generation = ++events_generation;
+	events_changes++;
 
 	TAILQ_INSERT_TAIL(&events_sinks, es, entry);
 	return (es);
@@ -82,11 +97,50 @@ void
 events_remove_sink(struct events_sink *es)
 {
 	if (es != NULL && !es->dead) {
+		events_changes++;
 		if (events_dispatching != 0)
 			es->dead = 1;
 		else
 			events_free_sink(es);
 	}
+}
+
+/*
+ * Return if at least one live sink listens for name and all use cb. The last
+ * answer is cached until a sink is added or removed.
+ */
+int
+events_only_sink(const char *name, events_cb cb)
+{
+	static char		*cached_name;
+	static events_cb	 cached_cb;
+	static u_int		 cached_changes;
+	static int		 cached_found;
+	struct events_sink	*es;
+	u_int			 hash;
+	int			 found = 0;
+
+	if (cached_name != NULL && cached_cb == cb &&
+	    cached_changes == events_changes && strcmp(cached_name, name) == 0)
+		return (cached_found);
+
+	hash = events_hash(name);
+	TAILQ_FOREACH(es, &events_sinks, entry) {
+		if (es->dead || es->hash != hash || strcmp(es->name, name) != 0)
+			continue;
+		if (es->cb != cb) {
+			found = 0;
+			goto out;
+		}
+		found = 1;
+	}
+out:
+	free(cached_name);
+	cached_name = xstrdup(name);
+	cached_cb = cb;
+	cached_changes = events_changes;
+	cached_found = found;
+	return (found);
 }
 
 /* Fire an event. */
@@ -95,6 +149,7 @@ events_fire(const char *name, struct event_payload *ep)
 {
 	struct events_sink	*es;
 	u_int			 generation = events_generation;
+	u_int			 hash = events_hash(name);
 
 	event_payload_set_string(ep, "event", "%s", name);
 
@@ -105,7 +160,7 @@ events_fire(const char *name, struct event_payload *ep)
 	TAILQ_FOREACH(es, &events_sinks, entry) {
 		if (es->dead || es->generation > generation)
 			continue;
-		if (strcmp(es->name, name) == 0)
+		if (es->hash == hash && strcmp(es->name, name) == 0)
 			es->cb(name, ep, es->data);
 	}
 	if (--events_dispatching == 0)

@@ -191,17 +191,22 @@ cmd_find_best_session(struct session **slist, u_int ssize, int flags)
 static int
 cmd_find_best_session_with_window(struct cmd_find_state *fs)
 {
-	struct session	**slist = NULL;
+	struct session	 *stack[16], **slist = stack;
 	u_int		  ssize;
 	struct session	 *s;
 
 	log_debug("%s: window is @%u", __func__, fs->w->id);
 
+	/* Most windows are in few sessions; only a long list needs the heap. */
 	ssize = 0;
 	RB_FOREACH(s, sessions, &sessions) {
 		if (!session_has(s, fs->w))
 			continue;
-		slist = xreallocarray(slist, ssize + 1, sizeof *slist);
+		if (slist == stack && ssize == nitems(stack)) {
+			slist = xreallocarray(NULL, ssize + 1, sizeof *slist);
+			memcpy(slist, stack, sizeof stack);
+		} else if (slist != stack)
+			slist = xreallocarray(slist, ssize + 1, sizeof *slist);
 		slist[ssize++] = s;
 	}
 	if (ssize == 0)
@@ -209,11 +214,13 @@ cmd_find_best_session_with_window(struct cmd_find_state *fs)
 	fs->s = cmd_find_best_session(slist, ssize, fs->flags);
 	if (fs->s == NULL)
 		goto fail;
-	free(slist);
+	if (slist != stack)
+		free(slist);
 	return (cmd_find_best_winlink_with_window(fs));
 
 fail:
-	free(slist);
+	if (slist != stack)
+		free(slist);
 	return (-1);
 }
 

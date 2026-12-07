@@ -75,6 +75,8 @@ static struct window_pane *window_pane_create(struct window *, u_int, u_int,
 static void	window_pane_destroy(struct window_pane *);
 static void	window_pane_free(struct window_pane *);
 static void	window_pane_scrollbar_timer(int, short, void *);
+static size_t	window_pane_read_more(struct window_pane *, u_char *, size_t,
+		    size_t);
 static void	window_pane_full_size_offset(struct window_pane *, int *, int *,
 		    u_int *, u_int *);
 
@@ -1671,6 +1673,7 @@ window_pane_destroy(struct window_pane *wp)
 		utempter_remove_record(wp->fd);
 		kill(getpid(), SIGCHLD);
 #endif
+		window_pane_set_direct_read(wp, 0);
 		bufferevent_free(wp->event);
 		masil_perf_pty_free(wp->event); /* masil-perf */
 		wp->event = NULL;
@@ -1761,26 +1764,14 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 
 		if (avail >= batch_min && avail <= 32768 && wp->fd != -1) {
 			u_char	 stack_buf[32768];
-			size_t	 total = avail;
-			u_int	 reads = 0;
-			ssize_t	 n;
+			size_t	 total;
 
 			memcpy(stack_buf, EVBUFFER_DATA(evb) + used, avail);
 			evbuffer_drain(evb, size);
 			wp->base_offset = wp->offset.used = 0;
 
-			while (total < sizeof stack_buf && reads < 16) {
-				n = read(wp->fd, stack_buf + total,
-				    sizeof stack_buf - total);
-				if (n > 0) {
-					total += (size_t)n;
-					reads++;
-					continue;
-				}
-				if (n < 0 && errno == EINTR)
-					continue;
-				break;
-			}
+			total = window_pane_read_more(wp, stack_buf, avail,
+			    sizeof stack_buf);
 			log_debug("%%%u has %zu bytes (batched)", wp->id,
 			    total);
 			wp->last_output_time = time(NULL);
@@ -1818,6 +1809,111 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
 	bufferevent_disable(wp->event, EV_READ);
 }
 
+/*
+ * A Darwin PTY queues at most 1 KiB (TTYCLSIZE), so a direct read of that
+ * much or less emptied it and an immediate second read fails with EAGAIN.
+ */
+#ifdef __APPLE__
+#define WINDOW_PANE_QUEUE_DRAINED 1024
+#else
+#define WINDOW_PANE_QUEUE_DRAINED 0
+#endif
+
+/* Read more output after a large first read; stop at EAGAIN or the cap. */
+static size_t
+window_pane_read_more(struct window_pane *wp, u_char *buf, size_t total,
+    size_t size)
+{
+	u_int	 reads = 0;
+	ssize_t	 n;
+
+	while (total < size && reads < 16) {
+		n = read(wp->fd, buf + total, size - total);
+		if (n > 0) {
+			total += (size_t)n;
+			reads++;
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+	return (total);
+}
+
+/*
+ * Read the PTY directly while nothing else consumes the pane's input buffer
+ * (no pipe-pane, no control clients). This skips the bufferevent's FIONREAD
+ * ioctl, evbuffer chain allocation and drain on every read; Darwin PTYs hold
+ * at most 1 KiB, so steady output wakes the server about once per KiB.
+ */
+static void
+window_pane_direct_read_callback(__unused int fd, __unused short events,
+    void *data)
+{
+	struct window_pane	*wp = data;
+	struct client		*c;
+	u_char			 buf[32768];
+	size_t			 total;
+	ssize_t			 n;
+	int			 has_viewer = 0;
+
+	if (wp->pipe_fd != -1) {
+		window_pane_set_direct_read(wp, 0);
+		return;
+	}
+	TAILQ_FOREACH(c, &clients, entry) {
+		if (c->session == NULL)
+			continue;
+		if (c->flags & CLIENT_CONTROL) {
+			window_pane_set_direct_read(wp, 0);
+			return;
+		}
+		if (c->session->curw != NULL &&
+		    c->session->curw->window == wp->window &&
+		    !(c->flags & (CLIENT_SUSPENDED|CLIENT_DEAD|CLIENT_EXITED)))
+			has_viewer = 1;
+	}
+
+	n = read(wp->fd, buf, sizeof buf);
+	if (n <= 0) {
+		if (n < 0 && (errno == EAGAIN || errno == EINTR))
+			return;
+		/* Hand end of file or the error to the bufferevent. */
+		event_del(&wp->read_event);
+		wp->read_direct = -1;
+		bufferevent_enable(wp->event, EV_READ);
+		return;
+	}
+
+	masil_perf_pane_read_begin(); /* masil-perf */
+	total = (size_t)n;
+	if (total >= (has_viewer ? 2048 : 512) &&
+	    total > WINDOW_PANE_QUEUE_DRAINED)
+		total = window_pane_read_more(wp, buf, total, sizeof buf);
+	log_debug("%%%u has %zu bytes (direct)", wp->id, total);
+	wp->last_output_time = time(NULL);
+	input_parse_buffer(wp, buf, total);
+	masil_perf_pane_read_end(); /* masil-perf */
+}
+
+/* Switch between direct PTY reads and bufferevent reads. */
+void
+window_pane_set_direct_read(struct window_pane *wp, int on)
+{
+	if (on) {
+		if (wp->read_direct != 0)
+			return;
+		bufferevent_disable(wp->event, EV_READ);
+		event_add(&wp->read_event, NULL);
+		wp->read_direct = 1;
+	} else if (wp->read_direct == 1) {
+		event_del(&wp->read_event);
+		wp->read_direct = 0;
+		bufferevent_enable(wp->event, EV_READ);
+	}
+}
+
 static void
 window_pane_error_callback(__unused struct bufferevent *bufev,
     __unused short what, void *data)
@@ -1845,6 +1941,9 @@ window_pane_set_event(struct window_pane *wp)
 		fatalx("out of memory");
 	wp->ictx = input_init(wp, wp->event, &wp->palette);
 	masil_perf_pty_event(wp->event); /* masil-perf */
+	event_set(&wp->read_event, wp->fd, EV_READ|EV_PERSIST,
+	    window_pane_direct_read_callback, wp);
+	wp->read_direct = 0;
 
 	bufferevent_enable(wp->event, EV_READ|EV_WRITE);
 }

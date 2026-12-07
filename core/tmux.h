@@ -1405,6 +1405,8 @@ struct window_pane {
 
 	int		 fd;
 	struct bufferevent *event;
+	struct event	 read_event;	/* direct PTY reads, see window.c */
+	int		 read_direct;	/* 1 active, -1 off until next fd */
 
 	struct window_pane_offset offset;
 	size_t		 base_offset;
@@ -2896,6 +2898,7 @@ void	*event_payload_get_pointer(struct event_payload *, const char *);
 typedef void (*events_cb)(const char *, struct event_payload *, void *);
 struct events_sink *events_add_sink(const char *, events_cb, void *);
 void	 events_remove_sink(struct events_sink *);
+int	 events_only_sink(const char *, events_cb);
 void	 events_fire(const char *, struct event_payload *);
 void	 events_fire_client(const char *, struct client *);
 void	 events_fire_session(const char *, struct session *);
@@ -2911,6 +2914,7 @@ char	*format_trim_left(const char *, u_int);
 char	*format_trim_right(const char *, u_int);
 
 /* hooks.c */
+int	 hooks_count_quiet_pane_event(const char *, struct window_pane *);
 void	 hooks_add_event(const char *);
 int	 hooks_is_event(const char *);
 int	 hooks_valid_event_name(const char *);
@@ -3878,6 +3882,7 @@ struct window	*window_find_by_id(u_int);
 void		 window_update_activity(struct window *);
 struct window	*window_create(u_int, u_int, u_int, u_int);
 void		 window_pane_set_event(struct window_pane *);
+void		 window_pane_set_direct_read(struct window_pane *, int);
 void		 window_pane_wait_finish(struct window_pane *);
 struct window_pane *window_get_active_at(struct window *, u_int, u_int);
 struct window_pane *window_find_string(struct window *, const char *);
