@@ -128,8 +128,10 @@ events_only_sink(const char *name, events_cb cb)
 	TAILQ_FOREACH(es, &events_sinks, entry) {
 		if (es->dead || es->hash != hash || strcmp(es->name, name) != 0)
 			continue;
-		if (es->cb != cb)
+		if (es->cb != cb) {
+			found = 0;
 			goto out;
+		}
 		found = 1;
 	}
 out:
